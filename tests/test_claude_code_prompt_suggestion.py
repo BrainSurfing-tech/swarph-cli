@@ -99,16 +99,27 @@ def test_screen_changed_between_reads_stays_busy(monkeypatch):
     assert mesh._composer_state("some-cell") == "busy"
 
 
-def test_empty_and_wake_composers_never_need_the_ansi_read(monkeypatch):
+WAKE_SUGGESTION_ROW = f"\x1b[0m❯\xa0\x1b[0;2m{mesh._MUSE_WAKE_PROMPT}\x1b[0m"
+
+
+def test_empty_composer_never_needs_the_ansi_read(monkeypatch):
     def boom(target):
-        raise AssertionError("the -e read runs only for a busy plain read")
+        raise AssertionError("the -e read runs only for a busy or wake plain read")
     plain, _ = _screens("❯")
     monkeypatch.setattr(mesh, "_capture_pane_lines", lambda target: plain)
     monkeypatch.setattr(mesh, "_capture_pane_ansi", boom)
     assert mesh._composer_state("some-cell") == "clear"
-    plain, _ = _screens(f"❯ {mesh._MUSE_WAKE_PROMPT}")
-    monkeypatch.setattr(mesh, "_capture_pane_lines", lambda target: plain)
-    assert mesh._composer_state("some-cell") == "wake"
+
+
+def test_typed_wake_text_reads_wake(monkeypatch):
+    assert _state(monkeypatch, f"\x1b[0m❯\xa0{mesh._MUSE_WAKE_PROMPT}\x1b[0m") == "wake"
+
+
+def test_dim_suggestion_equal_to_the_wake_prompt_reads_clear(monkeypatch):
+    # The suggestion is often the last prompt submitted, i.e. the wake itself
+    # (lab, PR 801 review). Dim wake text is not ours: it must not read "wake",
+    # or the drain-edge nudge and the Enter guard would press Enter on it.
+    assert _state(monkeypatch, WAKE_SUGGESTION_ROW) == "clear"
 
 
 def test_dim_text_above_the_box_is_not_the_composer(monkeypatch):
@@ -128,12 +139,12 @@ def test_dim_text_above_the_box_is_not_the_composer(monkeypatch):
 # drops), the first Enter would forge a prompt ("yes, send it to lab").
 
 
-def _fake_tmux(monkeypatch, *, lands: bool):
+def _fake_tmux(monkeypatch, *, lands: bool, suggestion: str = SUGGESTION_ROW):
     calls: list[list[str]] = []
     typed: list[str] = []
 
     def screen():
-        row = f"\x1b[0m❯\xa0{typed[-1]}\x1b[0m" if typed else SUGGESTION_ROW
+        row = f"\x1b[0m❯\xa0{typed[-1]}\x1b[0m" if typed else suggestion
         return _screens(row)[1]
 
     def fake_run(argv, **kw):
@@ -159,14 +170,20 @@ def _enters(calls):
     return [c for c in calls if c[1] == "send-keys" and c[-1] == "Enter"]
 
 
-def test_dropped_literal_never_presses_enter_on_a_suggestion(monkeypatch):
-    calls = _fake_tmux(monkeypatch, lands=False)
+SUGGESTIONS = pytest.mark.parametrize(
+    "suggestion", [SUGGESTION_ROW, WAKE_SUGGESTION_ROW], ids=["other-text", "wake-text"])
+
+
+@SUGGESTIONS
+def test_dropped_literal_never_presses_enter_on_a_suggestion(monkeypatch, suggestion):
+    calls = _fake_tmux(monkeypatch, lands=False, suggestion=suggestion)
     assert mesh._tmux_wake("some-cell") is False
     assert _enters(calls) == []
 
 
-def test_landed_literal_is_submitted_once(monkeypatch):
-    calls = _fake_tmux(monkeypatch, lands=True)
+@SUGGESTIONS
+def test_landed_literal_is_submitted_once(monkeypatch, suggestion):
+    calls = _fake_tmux(monkeypatch, lands=True, suggestion=suggestion)
     assert mesh._tmux_wake("some-cell") is True
     assert [c[-1] for c in calls if c[1] == "send-keys"] == [mesh._MUSE_WAKE_PROMPT, "Enter"]
 
@@ -191,6 +208,7 @@ def test_permission_mode_footer_keeps_the_pane_readable(monkeypatch, footer):
            PURE_RULE, FOOTER[0], FOOTER[1], footer]
     assert mesh._bottom_tui(raw) == "muse"
     monkeypatch.setattr(mesh, "_capture_pane_lines", lambda target: raw)
+    monkeypatch.setattr(mesh, "_capture_pane_ansi", lambda target: raw)
     assert mesh._composer_state("some-cell") == "wake"
 
 

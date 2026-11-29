@@ -3950,9 +3950,10 @@ def _composer_state(target: str) -> Optional[str]:
     if _is_muse_pane(lines):
         state = _muse_composer_state(lines)
         # Claude Code draws a dim prompt suggestion in an IDLE composer; the
-        # plain capture cannot tell it from typed text. Only a busy read
-        # pays for the second, styled capture.
-        if state == "busy" and _muse_suggestion_only(target, _muse_input(lines)):
+        # plain capture cannot tell it from typed text. A busy or wake read
+        # pays for the second, styled capture: the suggestion can BE the wake
+        # prompt (the last prompt submitted), and dim wake text is not ours.
+        if state in ("busy", "wake") and _muse_suggestion_only(target, _muse_input(lines)):
             return "clear"
         return state
     composer = _composer_line(lines)
@@ -4093,14 +4094,17 @@ def _tmux_wake(target: str, *, opencode_only: bool = False) -> Optional[bool]:
             )
         time.sleep(_WAKE_SETTLE_S)
         # Same dispatch order as _wake_prompt_for; the prompts are equal
-        # strings, so the pane kind is tested, not the prompt.
+        # strings, so the pane kind is tested, not the prompt. A non-empty
+        # muse input here was read "clear" only because it is dim: a Claude
+        # Code suggestion was showing. A bare composer keeps base behaviour.
         if inject and seen and _copilot_frame(seen) is None and not (
-                _is_grok_pane(seen) or _is_opencode_pane(seen)) and _is_muse_pane(seen):
+                _is_grok_pane(seen) or _is_opencode_pane(seen)) and _is_muse_pane(seen) and (
+                _muse_input(seen)):
             # Claude Code: Enter on a composer that still shows its dim
             # prompt suggestion SUBMITS the suggestion as the user's own
             # line. A literal that did not land (psmux -l drops) would turn
             # the first Enter into a forged prompt. Press Enter only once
-            # the wake text is observed in the composer.
+            # the wake text is observed in the composer, typed (not dim).
             landed = _composer_state(target)
             if landed == "busy":
                 return None
