@@ -599,7 +599,7 @@ def _sidecar_ready(cell_name: str) -> bool:
         from swarph_cli.commands.mesh import pidfile_status
 
         status, _ = pidfile_status(side / "monitor.pid")
-        return status in ("live_ours", "foreign")
+        return status == "live_ours"
     except Exception:
         return False
 

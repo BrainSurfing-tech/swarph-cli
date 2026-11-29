@@ -423,6 +423,56 @@ def test_stop_non_empty_error_allows_stop(isolated_env, monkeypatch, capsys, rea
     assert out == {}
 
 
+def test_stop_stale_inbox_with_foreign_monitor_pid_allows_stop(
+    isolated_env, monkeypatch, capsys
+):
+    import swarph_cli.commands.mesh as mesh_mod
+
+    side = _make_sidecar(isolated_env, "demo-cell", fresh_inbox=True)
+    inbox = side / "inbox.log"
+    old = time.time() - 1000.0
+    os.utime(inbox, (old, old))
+
+    (side / "monitor.pid").write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "self": "demo-cell",
+                "cmdline": [
+                    "python3",
+                    "-m",
+                    "swarph_cli",
+                    "monitor",
+                    "start",
+                    "--as",
+                    "demo-cell",
+                    "--deliver",
+                    "pull",
+                ],
+                "started_at": old,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert mesh_mod.pidfile_status(side / "monitor.pid")[0] == "foreign"
+    assert who._sidecar_ready("demo-cell") is False
+
+    for reason in ("model_stop", "NO_TOOL_CALL"):
+        rc, out = _run_stop(
+            monkeypatch,
+            capsys,
+            payload={
+                "fullyIdle": True,
+                "terminationReason": reason,
+                "executionNum": 0,
+                "error": "",
+            },
+        )
+        assert rc == 0
+        assert out == {}
+
+
 # ---------------------------------------------------------------------------
 # install-wake-hook --harness antigravity --wait-stop
 # ---------------------------------------------------------------------------
