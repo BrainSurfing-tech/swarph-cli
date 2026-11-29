@@ -76,6 +76,8 @@ def _config_path(harness: str, scope: str) -> Path:
     if harness == "muse":
         return base / ".config" / "muse" / "settings.json"
     if harness == "antigravity":
+        if scope == "project":
+            return base / ".agents" / "hooks.json"
         return base / ".gemini" / "config" / "hooks.json"
     raise ValueError(f"install-wake-hook: unknown harness {harness!r}")
 
@@ -215,6 +217,100 @@ def _install(
     return config, True
 
 
+_WAIT_STOP_HOOK_KEY = "swarph-mesh-wait-stop"
+
+
+def _wait_stop_command(
+    cell: Optional[str] = None,
+    *,
+    max_wait_s: int = 1500,
+    windows: bool = False,
+) -> str:
+    interpreter = hook_interpreter()
+    executable = f'"{interpreter}"' if windows else shlex.quote(interpreter)
+    cmd = f"{executable} -m swarph_cli {_VERB} --harness antigravity --event stop"
+    if cell:
+        cell_arg = f'"{cell}"' if windows else shlex.quote(cell)
+        cmd += f" --cell {cell_arg}"
+    if max_wait_s != 1500:
+        cmd += f" --max-wait-s {max_wait_s}"
+    return cmd
+
+
+def _new_wait_stop_entry(
+    cell: Optional[str] = None, *, max_wait_s: int = 1500
+) -> dict[str, Any]:
+    return {
+        "type": "command",
+        "command": _wait_stop_command(cell=cell, max_wait_s=max_wait_s),
+        "timeout": 10,
+    }
+
+
+def _install_wait_stop(
+    config: dict[str, Any],
+    cell: Optional[str] = None,
+    *,
+    max_wait_s: int = 1500,
+) -> tuple[dict[str, Any], bool]:
+    config = dict(config)
+    raw_block = config.get(_WAIT_STOP_HOOK_KEY)
+    if raw_block is not None and not isinstance(raw_block, dict):
+        raise SystemExit(
+            f"swarph install-wake-hook: config key {_WAIT_STOP_HOOK_KEY!r} is not an "
+            "object — refusing to overwrite. Fix the file first."
+        )
+    hook_block = dict(raw_block) if raw_block is not None else {}
+    raw_entries = hook_block.get("Stop")
+    if raw_entries is not None and not isinstance(raw_entries, list):
+        raise SystemExit(
+            "swarph install-wake-hook: config key 'Stop' is not an "
+            "array — refusing to overwrite. Fix the file first."
+        )
+    entries = list(raw_entries) if raw_entries is not None else []
+    new_entry = _new_wait_stop_entry(cell=cell, max_wait_s=max_wait_s)
+    owned = [i for i, e in enumerate(entries) if _is_owned_entry(e)]
+    if owned:
+        first = owned[0]
+        if entries[first] == new_entry and len(owned) == 1:
+            return config, False
+        entries[first] = new_entry
+        for idx in reversed(owned[1:]):
+            del entries[idx]
+        hook_block["Stop"] = entries
+        config[_WAIT_STOP_HOOK_KEY] = hook_block
+        return config, True
+    entries.append(new_entry)
+    hook_block["Stop"] = entries
+    config[_WAIT_STOP_HOOK_KEY] = hook_block
+    return config, True
+
+
+def _uninstall_wait_stop(config: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    raw_block = config.get(_WAIT_STOP_HOOK_KEY)
+    if not isinstance(raw_block, dict):
+        return dict(config), False
+    raw_entries = raw_block.get("Stop")
+    if not isinstance(raw_entries, list):
+        return dict(config), False
+    owned = [i for i, e in enumerate(raw_entries) if _is_owned_entry(e)]
+    if not owned:
+        return dict(config), False
+    kept = [e for e in raw_entries if not _is_owned_entry(e)]
+    config = dict(config)
+    hook_block = dict(raw_block)
+    if kept:
+        hook_block["Stop"] = kept
+        config[_WAIT_STOP_HOOK_KEY] = hook_block
+    else:
+        hook_block.pop("Stop", None)
+        if hook_block:
+            config[_WAIT_STOP_HOOK_KEY] = hook_block
+        else:
+            config.pop(_WAIT_STOP_HOOK_KEY, None)
+    return config, True
+
+
 def _uninstall(config: dict[str, Any], harness: str) -> tuple[dict[str, Any], bool]:
     config = dict(config)
     changed = _drop_legacy_owned(config, harness)
@@ -268,6 +364,7 @@ _USAGE = """\
 Usage:
   swarph install-wake-hook [--harness claude|codex|cursor|muse|antigravity]
                            [--scope user|project] [--uninstall] [--dry-run]
+                           [--wait-stop] [--max-wait-s N]
 
 
 Installs the silent-wake session-start hook (board card #482). The product
@@ -279,6 +376,8 @@ inbox.log is missing or stale. Unknown harnesses are refused loudly.
 box-global file arms one cell's wake for every session on the box and
 silently evicts the last installed cell's. Omit --cell and the hook
 resolves the cell at runtime from the tmux session name.
+With --harness antigravity --wait-stop, installs (or removes) the
+swarph-mesh-wait-stop Stop hook to keep `swarph mesh wait --once` armed.
 """
 
 
@@ -299,6 +398,18 @@ def run_install_wake_hook(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--scope", choices=("user", "project"), default="user")
     p.add_argument("--uninstall", action="store_true")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument(
+        "--wait-stop",
+        action="store_true",
+        help="for --harness antigravity, install (or uninstall) the "
+        "swarph-mesh-wait-stop Stop hook keeping `swarph mesh wait --once` armed",
+    )
+    p.add_argument(
+        "--max-wait-s",
+        type=int,
+        default=1500,
+        help="positive integer max-wait-s passed to the wait-stop hook (default: 1500)",
+    )
 
     if not argv and not sys.stdin.isatty():
         print(_USAGE, file=sys.stderr)
@@ -308,6 +419,14 @@ def run_install_wake_hook(argv: Optional[list[str]] = None) -> int:
         args = p.parse_args(argv)
     except SystemExit as exc:
         return int(exc.code or 0)
+
+    if args.max_wait_s <= 0:
+        print(
+            "swarph install-wake-hook: LOUD REFUSAL — --max-wait-s must be a "
+            f"positive integer (got {args.max_wait_s}). Nothing was written.",
+            file=sys.stderr,
+        )
+        return 2
 
     harness = (args.harness or "").strip().lower() or _detect_harness()
     if harness not in _KNOWN_HARNESSES:
@@ -323,6 +442,15 @@ def run_install_wake_hook(argv: Optional[list[str]] = None) -> int:
             "armed-looking-but-deaf cell, which is the failure this card "
             "exists to eliminate. Pass --harness explicitly if detection "
             "missed, or arm a watch manually.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.wait_stop and harness != "antigravity":
+        print(
+            "swarph install-wake-hook: LOUD REFUSAL — --wait-stop is only "
+            f"supported for --harness antigravity (got {harness!r}). "
+            "Nothing was written.",
             file=sys.stderr,
         )
         return 2
@@ -382,10 +510,20 @@ def run_install_wake_hook(argv: Optional[list[str]] = None) -> int:
                 file=sys.stderr,
             )
 
-    target.parent.mkdir(parents=True, exist_ok=True)
+    if not args.dry_run:
+        target.parent.mkdir(parents=True, exist_ok=True)
     before = _read_config(target)
 
-    if args.uninstall:
+    if args.wait_stop:
+        if args.uninstall:
+            after, changed = _uninstall_wait_stop(before)
+            action = "uninstall"
+        else:
+            after, changed = _install_wait_stop(
+                before, cell=args.cell, max_wait_s=args.max_wait_s
+            )
+            action = "install"
+    elif args.uninstall:
         after, changed = _uninstall(before, harness)
         action = "uninstall"
     else:
@@ -442,13 +580,19 @@ def run_install_wake_hook(argv: Optional[list[str]] = None) -> int:
         return 2
     print(f"swarph install-wake-hook: {action}ed at {target}.", file=sys.stderr)
     if action == "install":
-        product = (
-            "arm-instruction (the session-start hook emits the "
-            "tail -F inbox.log | dm_notify_filter watch as session context)"
-            if harness in ("claude", "codex", "muse", "cursor")
-            else "verify-and-report (the session-start hook checks the "
-            "swarph monitor's push sink and says loudly if none exists)"
-        )
+        if args.wait_stop:
+            product = (
+                "wait-stop (the Antigravity Stop hook keeps `swarph mesh wait --once` "
+                "armed before going idle)"
+            )
+        else:
+            product = (
+                "arm-instruction (the session-start hook emits the "
+                "tail -F inbox.log | dm_notify_filter watch as session context)"
+                if harness in ("claude", "codex", "muse", "cursor")
+                else "verify-and-report (the session-start hook checks the "
+                "swarph monitor's push sink and says loudly if none exists)"
+            )
         print(f"Product for {harness}: {product}.", file=sys.stderr)
         print(
             "Complement: card #487 covers the armed watch going silent "
