@@ -619,8 +619,12 @@ def _handle_antigravity_stop(cell: Optional[str], max_wait_s: int) -> int:
         if not isinstance(payload, dict) or not payload:
             return _emit_stop({})
 
+        _STOP_CLEAN_REASONS = ("model_stop", "NO_TOOL_CALL")
+        if payload.get("error"):
+            return _emit_stop({})
+
         term_reason = payload.get("terminationReason")
-        if term_reason is not None and term_reason != "model_stop":
+        if term_reason is not None and term_reason not in _STOP_CLEAN_REASONS:
             return _emit_stop({})
 
         if payload.get("fullyIdle") is not True:

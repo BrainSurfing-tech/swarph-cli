@@ -380,6 +380,49 @@ def test_stop_unexpected_exception_fails_open(isolated_env, monkeypatch, capsys)
     assert json.loads(capsys.readouterr().out) == {}
 
 
+def test_stop_real_agy_1520_no_tool_call_payload_continues(
+    isolated_env, monkeypatch, capsys
+):
+    _make_sidecar(isolated_env, "demo-cell", fresh_inbox=True)
+    live_payload = {
+        "artifactDirectoryPath": "/tmp/artifacts/conv-123",
+        "continuationActive": False,
+        "conversationId": "conv-123",
+        "cwd": "/tmp/ws",
+        "error": "",
+        "executionNum": 0,
+        "fullyIdle": True,
+        "hookEventName": "Stop",
+        "lastUserInput": "hello",
+        "modelName": "demo-model",
+        "terminationReason": "NO_TOOL_CALL",
+        "transcriptPath": "/tmp/transcripts/conv-123.jsonl",
+        "workspacePaths": ["/tmp/ws"],
+    }
+    rc, out = _run_stop(monkeypatch, capsys, payload=live_payload)
+    assert rc == 0
+    assert out["decision"] == "continue"
+    assert "demo-cell" in out["reason"]
+    assert "swarph mesh wait --once --as demo-cell --max-wait-s 1500" in out["reason"]
+
+
+@pytest.mark.parametrize("reason", ["NO_TOOL_CALL", "model_stop"])
+def test_stop_non_empty_error_allows_stop(isolated_env, monkeypatch, capsys, reason):
+    _make_sidecar(isolated_env, "demo-cell", fresh_inbox=True)
+    rc, out = _run_stop(
+        monkeypatch,
+        capsys,
+        payload={
+            "fullyIdle": True,
+            "terminationReason": reason,
+            "executionNum": 0,
+            "error": "upstream execution error",
+        },
+    )
+    assert rc == 0
+    assert out == {}
+
+
 # ---------------------------------------------------------------------------
 # install-wake-hook --harness antigravity --wait-stop
 # ---------------------------------------------------------------------------
