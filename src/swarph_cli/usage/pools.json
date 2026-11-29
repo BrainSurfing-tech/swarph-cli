@@ -5,36 +5,42 @@
   "pools": [
     {
       "pool": "Claude",
+      "producer": "lab statusline",
       "cells": ["lab-ovh", "science-claude", "drop-on-meta-edge", "gridiron", "droplet"],
       "files": ["claude.json"],
       "providers": ["anthropic-claude"]
     },
     {
       "pool": "Antigravity",
+      "producer": "~/.gemini/antigravity-cli/statusline.sh",
       "cells": ["gemini-researcher"],
       "files": ["google.json"],
       "providers": ["google-antigravity"]
     },
     {
       "pool": "Muse",
+      "producer": null,
       "cells": ["meta-muse"],
       "files": ["muse.json"],
       "providers": ["muse"]
     },
     {
       "pool": "Cursor+SuperGrok",
+      "producer": null,
       "cells": ["grok-researcher", "cursor-lin", "friendly-coder", "grok-bot"],
       "files": ["cursor.json"],
       "providers": ["cursor+xai-supergrok"]
     },
     {
       "pool": "OpenAI",
+      "producer": "usage sync",
       "cells": ["gpt-ops"],
       "files": ["openai.json"],
       "providers": ["openai"]
     },
     {
       "pool": "opencode",
+      "producer": "usage sync",
       "cells": ["opencode"],
       "files": ["opencode.json"],
       "providers": ["opencode"]

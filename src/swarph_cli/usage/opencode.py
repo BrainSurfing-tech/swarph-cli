@@ -143,6 +143,7 @@ def build_document(usage: dict, *, read_at: datetime) -> dict:
     return {
         "provider": PROVIDER,
         "source": SOURCE,
+        "plan": "Go",
         "read_at": _iso_z(read_at),
         "windows": windows_from_usage(usage),
     }

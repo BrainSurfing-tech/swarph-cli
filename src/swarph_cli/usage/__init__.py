@@ -133,6 +133,9 @@ def _validate_pool_map(data, *, where: str) -> dict:
                 f"{label} duplicates pool name {name!r} "
                 f"(the second entry's cells would be dropped)")
         seen_names.add(name)
+        producer = entry.get("producer")
+        if producer is not None and (not isinstance(producer, str) or not producer.strip()):
+            raise ValueError(f"{label} ({name}): producer must be a name or null")
         for key in ("files", "providers", "cells"):
             if key in entry and not isinstance(entry[key], list):
                 raise ValueError(
@@ -216,7 +219,19 @@ def windows_from_file(path: Path) -> "tuple | None":
     used% = 100 * (1 - remaining_fraction). Unknown shapes are ignored
     (None), never zeroed.
     """
-    document = read_document(path)
+    return _windows_from_document(read_document(path))
+
+
+def plan_from_document(document: dict) -> "str | None":
+    """The plan name already supplied by the producer, or unknown."""
+    for key in ("plan", "plan_type", "plan_tier", "tier"):
+        value = document.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _windows_from_document(document: "dict | None") -> "tuple | None":
     if document is None:
         return None
     read_at = parse_time(document.get("read_at"))
@@ -269,21 +284,42 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
     """One row per pool+window in map order; missing pools keep a row."""
     moment = now or datetime.now(timezone.utc)
     stale_after_h = float(pool_map.get("stale_after_hours", 6))
+    prev_map = (snapshot or {}).get("readings")
+    if not isinstance(prev_map, dict):
+        prev_map = {}
+    newest_by_pool: dict = {}
+    for key, reading in prev_map.items():
+        if not isinstance(reading, dict):
+            continue
+        previous_at = parse_time(reading.get("read_at"))
+        name = key.partition("\x00")[0]
+        if previous_at is not None and (
+            name not in newest_by_pool or previous_at > newest_by_pool[name][0]
+        ):
+            newest_by_pool[name] = previous_at, reading
     seen: dict = {}
     for path in _pool_files(Path(usage_dir)):
         document = read_document(path)
-        provider = (document.get("provider") if document else None)
-        pool = pool_for_file(pool_map, path.name, provider)
+        if document is None:
+            continue
+        pool = pool_for_file(pool_map, path.name, document.get("provider"))
         if pool is None:
             continue
-        parsed = windows_from_file(path)
+        parsed = _windows_from_document(document)
         if not parsed:
             continue
+        plan = plan_from_document(document)
+        previous_at, previous = newest_by_pool.get(pool["pool"], (None, {}))
+        previous_plan = plan_from_document(previous)
         for window, used, resets_iso, read_iso, _prov, source in parsed:
             key = (pool["pool"], window)
             if key in seen:
                 continue
             read_at = parse_time(read_iso)
+            plan_changed = plan is not None and previous_plan is not None and (
+                plan != previous_plan
+                or (read_at == previous_at and bool(previous.get("plan_changed")))
+            )
             resets_at = parse_time(resets_iso)
             age_h = (moment - read_at).total_seconds() / 3600.0
             stale = age_h > stale_after_h
@@ -294,6 +330,9 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
                 "window": window,
                 "cells": list(pool.get("cells") or []),
                 "source": source,
+                "producer": pool.get("producer"),
+                "plan": plan,
+                "plan_changed": plan_changed,
                 "used_pct": used,
                 "resets_at": resets_iso,
                 "resets_in_h": resets_in_h,
@@ -306,12 +345,9 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
                 # readings are incomparable). Blank burn, never negative.
                 "reset": False,
             }
-            if snapshot is not None:
-                prev_map = snapshot.get("readings")
-                if not isinstance(prev_map, dict):
-                    prev_map = {}
+            if not plan_changed:
                 prev = prev_map.get(f"{pool['pool']}\x00{window}")
-                if isinstance(prev, dict):
+                if isinstance(prev, dict) and plan_from_document(prev) == plan:
                     prev_read = parse_time(prev.get("read_at"))
                     prev_used = prev.get("used_percentage")
                     if (prev_read is not None and read_at is not None
@@ -366,6 +402,9 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
                 "window": None,
                 "cells": list(pool.get("cells") or []),
                 "source": None,
+                "producer": pool.get("producer"),
+                "plan": None,
+                "plan_changed": False,
                 "used_pct": None,
                 "resets_at": None,
                 "resets_in_h": None,
@@ -421,6 +460,8 @@ def save_snapshot(usage_dir: Path, rows: list, snapshot: dict) -> None:
                 "used_percentage": row["used_pct"],
                 "read_at": row["read_at"],
                 "source": row["source"],
+                "plan": row.get("plan"),
+                "plan_changed": bool(row.get("plan_changed")),
                 "resets_at": row["resets_at"],
                 "burn_per_h": row["burn_per_h"],
                 "reset": bool(row.get("reset")),
@@ -472,7 +513,7 @@ def _fmt_burn(burn) -> str:
 def render_table(rows: list) -> str:
     """The one pools table: pool, used %, resets, age, burn/h, note."""
     widths = {"pool": 4, "window": 6, "used": 5, "resets": 6, "in": 2,
-              "age": 3, "burn": 6, "note": 4}
+              "age": 3, "burn": 6, "note": 4, "plan": 4, "producer": 8}
     body = []
     for row in rows:
         resets_utc, in_h = _fmt_resets(row)
@@ -485,6 +526,8 @@ def render_table(rows: list) -> str:
                 parts.append("RESET")
             if row["stale"]:
                 parts.append("STALE")
+            if row.get("plan_changed"):
+                parts.append("PLAN-CHANGED")
             note = "+".join(parts)
         cells = {
             "pool": row["pool"],
@@ -495,6 +538,8 @@ def render_table(rows: list) -> str:
             "age": _fmt_age(row["age_h"]),
             "burn": _fmt_burn(row["burn_per_h"]),
             "note": note,
+            "plan": row.get("plan") or "unknown",
+            "producer": row.get("producer") or "NO PRODUCER",
         }
         body.append(cells)
         for key, value in cells.items():
@@ -502,7 +547,8 @@ def render_table(rows: list) -> str:
     header = (f"{'pool':<{widths['pool']}}  {'window':<{widths['window']}}  "
               f"{'used':>{widths['used']}}  {'resets (UTC)':<{widths['resets']}}  "
               f"{'in':<{widths['in']}}  {'age':<{widths['age']}}  "
-              f"{'burn/h':<{widths['burn']}}  {'note':<{widths['note']}}")
+              f"{'burn/h':<{widths['burn']}}  {'note':<{widths['note']}}  "
+              f"{'plan':<{widths['plan']}}  {'producer':<{widths['producer']}}")
     lines = [header, "-" * len(header)]
     for cells in body:
         lines.append(
@@ -513,7 +559,9 @@ def render_table(rows: list) -> str:
             f"{cells['in']:<{widths['in']}}  "
             f"{cells['age']:<{widths['age']}}  "
             f"{cells['burn']:<{widths['burn']}}  "
-            f"{cells['note']:<{widths['note']}}".rstrip())
+            f"{cells['note']:<{widths['note']}}  "
+            f"{cells['plan']:<{widths['plan']}}  "
+            f"{cells['producer']:<{widths['producer']}}".rstrip())
     return "\n".join(lines) + "\n"
 
 
@@ -526,6 +574,9 @@ def rows_to_json(rows: list) -> dict:
             "window": row["window"],
             "cells": row["cells"],
             "source": row["source"],
+            "producer": row.get("producer"),
+            "plan": row.get("plan"),
+            "plan_changed": bool(row.get("plan_changed")),
             "used_pct": row["used_pct"],
             "resets_at": row["resets_at"],
             "resets_in_h": (None if row["resets_in_h"] is None
