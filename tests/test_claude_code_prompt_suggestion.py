@@ -172,7 +172,8 @@ def test_dim_text_above_the_box_is_not_the_composer(monkeypatch):
 class _Calls(list):
     """The send-keys/capture log, plus the fake pane's state: ``typed`` (the
     literals that landed), ``pane["base"]`` (the row shown when nothing is
-    typed) and ``pane["lands"]`` (overrides ``lands`` once set)."""
+    typed), ``pane["lands"]`` (overrides ``lands`` once set) and
+    ``pane["typed_dim"]`` (draw what landed dim)."""
 
 
 def _fake_tmux(monkeypatch, *, lands: bool, suggestion: str = SUGGESTION_ROW,
@@ -184,7 +185,7 @@ def _fake_tmux(monkeypatch, *, lands: bool, suggestion: str = SUGGESTION_ROW,
     calls.typed, calls.pane = typed, pane
 
     def screen():
-        row = f"\x1b[0m❯\xa0{typed[-1]}\x1b[0m" if typed else pane["base"]
+        row = _row(typed[-1], dim=pane.get("typed_dim", False)) if typed else pane["base"]
         return _screens(row, upper=upper)[1]
 
     def fake_run(argv, **kw):
@@ -483,6 +484,75 @@ def test_nudge_needs_the_exact_token_not_a_match_inside_more_text(monkeypatch, m
     led = {"wake_token": tok}
     mesh.TmuxSink("some-cell").deliver(_State(led), [], 2)
     assert _enters(calls) == []
+
+
+# --- the dim veto (ruling 108797: veto only) -----------------------------------
+
+
+def test_human_enter_then_echo_gets_no_enter(monkeypatch):
+    # The late literal landed, a human submitted it between polls, and
+    # Claude Code drew it back as the dim suggestion, token included. The
+    # plain read equals the token, but the styled read proves the row dim:
+    # no Enter, and the token retires.
+    calls = _fake_tmux(monkeypatch, lands=False)
+    led: dict = {}
+    sink = mesh.TmuxSink("some-cell")
+    sink.deliver(_State(led), [], 1)
+    (literal,) = _literals(calls)
+    assert led["wake_token"] == literal
+    calls.pane["base"] = _row(literal, dim=True)
+    assert sink.deliver(_State(led), [], 1) is None
+    assert "wake_token" not in led
+    assert "drawn dim" in sink.deferred_reason
+    assert _enters(calls) == []
+
+
+@pytest.mark.parametrize("path", ["standing", "fresh"])
+def test_dim_echo_of_our_token_is_vetoed_and_retired(monkeypatch, path):
+    tok = f"{mesh._MUSE_WAKE_PROMPT} wake-k3f9x2"
+    calls = _fake_tmux(monkeypatch, lands=False, suggestion=_row(tok, dim=True))
+    led = {"wake_token": tok}
+    sink = mesh.TmuxSink("some-cell")
+
+    def state():
+        return _standing(monkeypatch, led) if path == "standing" else _State(led)
+
+    assert sink.deliver(state(), [], 2) is None
+    assert "wake_token" not in led
+    calls.pane["base"] = _row(tok)  # the same text now typed: retired
+    sink.deliver(state(), [], 2)
+    assert _enters(calls) == []
+
+
+def test_typed_literal_drawn_dim_is_vetoed_in_tmux_wake(monkeypatch):
+    calls = _fake_tmux(monkeypatch, lands=True)
+    calls.pane["typed_dim"] = True
+    led: dict = {}
+    assert mesh.TmuxSink("some-cell").deliver(_State(led), [], 1) is None
+    assert len(_literals(calls)) == 1 and _enters(calls) == []
+    assert "wake_token" not in led  # retired, not kept for a later nudge
+
+
+@pytest.mark.parametrize("style", ["unreadable", "unproven"])
+def test_unproven_style_never_vetoes_the_exact_token(monkeypatch, style):
+    # The -e parser never causes a key, and never blocks one: the token
+    # alone decides when the style cannot be proven.
+    tok = f"{mesh._MUSE_WAKE_PROMPT} wake-k3f9x2"
+    upper = NAMED_RULE + ("\x1b[38;9;2m" if style == "unproven" else "")
+    calls = _fake_tmux(monkeypatch, lands=False, suggestion=f"❯\xa0{tok}",
+                       after_enter="❯", upper=upper)
+    if style == "unreadable":
+        monkeypatch.setattr(mesh, "_capture_pane_ansi", lambda target: None)
+    led = {"wake_token": tok}
+    assert mesh.TmuxSink("some-cell").deliver(_standing(monkeypatch, led), [], 2) is True
+    assert _keys(calls) == ["Enter"]
+
+
+def test_unreadable_style_never_vetoes_tmux_wake(monkeypatch):
+    calls = _fake_tmux(monkeypatch, lands=True, after_enter="❯")
+    monkeypatch.setattr(mesh, "_capture_pane_ansi", lambda target: None)
+    assert mesh._tmux_wake("some-cell") is True
+    _one_tokened_then_enter(calls)
 
 
 def test_stale_ledger_token_does_not_match_a_new_composer(monkeypatch):

@@ -2003,7 +2003,13 @@ class TmuxSink(Sink):
         _tmux_wake looked). One look per token: a look that does not find it
         retires it, so a later echo of the same text never earns an Enter,
         and the Enter retires it too. Bare wake text, typed or dim, never
-        reaches here."""
+        reaches here.
+
+        Dim veto (ruling 108797, veto only): when the styled read PROVES the
+        exact tokened row dim, Claude Code is echoing our literal as its
+        suggestion after a human submitted it. No Enter, and the token
+        retires. Unreadable or unproven styling never vetoes; the token
+        alone decides."""
         token = led.get("wake_token")
         if not token:
             return (False, None)
@@ -2013,6 +2019,12 @@ class TmuxSink(Sink):
         if _muse_input(seen) != token:
             del led["wake_token"]
             return (False, None)
+        if _muse_composer_style(self.target, token) == "dim":
+            del led["wake_token"]  # vetoed: the token retires
+            self.deferred_reason = ("tokened wake literal is drawn dim (an "
+                                    "echo after a human Enter) — no Enter, "
+                                    "token retired")
+            return (True, None)
         if _agent_running(self.target):
             self.deferred_reason = ("tokened wake literal waits in the "
                                     "composer while a turn runs")
@@ -4232,7 +4244,9 @@ def _cc_wake_literal() -> str:
 
 def _cc_submit(target: str, literal: str) -> Optional[bool]:
     """Submit a tokened literal just typed by _tmux_wake: one Enter, only
-    when the PLAIN composer read equals ``literal`` exactly."""
+    when the PLAIN composer read equals ``literal`` exactly, unless the
+    styled read PROVES that row dim (ruling 108797's veto: no Enter, the
+    token retires, None). Unreadable or unproven styling never vetoes."""
     seen = _capture_pane_lines(target)
     if not seen:
         print("[monitor] tmux wake unverifiable (capture failed); failing "
@@ -4248,7 +4262,14 @@ def _cc_submit(target: str, literal: str) -> Optional[bool]:
               "no Enter sent — wake stays owed", file=sys.stderr, flush=True)
         return False
     tok = _WAKE_TOKENS.get(target)
-    if tok is not None and tok.get("text") == literal:
+    mine = tok is not None and tok.get("text") == literal
+    if _muse_composer_style(target, literal) == "dim":
+        if mine:
+            tok["spent"] = True  # vetoed: retired, never kept on the ledger
+        print("[monitor] tmux wake literal is drawn dim (an echo); no Enter, "
+              "token retired", file=sys.stderr, flush=True)
+        return None
+    if mine:
         tok["spent"] = True  # one Enter per token, ever
     if not _tmux_enter(target):
         return False
