@@ -18,6 +18,8 @@ is dim and the text matches the plain read. Anything else stays busy.
 """
 from __future__ import annotations
 
+import subprocess
+
 import pytest
 
 from swarph_cli.commands import mesh
@@ -117,3 +119,53 @@ def test_dim_text_above_the_box_is_not_the_composer(monkeypatch):
     monkeypatch.setattr(mesh, "_capture_pane_lines", lambda target: plain)
     monkeypatch.setattr(mesh, "_capture_pane_ansi", lambda target: raw)
     assert mesh._composer_state("some-cell") == "busy"
+
+
+# --- the sink: Enter only once the wake text is in the composer ---------------
+#
+# Enter on a Claude Code composer that still shows its suggestion submits the
+# suggestion as the user's own line. If the `-l` literal never lands (psmux
+# drops), the first Enter would forge a prompt ("yes, send it to lab").
+
+
+def _fake_tmux(monkeypatch, *, lands: bool):
+    calls: list[list[str]] = []
+    typed: list[str] = []
+
+    def screen():
+        row = f"\x1b[0m❯\xa0{typed[-1]}\x1b[0m" if typed else SUGGESTION_ROW
+        return _screens(row)[1]
+
+    def fake_run(argv, **kw):
+        calls.append(list(argv))
+        if argv[1] == "capture-pane":
+            raw = screen()
+            out = raw if "-e" in argv else [_plain(r) for r in raw]
+            return subprocess.CompletedProcess(argv, 0, stdout="\n".join(out), stderr="")
+        if argv[1] == "send-keys":
+            if "-l" in argv:
+                if lands:
+                    typed.append(argv[-1])
+            elif argv[-1] == "Enter":
+                typed.clear()
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(mesh.subprocess, "run", fake_run)
+    monkeypatch.setattr(mesh.time, "sleep", lambda _s: None)
+    return calls
+
+
+def _enters(calls):
+    return [c for c in calls if c[1] == "send-keys" and c[-1] == "Enter"]
+
+
+def test_dropped_literal_never_presses_enter_on_a_suggestion(monkeypatch):
+    calls = _fake_tmux(monkeypatch, lands=False)
+    assert mesh._tmux_wake("some-cell") is False
+    assert _enters(calls) == []
+
+
+def test_landed_literal_is_submitted_once(monkeypatch):
+    calls = _fake_tmux(monkeypatch, lands=True)
+    assert mesh._tmux_wake("some-cell") is True
+    assert [c[-1] for c in calls if c[1] == "send-keys"] == [mesh._MUSE_WAKE_PROMPT, "Enter"]

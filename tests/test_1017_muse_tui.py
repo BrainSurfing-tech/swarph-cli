@@ -30,13 +30,30 @@ class _State:
         return self.led
 
 
+def _typed(pane: str, text: str) -> str:
+    """The pane with `text` in its bottom-most bare composer row."""
+    rows = pane.split("\n")
+    i = max(j for j, r in enumerate(rows) if r.strip() == "❯")
+    rows[i] = f"❯ {text}"
+    return "\n".join(rows)
+
+
 def _record(monkeypatch, pane: str):
+    """Fake tmux: a `-l` send types into the composer, Enter submits it.
+    The sink presses Enter only once the wake text shows in the composer."""
     calls: list[list[str]] = []
+    typed: list[str] = []
 
     def fake_run(argv, **kw):
         calls.append(list(argv))
         if len(argv) > 1 and argv[1] == "capture-pane":
-            return subprocess.CompletedProcess(argv, 0, stdout=pane, stderr="")
+            shown = _typed(pane, typed[-1]) if typed else pane
+            return subprocess.CompletedProcess(argv, 0, stdout=shown, stderr="")
+        if len(argv) > 1 and argv[1] == "send-keys":
+            if "-l" in argv:
+                typed.append(argv[-1])
+            elif argv[-1] == "Enter":
+                typed.clear()
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
     monkeypatch.setattr(mesh.subprocess, "run", fake_run)

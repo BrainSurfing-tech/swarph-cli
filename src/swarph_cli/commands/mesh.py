@@ -4083,6 +4083,24 @@ def _tmux_wake(target: str, *, opencode_only: bool = False) -> Optional[bool]:
                 text=True, encoding="utf-8", errors="replace", **bounded,
             )
         time.sleep(_WAKE_SETTLE_S)
+        if inject and _wake_prompt_for(seen) == _MUSE_WAKE_PROMPT and (
+                _copilot_frame(seen) is None):
+            # Claude Code: Enter on a composer that still shows its dim
+            # prompt suggestion SUBMITS the suggestion as the user's own
+            # line. A literal that did not land (psmux -l drops) would turn
+            # the first Enter into a forged prompt. Press Enter only once
+            # the wake text is observed in the composer.
+            landed = _composer_state(target)
+            if landed == "busy":
+                return None
+            if landed != "wake":
+                print(
+                    "[monitor] tmux wake text not observed in the composer; "
+                    "no Enter sent — wake stays owed",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return False
         for _ in range(_WAKE_SUBMIT_ATTEMPTS):
             subprocess.run(
                 ["tmux", "send-keys", "-t", target, "Enter"],
