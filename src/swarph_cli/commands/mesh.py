@@ -3421,10 +3421,23 @@ def _is_cursor_composer_row(line: str) -> bool:
     return row.startswith("→") and not row.startswith("▎")
 
 
+#: A named Claude Code session writes its name into the composer's UPPER rule:
+#: ``──── <name> ─`` (measured on a named Windows/psmux session 2026-11-29).
+#: The label is one run of text with no ``─`` in it, between a long rule run
+#: and a closing ``─``.
+_MUSE_LABELED_RULE = re.compile(r"^─{8,} [^─\s](?:[^─]*[^─\s])? ─+$")
+
+
 def _is_muse_rule(line: str) -> bool:
-    """A muse composer rule is a run of ``─``, measured on 1.4.1."""
+    """A muse composer rule is a run of ``─``, measured on 1.4.1, or that run
+    carrying a session-name label (a named Claude Code session). Without the
+    labeled form, a named session's composer box is not recognised. The gate
+    then falls back to the last-marker rule, which reads a ``› Message from``
+    transcript row as the composer, and defers every tmux wake as busy."""
     s = line.strip()
-    return len(s) >= 8 and "─" in s and set(s) <= {"─"}
+    if len(s) >= 8 and "─" in s and set(s) <= {"─"}:
+        return True
+    return bool(_MUSE_LABELED_RULE.match(s))
 
 
 def _is_muse_status(line: str) -> bool:
