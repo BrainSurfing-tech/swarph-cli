@@ -39,6 +39,7 @@ from swarph_cli.redact import redact_text, encode_outbound_json, redact_opt_out_
 import urllib.request
 from collections import deque
 from collections.abc import MutableMapping
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -2780,6 +2781,8 @@ def _new_ledger() -> dict:
         "last_delivered_id": 0,
         "last_delivery_at": 0.0,
         "consecutive_failures": 0,
+        "first_failure_at": None,
+        "failure_alert_sent": False,
         "deferred_ticks": 0,
         "created_at": time.time(),
     }
@@ -4180,6 +4183,113 @@ def _poll_channel_subscriptions_inner(state: MonitorState) -> None:
         _write_cursor_atomic(state.cursor_path, dict(state.cursor))
 
 
+_DELIVERY_FAILURE_ALERT_S = 15 * 60.0
+
+
+def _delivery_failure_alert_target(self_name: str) -> Optional[str]:
+    """Resolve who receives a 15-minute DELIVERY FAILED streak DM."""
+    from swarph_cli import escalation
+
+    target = escalation.target()
+    if target is None:
+        escalation.say_none("swarph-monitor", "delivery-failure alert target")
+        return None
+    if self_name == target:
+        alt = escalation.alternate()
+        if alt is None:
+            escalation.say_none(
+                "swarph-monitor",
+                "delivery-failure alert alternate",
+                escalation.ENV_ALTERNATE,
+                escalation.KEY_ALTERNATE,
+            )
+            return None
+        return alt
+    return target
+
+
+def _send_delivery_failure_alert(
+    state: MonitorState,
+    sink: Sink,
+    failures: int,
+    first_failure_at: float,
+    detail: str,
+) -> bool:
+    """Send ONE DM reporting a >=15m consecutive DELIVERY FAILED streak."""
+    gateway = getattr(state, "gateway", None)
+    token = getattr(state, "token", None)
+    self_name = getattr(state, "self_name", None)
+    if not gateway or not token or not self_name:
+        return False
+    to_peer = _delivery_failure_alert_target(self_name)
+    if to_peer is None:
+        return False
+    first_iso = datetime.fromtimestamp(first_failure_at, tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    content = (
+        f"DELIVERY FAILED streak (>=15m): cell={self_name} sink={sink.name} "
+        f"failures={failures} first_failure_at={first_iso} ({detail})"
+    )
+    log_prefix = getattr(state, "log_prefix", "[monitor]")
+    try:
+        status, _body = _post_json(
+            f"{gateway.rstrip('/')}/messages",
+            {"from_node": self_name, "to_node": to_peer, "kind": "fyi", "content": content},
+            token,
+        )
+    except (GatewayNotConfigured, OSError, ValueError, RuntimeError) as exc:
+        print(
+            f"{log_prefix} delivery-failure alert failed for {sink.name}: {exc}",
+            file=sys.stderr, flush=True,
+        )
+        return False
+    if 200 <= status < 300:
+        print(
+            f"{log_prefix} delivery-failure alert sent to {to_peer} for {sink.name} "
+            f"({failures} consecutive since {first_iso})",
+            flush=True,
+        )
+        return True
+    print(
+        f"{log_prefix} delivery-failure alert failed (status={status}) for {sink.name}",
+        file=sys.stderr, flush=True,
+    )
+    return False
+
+
+def _record_delivery_success(led: dict, now: float) -> None:
+    led["last_delivery_at"] = now
+    led["consecutive_failures"] = 0
+    led["first_failure_at"] = None
+    led["failure_alert_sent"] = False
+
+
+def _record_delivery_failure(
+    state: MonitorState,
+    sink: Sink,
+    led: dict,
+    now: float,
+    observed: int,
+    detail: str,
+) -> None:
+    failures = int(led.get("consecutive_failures", 0) or 0) + 1
+    led["consecutive_failures"] = failures
+    first = led.get("first_failure_at")
+    if not isinstance(first, (int, float)) or isinstance(first, bool) or first < 0:
+        first = float(now)
+        led["first_failure_at"] = first
+    print(
+        f"{state.log_prefix} DELIVERY FAILED to {sink.name} "
+        f"({led['consecutive_failures']} consecutive) -- DMs up to "
+        f"id {observed} were still observed and archived; {detail}",
+        file=sys.stderr, flush=True,
+    )
+    if not led.get("failure_alert_sent") and (now - float(first)) >= _DELIVERY_FAILURE_ALERT_S:
+        if _send_delivery_failure_alert(state, sink, failures, float(first), detail):
+            led["failure_alert_sent"] = True
+
+
 def _monitor_deliver(state: MonitorState) -> None:
     """Best-effort delivery to every PUSH sink whose ledger lags the cursor.
 
@@ -4325,8 +4435,7 @@ def _monitor_deliver(state: MonitorState) -> None:
                 led["standing_refresh_count"] = refresh_count + 1
                 led["standing_refresh_for_id"] = delivered
                 if outcome:
-                    led["last_delivery_at"] = now
-                    led["consecutive_failures"] = 0
+                    _record_delivery_success(led, now)
                     state.deliveries[sink.name] = state.deliveries.get(sink.name, 0) + 1
                     print(f"{state.log_prefix} standing wake refreshed for "
                           f"{sink.name} (refresh "
@@ -4334,14 +4443,10 @@ def _monitor_deliver(state: MonitorState) -> None:
                           f"for id {delivered}; nothing newly owed)",
                           flush=True)
                 else:
-                    led["consecutive_failures"] = int(led["consecutive_failures"]) + 1
                     detail = getattr(sink, "failure_reason", None) or (
                         "the sink is probably gone (session restart / renamed target)"
                     )
-                    print(f"{state.log_prefix} DELIVERY FAILED to {sink.name} "
-                          f"({led['consecutive_failures']} consecutive) -- DMs up to "
-                          f"id {observed} were still observed and archived; {detail}",
-                          file=sys.stderr, flush=True)
+                    _record_delivery_failure(state, sink, led, now, observed, detail)
                 changed = True
                 continue
             # Something is newly owed: a new DM resets the caught-up
@@ -4405,8 +4510,7 @@ def _monitor_deliver(state: MonitorState) -> None:
                 led["deferred_ticks"] = 0
             if outcome:
                 led["last_delivered_id"] = observed
-                led["last_delivery_at"] = now
-                led["consecutive_failures"] = 0
+                _record_delivery_success(led, now)
                 state.deliveries[sink.name] = state.deliveries.get(sink.name, 0) + 1
                 print(f"{state.log_prefix} delivered to {sink.name} up to id {observed}",
                       flush=True)
@@ -4416,14 +4520,10 @@ def _monitor_deliver(state: MonitorState) -> None:
                         state.gateway, state.token, state.self_name)
             else:
                 # A dead sink is VISIBLE instead of silently freezing anything.
-                led["consecutive_failures"] = int(led["consecutive_failures"]) + 1
                 detail = getattr(sink, "failure_reason", None) or (
                     "the sink is probably gone (session restart / renamed target)"
                 )
-                print(f"{state.log_prefix} DELIVERY FAILED to {sink.name} "
-                      f"({led['consecutive_failures']} consecutive) -- DMs up to "
-                      f"id {observed} were still observed and archived; {detail}",
-                      file=sys.stderr, flush=True)
+                _record_delivery_failure(state, sink, led, now, observed, detail)
             changed = True
 
     if changed:
