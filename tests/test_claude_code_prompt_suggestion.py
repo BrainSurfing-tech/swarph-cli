@@ -259,6 +259,74 @@ def test_deliver_sends_no_enter_on_wake_text_it_never_sent(monkeypatch):
     assert "no Enter without a sent literal" in sink.deferred_reason
 
 
+# --- grouped SGR parameters (validate #7144) ------------------------------------
+#
+# gpt-lc's counterexample: 38:5:7;2 (colon-form indexed colour, then faint) on
+# exactly the wake text read "wake", and the standing deliver pressed Enter on
+# the dim suggestion. A colon group is one parameter; the semicolon forms
+# consume exactly their own fields; the 2 that follows is faint in every case.
+
+COLOUR_FORMS = pytest.mark.parametrize("form", [
+    "38:5:7", "38:2::10:20:30", "38:2:10:20:30", "48:5:7", "48:2::10:20:30",
+    "58:5:7", "58:2::10:20:30",
+    "38;5;7", "38;2;10;20;30", "48;5;7", "48;2;10;20;30", "58;5;7", "58;2;10;20;30",
+])
+
+
+def _coloured_wake(form: str, faint: bool) -> str:
+    sgr = f"{form};2" if faint else form
+    return f"\x1b[0m❯\xa0\x1b[{sgr}m{mesh._MUSE_WAKE_PROMPT}\x1b[0m"
+
+
+@COLOUR_FORMS
+def test_colour_then_faint_reads_clear(monkeypatch, form):
+    assert _state(monkeypatch, _coloured_wake(form, True)) == "clear"
+
+
+@COLOUR_FORMS
+def test_colour_without_faint_reads_typed(monkeypatch, form):
+    assert _state(monkeypatch, _coloured_wake(form, False)) == "wake"
+
+
+@pytest.mark.parametrize("sgr", ["38;5", "38;2;10;20", "38;9;2", "48"])
+def test_malformed_colour_is_unproven(monkeypatch, sgr):
+    row = f"\x1b[0m❯\xa0\x1b[{sgr}m{mesh._MUSE_WAKE_PROMPT}\x1b[0m"
+    assert _state(monkeypatch, row) == "busy"
+
+
+@COLOUR_FORMS
+def test_colour_then_faint_never_reaches_enter(monkeypatch, form):
+    calls = _fake_tmux(monkeypatch, lands=False, suggestion=_coloured_wake(form, True))
+    assert mesh._tmux_wake("some-cell") is False
+    assert mesh.TmuxSink("some-cell").deliver(_State({}), [], 1) is not True
+    assert _enters(calls) == []
+
+
+def _standing(monkeypatch):
+    from swarph_cli.commands import watchdog
+    monkeypatch.setattr(watchdog, "_gateway_unread_count", lambda *a, **k: 1)
+    return _State({"wake_outstanding": True,
+                   "last_wake_injected_at": mesh.time.time()})
+
+
+@COLOUR_FORMS
+def test_standing_wake_withholds_enter_on_a_faint_suggestion(monkeypatch, form):
+    # The #7144 trace: a standing wake (this ledger sent the literal earlier)
+    # must not nudge Enter onto a dim suggestion equal to the wake prompt.
+    calls = _fake_tmux(monkeypatch, lands=False, suggestion=_coloured_wake(form, True))
+    mesh.TmuxSink("some-cell").deliver(_standing(monkeypatch), [], 2)
+    assert _enters(calls) == []
+
+
+@COLOUR_FORMS
+def test_standing_wake_nudges_proven_typed_wake_text_once(monkeypatch, form):
+    # Ruling 108758 kept the standing nudge for text this ledger's literal
+    # left; coloured but not faint is typed, so it gets exactly one Enter.
+    calls = _fake_tmux(monkeypatch, lands=False, suggestion=_coloured_wake(form, False))
+    assert mesh.TmuxSink("some-cell").deliver(_standing(monkeypatch), [], 2) is True
+    assert _keys(calls) == ["Enter"]
+
+
 def test_stock_muse_keeps_the_fresh_nudge(monkeypatch):
     # Control: the same wake text in the stock muse-1017 composer keeps base
     # behaviour (one Enter, delivered). Only Claude Code panes lose the nudge.

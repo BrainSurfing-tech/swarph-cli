@@ -3716,9 +3716,11 @@ def _after_marker_style(raw: str) -> Optional[tuple[str, str]]:
     """The text after the ``❯`` and how it is drawn: ``"dim"`` when every
     visible character after the marker is dim (SGR 2), ``"plain"`` when
     none is, ``"mixed"`` otherwise. None when the row does not start with
-    the marker or holds no text after it. A 38/48/58 colour sequence
-    consumes its own parameters, so ``38;5;2`` is a colour index, never
-    dim."""
+    the marker or holds no text after it, or when a 38/48/58 colour
+    sequence is malformed. A colour sequence consumes exactly its own
+    parameters (a colon group is one parameter; ``38;5;n`` three;
+    ``38;2;r;g;b`` five), so ``38;5;2`` is a colour index, never dim, and
+    the 2 in ``38:5:7;2`` is faint."""
     dim = False
     seen_marker = False
     saw_dim = saw_plain = False
@@ -3745,13 +3747,26 @@ def _after_marker_style(raw: str) -> Optional[tuple[str, str]]:
         sgr = _SGR.fullmatch(m.group(0))
         if sgr is None:
             continue
-        params = [p.split(":")[0] for p in (sgr.group(1) or "0").split(";")]
+        groups = (sgr.group(1) or "0").split(";")
         i = 0
-        while i < len(params):
-            code = int(params[i]) if params[i].isdigit() else 0
+        while i < len(groups):
+            # A colon-joined group (38:5:7, 38:2::r:g:b, 4:3) is ONE
+            # parameter: its subparameters never reach the next group, so
+            # the 2 in 38:5:7;2 is faint (validate #7144).
+            head = groups[i].split(":")[0]
+            code = int(head) if head.isdigit() else 0
             if code in (38, 48, 58):
-                mode = params[i + 1] if i + 1 < len(params) else ""
-                i += 3 if mode == "5" else 5 if mode == "2" else 1
+                if ":" in groups[i]:
+                    i += 1
+                    continue
+                # Semicolon form: 38;5;n and 38;2;r;g;b consume exactly
+                # their own fields. Any other mode, or missing fields, is
+                # styling this walk cannot prove: unproven, never plain.
+                mode = groups[i + 1] if i + 1 < len(groups) else ""
+                width = 3 if mode == "5" else 5 if mode == "2" else 0
+                if not width or i + width > len(groups):
+                    return None
+                i += width
                 continue
             if code == 0 or code == 22:
                 dim = False
