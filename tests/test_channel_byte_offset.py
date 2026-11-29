@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from swarph_cli.channel import Channel
 
 
@@ -75,3 +77,30 @@ def test_a_shrunk_inbox_rereads_from_the_start_without_repushing(tmp_path):
     chan.inbox.write_bytes((_row(3) + "\n").encode())  # same file, shorter content
     chan.cursor["inode"] = chan.inbox.stat().st_ino
     assert _pushed_ids(chan.poll(now=1_001)) == ["3"]
+
+
+def _dated(i, created_at):
+    return json.dumps({
+        "id": i, "from_node": "lab-ovh", "to_node": "workstation-lc",
+        "kind": "status", "content": "hello", "card": 1, "created_at": created_at,
+    })
+
+
+@pytest.mark.parametrize("held_back", ["\r\n", "}\r\n"], ids=["newline-late", "brace-late"])
+def test_first_start_classifies_only_complete_lines(tmp_path, held_back):
+    """gpt-lc validate #7097: first start must classify on the same last-newline
+    snapshot that delivery reads. A JSON-complete row 2 (created_at=940, older than
+    the 30 s grace at now=1000) with no newline yet used to be classified stale
+    (cursor 2, offset 0), so it was never pushed once its CRLF landed. A row missing
+    its closing brace was pushed once. Both shapes are the same half-written line,
+    so both must be pushed exactly once."""
+    tail = _dated(2, 940) + "\r\n"
+    cut = len(held_back)
+    chan = _chan(tmp_path, (_dated(1, 900) + "\r\n" + tail[:-cut]).encode())
+    assert _pushed_ids(chan.poll(now=1_000)) == []
+    assert chan.cursor["last_pushed_id"] == 1  # row 1 is stale; row 2 is not read yet
+    assert chan.cursor["offset"] == len((_dated(1, 900) + "\r\n").encode())
+    _append(chan, tail[-cut:].encode())
+    assert _pushed_ids(chan.poll(now=1_001)) == ["2"]
+    assert _pushed_ids(chan.poll(now=1_002)) == []  # exactly once
+    assert chan.cursor["offset"] == chan.inbox.stat().st_size

@@ -147,8 +147,14 @@ class Channel:
             return notes
         st = self.inbox.stat()
         data = self.inbox.read_bytes()
-        text = data.decode("utf-8", errors="replace")
-        rows = _rows(text)
+        # One snapshot for every reader in this poll: the bytes up to the last
+        # newline. A half-written tail is not a row yet. First-start
+        # classification, delivery, the held lookup and inbox_newest_id all
+        # read the same lines, so a JSON-complete tail without its newline is
+        # neither classified stale (and lost) nor delivered early (gpt-lc
+        # validate #7097).
+        complete = data.rfind(b"\n") + 1
+        rows = _rows(data[:complete].decode("utf-8", errors="replace"))
         newest = max((int(r["id"]) for r in rows if str(r.get("id", "")).isdigit()), default=None)
         if self.cursor is None:
             stale = []
@@ -182,7 +188,7 @@ class Channel:
         # one char further past each line, every later DM was read from
         # mid-line, failed to parse and was dropped while the heartbeat said
         # STALLED. Only whole lines are read; a half-written tail waits.
-        end = max(offset, data.rfind(b"\n") + 1)
+        end = max(offset, complete)
         fresh = _rows(data[offset:end].decode("utf-8", errors="replace"))
         last = self.cursor.get("last_pushed_id")
         last_i = int(last) if last is not None else -1
