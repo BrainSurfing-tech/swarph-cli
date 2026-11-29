@@ -2220,6 +2220,15 @@ class TmuxSink(Sink):
             # submitting it — and the queue is input-gated. Defer to idle.
             if _agent_running(self.target):
                 return None
+            # Claude Code: no literal was sent for this wake text, so an
+            # Enter here would report a delivery that sent none. Defer; the
+            # wake stays owed. Stock muse keeps the nudge.
+            seen = _capture_pane_lines(self.target)
+            if seen and _is_claude_code_pane(seen):
+                self.deferred_reason = (
+                    "Claude Code composer holds wake text this ledger never "
+                    "sent — no Enter without a sent literal")
+                return None
             if _tmux_enter(self.target):
                 led["wake_outstanding"] = True
                 # The wake text was OBSERVED already sitting in this pane, so
@@ -3703,12 +3712,16 @@ def _capture_pane_ansi(target: str) -> Optional[list[str]]:
     return [ln for ln in (r.stdout or "").splitlines() if _strip_ansi(ln).strip()]
 
 
-def _dim_only_after_marker(raw: str) -> Optional[str]:
-    """The text after the ``❯`` when every visible character after it is
-    dim (SGR 2), else None. A 38/48/58 colour sequence consumes its own
-    parameters, so ``38;5;2`` is a colour index, never dim."""
+def _after_marker_style(raw: str) -> Optional[tuple[str, str]]:
+    """The text after the ``❯`` and how it is drawn: ``"dim"`` when every
+    visible character after the marker is dim (SGR 2), ``"plain"`` when
+    none is, ``"mixed"`` otherwise. None when the row does not start with
+    the marker or holds no text after it. A 38/48/58 colour sequence
+    consumes its own parameters, so ``38;5;2`` is a colour index, never
+    dim."""
     dim = False
     seen_marker = False
+    saw_dim = saw_plain = False
     out: list[str] = []
     pos = 0
     for m in list(_ANSI_ESCAPE.finditer(raw)) + [None]:
@@ -3720,8 +3733,11 @@ def _dim_only_after_marker(raw: str) -> Optional[str]:
                 elif not ch.isspace():
                     return None
                 continue
-            if not ch.isspace() and not dim:
-                return None
+            if not ch.isspace():
+                if dim:
+                    saw_dim = True
+                else:
+                    saw_plain = True
             out.append(ch)
         if m is None:
             break
@@ -3743,29 +3759,54 @@ def _dim_only_after_marker(raw: str) -> Optional[str]:
                 dim = True
             i += 1
     text = "".join(out).strip()
-    return text if seen_marker and text else None
+    if not (seen_marker and text):
+        return None
+    return text, ("mixed" if saw_dim and saw_plain else "dim" if saw_dim else "plain")
 
 
-def _muse_suggestion_only(target: str, text: str) -> bool:
-    """True when the busy-looking composer text is Claude Code's dim prompt
-    suggestion, not a human's line (measured on workstation-lc 2026-11-29:
-    the idle composer row is ``❯`` then ``ESC[0;2m<suggestion>``).
+def _muse_composer_style(target: str, text: Optional[str]) -> Optional[str]:
+    """How the live muse composer's text is drawn, read again with ``-e``:
+    ``"dim"`` is Claude Code's prompt suggestion (measured on workstation-lc
+    2026-11-29: the idle composer row is ``❯`` then ``ESC[0;2m<suggestion>``),
+    ``"plain"`` is typed text. Either only when the styled row's text equals
+    ``text``, the plain read. None for an unreadable capture, a changed
+    screen, or a row that is partly dim.
 
-    Re-reads the pane with ``-e``. The boxed composer row is found the
-    same way as _muse_input, on the stripped rows. True only when every
-    visible character after the marker is dim AND that text equals the
-    plain read; an unreadable capture or a changed screen stays busy."""
+    The boxed composer row is found the same way as _muse_input, on the
+    stripped rows."""
+    if not text:
+        return None
     raw_lines = _capture_pane_ansi(target)
     if not raw_lines:
-        return False
+        return None
     raw_tail = raw_lines[-_CURSOR_COMPOSER_TAIL:]
     tail = [_strip_ansi(ln) for ln in raw_tail]
     for i in range(len(tail) - 1, -1, -1):
         if (_is_cursor_composer_row(tail[i]) or _is_grok_composer_row(tail, i)
                 or _is_opencode_composer_row(tail[i])):
+            return None
+        if _is_muse_composer_row(tail, i):
+            got = _after_marker_style(raw_tail[i])
+            if got is None or got[0] != text or got[1] == "mixed":
+                return None
+            return got[1]
+    return None
+
+
+def _is_claude_code_pane(lines: list[str]) -> bool:
+    """A muse-kind box drawn by Claude Code: its permission-mode row
+    (``⏵⏵ <mode> on``, ``⏸ plan mode on``) sits under the box. Stock muse
+    never draws one. In its default mode Claude Code draws no such row and
+    the pane reads as muse; a dim suggestion is still caught by the styled
+    read."""
+    tail = _nonempty_tail(lines, _CURSOR_COMPOSER_TAIL)
+    for i in range(len(tail) - 1, -1, -1):
+        if (_is_cursor_composer_row(tail[i]) or _is_grok_composer_row(tail, i)
+                or _is_opencode_composer_row(tail[i])):
             return False
         if _is_muse_composer_row(tail, i):
-            return _dim_only_after_marker(raw_tail[i]) == text
+            return any(_CLAUDE_CODE_MODE_FOOTER.match(ln.strip())
+                       for ln in tail[i + 2:i + 6])
     return False
 
 
@@ -3949,12 +3990,19 @@ def _composer_state(target: str) -> Optional[str]:
         return _grok_composer_state(lines)
     if _is_muse_pane(lines):
         state = _muse_composer_state(lines)
-        # Claude Code draws a dim prompt suggestion in an IDLE composer; the
-        # plain capture cannot tell it from typed text. A busy or wake read
-        # pays for the second, styled capture: the suggestion can BE the wake
-        # prompt (the last prompt submitted), and dim wake text is not ours.
-        if state in ("busy", "wake") and _muse_suggestion_only(target, _muse_input(lines)):
-            return "clear"
+        # Claude Code draws a dim prompt suggestion in an IDLE composer, and
+        # the plain capture cannot tell it from typed text; the suggestion
+        # can BE the wake prompt (the last prompt submitted). A busy or wake
+        # read is re-read with -e: dim text is neither ours nor a human's,
+        # so it reads clear. Wake text counts as ours only when proven typed:
+        # anything the styled read cannot prove (unreadable, changed screen,
+        # partly dim) reads busy, so no Enter lands on it.
+        if state in ("busy", "wake"):
+            style = _muse_composer_style(target, _muse_input(lines))
+            if style == "dim":
+                return "clear"
+            if state == "wake" and style != "plain":
+                return "busy"
         return state
     composer = _composer_line(lines)
     if composer is not None and composer.startswith("→"):
@@ -4093,18 +4141,23 @@ def _tmux_wake(target: str, *, opencode_only: bool = False) -> Optional[bool]:
                 text=True, encoding="utf-8", errors="replace", **bounded,
             )
         time.sleep(_WAKE_SETTLE_S)
+        attempts = _WAKE_SUBMIT_ATTEMPTS
         # Same dispatch order as _wake_prompt_for; the prompts are equal
-        # strings, so the pane kind is tested, not the prompt. A non-empty
-        # muse input here was read "clear" only because it is dim: a Claude
-        # Code suggestion was showing. A bare composer keeps base behaviour.
+        # strings, so the pane kind is tested, not the prompt. A Claude Code
+        # pane is a muse-kind box with Claude Code's mode row, or one whose
+        # non-empty input read "clear" (only a dim suggestion does). Stock
+        # muse panes keep base behaviour.
         if inject and seen and _copilot_frame(seen) is None and not (
                 _is_grok_pane(seen) or _is_opencode_pane(seen)) and _is_muse_pane(seen) and (
-                _muse_input(seen)):
+                _is_claude_code_pane(seen) or _muse_input(seen)):
             # Claude Code: Enter on a composer that still shows its dim
             # prompt suggestion SUBMITS the suggestion as the user's own
             # line. A literal that did not land (psmux -l drops) would turn
             # the first Enter into a forged prompt. Press Enter only once
-            # the wake text is observed in the composer, typed (not dim).
+            # the wake text is observed in the composer, typed (not dim),
+            # and press it once: a second Enter lands on whatever Claude
+            # Code draws next.
+            attempts = 1
             landed = _composer_state(target)
             if landed == "busy":
                 return None
@@ -4116,7 +4169,7 @@ def _tmux_wake(target: str, *, opencode_only: bool = False) -> Optional[bool]:
                     flush=True,
                 )
                 return False
-        for _ in range(_WAKE_SUBMIT_ATTEMPTS):
+        for _ in range(attempts):
             subprocess.run(
                 ["tmux", "send-keys", "-t", target, "Enter"],
                 check=True,
@@ -4150,7 +4203,7 @@ def _tmux_wake(target: str, *, opencode_only: bool = False) -> Optional[bool]:
             # "wake": still sitting unsubmitted — loop another Enter.
         print(
             f"[monitor] tmux wake still unsubmitted after "
-            f"{_WAKE_SUBMIT_ATTEMPTS} Enters; wake stays owed",
+            f"{attempts} Enter{'' if attempts == 1 else 's'}; wake stays owed",
             file=sys.stderr,
             flush=True,
         )

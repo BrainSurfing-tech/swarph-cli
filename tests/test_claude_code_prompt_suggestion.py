@@ -12,17 +12,21 @@ Measured live on workstation-lc (Windows, psmux, named Claude Code session)
 
     '\\x1b[0m❯\\xa0\\x1b[0;2myes, send it to lab\\x1b[0m'
 
-The gate now re-reads the composer row with ``-e`` only when the plain read
-says busy. It reads clear only when every visible character after the marker
-is dim and the text matches the plain read. Anything else stays busy.
+The gate now re-reads the composer row with ``-e`` when the plain read says
+busy or wake. Dim text matching the plain read reads clear, even when it equals
+the wake prompt. Wake text counts as the wake only when the styled read proves
+it typed; anything else (unreadable, changed screen, partly dim) reads busy.
 """
 from __future__ import annotations
 
 import subprocess
+from pathlib import Path
 
 import pytest
 
 from swarph_cli.commands import mesh
+
+_FIX = Path(__file__).resolve().parent / "fixtures" / "muse-1017"
 
 NAMED_RULE = "─" * 85 + " some-cell ─"
 PURE_RULE = "─" * 100
@@ -117,9 +121,26 @@ def test_typed_wake_text_reads_wake(monkeypatch):
 
 def test_dim_suggestion_equal_to_the_wake_prompt_reads_clear(monkeypatch):
     # The suggestion is often the last prompt submitted, i.e. the wake itself
-    # (lab, PR 801 review). Dim wake text is not ours: it must not read "wake",
-    # or the drain-edge nudge and the Enter guard would press Enter on it.
+    # (gpt-lc's #7140 counterexample a). Dim wake text is not ours: it must not
+    # read "wake", or the drain-edge nudge and the Enter guard would press
+    # Enter on it.
     assert _state(monkeypatch, WAKE_SUGGESTION_ROW) == "clear"
+
+
+_HALF = len("check mesh")
+WAKE_TYPED_ROW = f"\x1b[0m❯\xa0{mesh._MUSE_WAKE_PROMPT}\x1b[0m"
+
+
+@pytest.mark.parametrize("row,ansi", [
+    (WAKE_TYPED_ROW, None),
+    (WAKE_TYPED_ROW, "\x1b[0m❯\xa0check the PR\x1b[0m"),
+    (f"\x1b[0m❯\xa0{mesh._MUSE_WAKE_PROMPT[:_HALF]}"
+     f"\x1b[0;2m{mesh._MUSE_WAKE_PROMPT[_HALF:]}\x1b[0m", "same"),
+], ids=["unreadable", "screen-changed", "partly-dim"])
+def test_wake_text_not_proven_typed_reads_busy(monkeypatch, row, ansi):
+    # Wake text is ours only when the styled read proves it typed. Anything
+    # else reads busy, so neither the nudge nor the guard sends an Enter.
+    assert _state(monkeypatch, row, ansi=ansi) == "busy"
 
 
 def test_dim_text_above_the_box_is_not_the_composer(monkeypatch):
@@ -136,10 +157,13 @@ def test_dim_text_above_the_box_is_not_the_composer(monkeypatch):
 #
 # Enter on a Claude Code composer that still shows its suggestion submits the
 # suggestion as the user's own line. If the `-l` literal never lands (psmux
-# drops), the first Enter would forge a prompt ("yes, send it to lab").
+# drops), the first Enter would forge a prompt ("yes, send it to lab"). On a
+# Claude Code pane (its mode row under the box, or a dim suggestion) Enter is
+# sent only after the literal, only on typed wake text, and at most once.
 
 
-def _fake_tmux(monkeypatch, *, lands: bool, suggestion: str = SUGGESTION_ROW):
+def _fake_tmux(monkeypatch, *, lands: bool, suggestion: str = SUGGESTION_ROW,
+               enter_submits: bool = True):
     calls: list[list[str]] = []
     typed: list[str] = []
 
@@ -157,7 +181,7 @@ def _fake_tmux(monkeypatch, *, lands: bool, suggestion: str = SUGGESTION_ROW):
             if "-l" in argv:
                 if lands:
                     typed.append(argv[-1])
-            elif argv[-1] == "Enter":
+            elif argv[-1] == "Enter" and enter_submits:
                 typed.clear()
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
@@ -170,8 +194,13 @@ def _enters(calls):
     return [c for c in calls if c[1] == "send-keys" and c[-1] == "Enter"]
 
 
+def _keys(calls):
+    return [c[-1] for c in calls if c[1] == "send-keys"]
+
+
 SUGGESTIONS = pytest.mark.parametrize(
-    "suggestion", [SUGGESTION_ROW, WAKE_SUGGESTION_ROW], ids=["other-text", "wake-text"])
+    "suggestion", [SUGGESTION_ROW, WAKE_SUGGESTION_ROW, "❯"],
+    ids=["other-text", "wake-text", "bare-composer"])
 
 
 @SUGGESTIONS
@@ -185,7 +214,69 @@ def test_dropped_literal_never_presses_enter_on_a_suggestion(monkeypatch, sugges
 def test_landed_literal_is_submitted_once(monkeypatch, suggestion):
     calls = _fake_tmux(monkeypatch, lands=True, suggestion=suggestion)
     assert mesh._tmux_wake("some-cell") is True
-    assert [c[-1] for c in calls if c[1] == "send-keys"] == [mesh._MUSE_WAKE_PROMPT, "Enter"]
+    assert _keys(calls) == [mesh._MUSE_WAKE_PROMPT, "Enter"]
+
+
+def test_enter_that_does_not_submit_is_not_repeated(monkeypatch):
+    # At most one Enter per delivery on a Claude Code pane: the wake stays owed.
+    calls = _fake_tmux(monkeypatch, lands=True, enter_submits=False)
+    assert mesh._tmux_wake("some-cell") is False
+    assert _keys(calls) == [mesh._MUSE_WAKE_PROMPT, "Enter"]
+
+
+class _State:
+    def __init__(self, led):
+        self.led = led
+        self.gateway = "http://stub.invalid"
+        self.self_name = "some-cell"
+        self.token = "tok"
+
+    def ledger(self, _name):
+        return self.led
+
+
+def test_deliver_dim_wake_suggestion_with_a_dropped_literal(monkeypatch):
+    # gpt-lc's #7140 counterexample a, through the sink: at 82dd7a3 the dim
+    # suggestion read "wake", deliver pressed Enter on it and returned True.
+    calls = _fake_tmux(monkeypatch, lands=False, suggestion=WAKE_SUGGESTION_ROW)
+    assert mesh.TmuxSink("some-cell").deliver(_State({}), [], 1) is not True
+    assert _enters(calls) == []
+
+
+def test_deliver_dim_wake_suggestion_with_a_landed_literal(monkeypatch):
+    calls = _fake_tmux(monkeypatch, lands=True, suggestion=WAKE_SUGGESTION_ROW)
+    assert mesh.TmuxSink("some-cell").deliver(_State({}), [], 1) is True
+    assert _keys(calls) == [mesh._MUSE_WAKE_PROMPT, "Enter"]
+
+
+def test_deliver_sends_no_enter_on_wake_text_it_never_sent(monkeypatch):
+    # Typed wake text in a Claude Code composer, fresh ledger: no literal was
+    # sent, so no Enter and no delivery. The wake stays owed.
+    calls = _fake_tmux(monkeypatch, lands=False, suggestion=WAKE_TYPED_ROW)
+    sink = mesh.TmuxSink("some-cell")
+    assert sink.deliver(_State({}), [], 1) is None
+    assert _keys(calls) == []
+    assert "no Enter without a sent literal" in sink.deferred_reason
+
+
+def test_stock_muse_keeps_the_fresh_nudge(monkeypatch):
+    # Control: the same wake text in the stock muse-1017 composer keeps base
+    # behaviour (one Enter, delivered). Only Claude Code panes lose the nudge.
+    lines = (_FIX / "idle.txt").read_text(encoding="utf-8").splitlines()
+    i = max(k for k, ln in enumerate(lines) if ln.strip() == "❯")
+    lines[i] = f"❯ {mesh._MUSE_WAKE_PROMPT}"
+    pane = "\n".join(lines)
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kw):
+        calls.append(list(argv))
+        out = pane if argv[1] == "capture-pane" else ""
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(mesh.subprocess, "run", fake_run)
+    monkeypatch.setattr(mesh.time, "sleep", lambda _s: None)
+    assert mesh.TmuxSink("muse-1017-sac").deliver(_State({}), [], 1) is True
+    assert _keys(calls) == ["Enter"]
 
 
 # --- the footer: Claude Code's permission-mode row anchors the box ------------
