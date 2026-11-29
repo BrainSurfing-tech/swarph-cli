@@ -179,9 +179,12 @@ def build_document(rate_limits: dict, *, read_at: datetime,
     file's mtime when that event has none. It is not the sync clock: a
     fallback to an older rollout must show that reading's real age.
     """
+    from swarph_cli.usage import plan_from_document
+
     return {
         "provider": PROVIDER,
         "source": source or SOURCE,
+        "plan": plan_from_document(rate_limits),
         "read_at": _iso_z(read_at),
         "windows": windows_from_rate_limits(rate_limits),
     }

@@ -5,36 +5,53 @@
   "pools": [
     {
       "pool": "Claude",
+      "producer": "lab statusline",
+      "cadence": "on render",
+      "stale_after_hours": 6,
       "cells": ["lab-ovh", "science-claude", "drop-on-meta-edge", "gridiron", "droplet"],
       "files": ["claude.json"],
       "providers": ["anthropic-claude"]
     },
     {
       "pool": "Antigravity",
+      "producer": "~/.gemini/antigravity-cli/statusline.sh",
+      "cadence": "on render",
+      "stale_after_hours": 6,
       "cells": ["gemini-researcher"],
       "files": ["google.json"],
       "providers": ["google-antigravity"]
     },
     {
       "pool": "Muse",
+      "producer": "usage-muse-daily (meta-muse)",
+      "cadence": "daily 05:45Z",
+      "stale_after_hours": 26,
       "cells": ["meta-muse"],
       "files": ["muse.json"],
       "providers": ["muse"]
     },
     {
       "pool": "Cursor+SuperGrok",
+      "producer": "usage-cursor-daily (cursor-lin, retired)",
+      "producer_live": false,
       "cells": ["grok-researcher", "cursor-lin", "friendly-coder", "grok-bot"],
       "files": ["cursor.json"],
       "providers": ["cursor+xai-supergrok"]
     },
     {
       "pool": "OpenAI",
+      "producer": "usage sync",
+      "cadence": "every 4h",
+      "stale_after_hours": 6,
       "cells": ["gpt-ops"],
       "files": ["openai.json"],
       "providers": ["openai"]
     },
     {
       "pool": "opencode",
+      "producer": "usage sync",
+      "cadence": "every 4h",
+      "stale_after_hours": 6,
       "cells": ["opencode"],
       "files": ["opencode.json"],
       "providers": ["opencode"]
