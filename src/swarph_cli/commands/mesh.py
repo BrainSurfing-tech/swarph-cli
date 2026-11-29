@@ -3440,14 +3440,23 @@ def _is_muse_rule(line: str) -> bool:
     return bool(_MUSE_LABELED_RULE.match(s))
 
 
+#: Claude Code's permission-mode footer row: '⏵⏵ auto mode on · 2 shells',
+#: '⏵⏵ accept edits on (shift+tab to cycle)', '⏸ plan mode on ...'.
+_CLAUDE_CODE_MODE_FOOTER = re.compile(r"(?:⏵⏵|⏸) [a-z][a-z ]* on\b")
+
+
 def _is_muse_status(line: str) -> bool:
     """A status row under the lower rule.
 
     Measured muse-spark is ``model · effort · path · YOLO``. An echo
     provider is ``echo · ~/x · YOLO``. The anchor is two or more `` · ``
     separators, not the model name. A model switch must not blind the sink.
+
+    Claude Code's footer carries one separator or none once its background
+    agents finish ('⏵⏵ auto mode on · 2 shells', measured on workstation-lc
+    2026-11-29), so its permission-mode row is an anchor too.
     """
-    return line.count(" · ") >= 2
+    return line.count(" · ") >= 2 or bool(_CLAUDE_CODE_MODE_FOOTER.match(line.strip()))
 
 
 def _is_muse_composer_row(lines: list[str], index: int) -> bool:
@@ -4083,8 +4092,10 @@ def _tmux_wake(target: str, *, opencode_only: bool = False) -> Optional[bool]:
                 text=True, encoding="utf-8", errors="replace", **bounded,
             )
         time.sleep(_WAKE_SETTLE_S)
-        if inject and _wake_prompt_for(seen) == _MUSE_WAKE_PROMPT and (
-                _copilot_frame(seen) is None):
+        # Same dispatch order as _wake_prompt_for; the prompts are equal
+        # strings, so the pane kind is tested, not the prompt.
+        if inject and seen and _copilot_frame(seen) is None and not (
+                _is_grok_pane(seen) or _is_opencode_pane(seen)) and _is_muse_pane(seen):
             # Claude Code: Enter on a composer that still shows its dim
             # prompt suggestion SUBMITS the suggestion as the user's own
             # line. A literal that did not land (psmux -l drops) would turn

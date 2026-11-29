@@ -169,3 +169,36 @@ def test_landed_literal_is_submitted_once(monkeypatch):
     calls = _fake_tmux(monkeypatch, lands=True)
     assert mesh._tmux_wake("some-cell") is True
     assert [c[-1] for c in calls if c[1] == "send-keys"] == [mesh._MUSE_WAKE_PROMPT, "Enter"]
+
+
+# --- the footer: Claude Code's permission-mode row anchors the box ------------
+#
+# Measured live 2026-11-29: once the background agents finished, the footer
+# lost its ' · ← 2 agents · ↓ to manage' tail and read '⏵⏵ auto mode on · 2
+# shells' (one separator). The two-separator status test then failed, the
+# pane read as an unrecognised TUI, and the wake typed into the composer was
+# never submitted.
+
+
+@pytest.mark.parametrize("footer", [
+    "  ⏵⏵ auto mode on · 2 shells",
+    "  ⏵⏵ auto mode on",
+    "  ⏵⏵ accept edits on (shift+tab to cycle)",
+    "  ⏸ plan mode on (shift+tab to cycle)",
+], ids=["measured", "bare", "accept-edits", "plan"])
+def test_permission_mode_footer_keeps_the_pane_readable(monkeypatch, footer):
+    raw = ["● Ran a shell command", NAMED_RULE, f"❯\xa0{mesh._MUSE_WAKE_PROMPT}",
+           PURE_RULE, FOOTER[0], FOOTER[1], footer]
+    assert mesh._bottom_tui(raw) == "muse"
+    monkeypatch.setattr(mesh, "_capture_pane_lines", lambda target: raw)
+    assert mesh._composer_state("some-cell") == "wake"
+
+
+@pytest.mark.parametrize("footer", [
+    "  ⏵⏵",
+    "  the auto mode on the server is off",
+    "  ⏵⏵ Auto Mode On",
+], ids=["glyph-only", "prose", "capitalised"])
+def test_other_rows_under_a_box_do_not_make_it_a_composer(footer):
+    raw = ["● Ran a shell command", NAMED_RULE, "❯ quoted", PURE_RULE, footer]
+    assert mesh._bottom_tui(raw) is None
