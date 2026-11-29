@@ -39,6 +39,8 @@ def _pane(composer: str, *, upper: str = NAMED_RULE, agent_row: bool = True) -> 
 
 def _state(monkeypatch, lines):
     monkeypatch.setattr(mesh, "_capture_pane_lines", lambda target: lines)
+    # The styled re-read (prompt-suggestion check) sees the same, undimmed rows.
+    monkeypatch.setattr(mesh, "_capture_pane_ansi", lambda target: lines)
     return mesh._composer_state("some-cell")
 
 

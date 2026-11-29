@@ -3668,6 +3668,98 @@ def _muse_composer_state(lines: list[str]) -> Optional[str]:
     return "busy"
 
 
+#: CSI and OSC escape sequences in a ``capture-pane -e`` row.
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_SGR = re.compile(r"\x1b\[([0-9;:]*)m")
+
+
+def _strip_ansi(line: str) -> str:
+    return _ANSI_ESCAPE.sub("", line)
+
+
+def _capture_pane_ansi(target: str) -> Optional[list[str]]:
+    """Like _capture_pane_lines, with ``-e`` (SGR styling kept). None when
+    unreadable; the caller then keeps its plain-text verdict."""
+    try:
+        r = subprocess.run(
+            ["tmux", "capture-pane", "-p", "-e", "-t", target],
+            capture_output=True,
+            timeout=5,
+            text=True, encoding="utf-8", errors="replace",
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    return [ln for ln in (r.stdout or "").splitlines() if _strip_ansi(ln).strip()]
+
+
+def _dim_only_after_marker(raw: str) -> Optional[str]:
+    """The text after the ``❯`` when every visible character after it is
+    dim (SGR 2), else None. A 38/48/58 colour sequence consumes its own
+    parameters, so ``38;5;2`` is a colour index, never dim."""
+    dim = False
+    seen_marker = False
+    out: list[str] = []
+    pos = 0
+    for m in list(_ANSI_ESCAPE.finditer(raw)) + [None]:
+        chunk = raw[pos:m.start()] if m is not None else raw[pos:]
+        for ch in chunk:
+            if not seen_marker:
+                if ch == "❯":
+                    seen_marker = True
+                elif not ch.isspace():
+                    return None
+                continue
+            if not ch.isspace() and not dim:
+                return None
+            out.append(ch)
+        if m is None:
+            break
+        pos = m.end()
+        sgr = _SGR.fullmatch(m.group(0))
+        if sgr is None:
+            continue
+        params = [p.split(":")[0] for p in (sgr.group(1) or "0").split(";")]
+        i = 0
+        while i < len(params):
+            code = int(params[i]) if params[i].isdigit() else 0
+            if code in (38, 48, 58):
+                mode = params[i + 1] if i + 1 < len(params) else ""
+                i += 3 if mode == "5" else 5 if mode == "2" else 1
+                continue
+            if code == 0 or code == 22:
+                dim = False
+            elif code == 2:
+                dim = True
+            i += 1
+    text = "".join(out).strip()
+    return text if seen_marker and text else None
+
+
+def _muse_suggestion_only(target: str, text: str) -> bool:
+    """True when the busy-looking composer text is Claude Code's dim prompt
+    suggestion, not a human's line (measured on workstation-lc 2026-11-29:
+    the idle composer row is ``❯`` then ``ESC[0;2m<suggestion>``).
+
+    Re-reads the pane with ``-e``. The boxed composer row is found the
+    same way as _muse_input, on the stripped rows. True only when every
+    visible character after the marker is dim AND that text equals the
+    plain read; an unreadable capture or a changed screen stays busy."""
+    raw_lines = _capture_pane_ansi(target)
+    if not raw_lines:
+        return False
+    raw_tail = raw_lines[-_CURSOR_COMPOSER_TAIL:]
+    tail = [_strip_ansi(ln) for ln in raw_tail]
+    for i in range(len(tail) - 1, -1, -1):
+        if (_is_cursor_composer_row(tail[i]) or _is_grok_composer_row(tail, i)
+                or _is_opencode_composer_row(tail[i])):
+            return False
+        if _is_muse_composer_row(tail, i):
+            return _dim_only_after_marker(raw_tail[i]) == text
+    return False
+
+
 def _muse_running(lines: list[str]) -> bool:
     """A muse turn in progress. 1.4.1 draws ``esc to interrupt`` on the
     status row above the composer (``Double checking (Ns · esc to interrupt)``).
@@ -3847,7 +3939,13 @@ def _composer_state(target: str) -> Optional[str]:
     if _is_grok_pane(lines):
         return _grok_composer_state(lines)
     if _is_muse_pane(lines):
-        return _muse_composer_state(lines)
+        state = _muse_composer_state(lines)
+        # Claude Code draws a dim prompt suggestion in an IDLE composer; the
+        # plain capture cannot tell it from typed text. Only a busy read
+        # pays for the second, styled capture.
+        if state == "busy" and _muse_suggestion_only(target, _muse_input(lines)):
+            return "clear"
+        return state
     composer = _composer_line(lines)
     if composer is not None and composer.startswith("→"):
         # A cursor marker above the bottom tail is a quoted row. The
