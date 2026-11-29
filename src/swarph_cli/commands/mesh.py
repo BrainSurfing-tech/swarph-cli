@@ -2010,11 +2010,6 @@ class TmuxSink(Sink):
             print(f"[monitor] {self.name}: pane in copy-mode — deferring, zero keys",
                   flush=True)
             return None
-        if pane and _is_agy_feedback_survey(pane):
-            print(f"[monitor] {self.name}: agy feedback survey detected — sending 0 (Skip)",
-                  flush=True)
-            if _tmux_dismiss_agy_survey(self.target):
-                time.sleep(_AGY_SURVEY_SETTLE_S)
         # #620: a wake's job is done the moment a TURN is observed running —
         # the cell is awake, whoever woke it (our injected wake fired, or
         # the human typed). Both older clearing paths miss the zombie
@@ -3695,9 +3690,7 @@ def _sink_failure_detail(target: str) -> str:
     the failure line.
     """
     lines = _capture_pane_lines(target)
-    if lines and _bottom_tui(lines) is None and (
-        _composer_line(lines) is None or _is_agy_feedback_survey(lines)
-    ):
+    if lines and _bottom_tui(lines) is None and _composer_line(lines) is None:
         return "unrecognised TUI"
     return "the sink is probably gone (session restart / renamed target)"
 
@@ -3842,8 +3835,6 @@ def _composer_state(target: str) -> Optional[str]:
         return _grok_composer_state(lines)
     if _is_muse_pane(lines):
         return _muse_composer_state(lines)
-    if _is_agy_feedback_survey(lines):
-        return None
     composer = _composer_line(lines)
     if composer is not None and composer.startswith("→"):
         # A cursor marker above the bottom tail is a quoted row. The
@@ -4044,78 +4035,6 @@ def _tmux_notify(target: str, dm_count: int) -> bool:
         return True
     except (OSError, subprocess.CalledProcessError) as exc:
         print(f"[monitor] tmux notification failed: {exc}", file=sys.stderr, flush=True)
-        return False
-
-
-_AGY_SURVEY_TAIL = 8
-_AGY_SURVEY_SETTLE_S = _WAKE_SETTLE_S
-_AGY_SURVEY_REJECT_PREFIXES = (">", "›", "→", "│", "┃", "▎", "$", "#", "%", '"', "'")
-_AGY_RULE_CHARS = frozenset("─━═")
-_AGY_STATUS_BAR_RE = re.compile(r"^[●⚙✖◈]\s+[A-Z][A-Z0-9_-]*\s+\|\s+\S")
-
-
-def _is_agy_rule_line(line: str) -> bool:
-    """True when *line* is a horizontal box-drawing border of length >= 3."""
-    s = line.strip()
-    return len(s) >= 3 and all(ch in _AGY_RULE_CHARS for ch in s)
-
-
-def _is_agy_status_bar_line(line: str) -> bool:
-    """True when *line* matches the Antigravity CLI status bar below a survey."""
-    return bool(_AGY_STATUS_BAR_RE.match(line.strip()))
-
-
-def _is_agy_feedback_survey(lines: list[str]) -> bool:
-    """True when the Antigravity CLI feedback survey widget sits at the bottom.
-
-    Recognises ``How's the CLI experience so far?`` paired with ``[0] Skip`` in
-    the non-empty tail, while failing closed if any known TUI composer is
-    active, if the matching lines look quoted/prompted/boxed, or if anything
-    other than an optional survey border rule and/or single agy status bar
-    appears below ``[0] Skip``.
-    """
-    if not lines:
-        return False
-    if _bottom_tui(lines) is not None or _copilot_frame(lines) is not None:
-        return False
-    tail = _nonempty_tail(lines, _AGY_SURVEY_TAIL)
-    q_idx: Optional[int] = None
-    skip_idx: Optional[int] = None
-    for i, ln in enumerate(tail):
-        s = ln.strip()
-        if not s or s.startswith(_AGY_SURVEY_REJECT_PREFIXES):
-            continue
-        normalized = s.replace("\u2019", "'")
-        if normalized.startswith("How's the CLI experience so far?"):
-            q_idx = i
-        if "[0] Skip" in s and "'[0] Skip'" not in s and '"[0] Skip"' not in s:
-            skip_idx = i
-    if q_idx is None or skip_idx is None:
-        return False
-    if not (0 <= skip_idx - q_idx <= 3):
-        return False
-    after = [ln.strip() for ln in tail[skip_idx + 1:]]
-    if after and _is_agy_rule_line(after[0]):
-        after = after[1:]
-    if after:
-        if len(after) != 1 or not _is_agy_status_bar_line(after[0]):
-            return False
-    return True
-
-
-def _tmux_dismiss_agy_survey(target: str) -> bool:
-    """Send bare ``0`` (Skip) to dismiss the Antigravity CLI feedback survey."""
-    try:
-        subprocess.run(
-            ["tmux", "send-keys", "-t", target, "0"],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace",
-            timeout=5,
-        )
-        return True
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return False
 
 
