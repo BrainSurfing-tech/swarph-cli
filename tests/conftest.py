@@ -177,6 +177,8 @@ _SWARPH_ENV = (
     "SWARPH_ESCALATION_ALTERNATE",
     "SWARPH_ROWCLEAR_OPT_IN",
     "SWARPH_TRIAGE_OWNERS_FILE",
+    # card #1812: opt-out switch for the Antigravity wait Stop hook
+    "SWARPH_DISABLE_WAIT_STOP_HOOK",
 )
 
 

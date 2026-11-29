@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -476,6 +477,187 @@ def _verify_report(cell_name: Optional[str], source: str = "unresolved") -> str:
     )
 
 
+_PROC_ROOT = Path("/proc")
+_OPTOUT_TRUTHY = ("1", "true", "yes", "on")
+_STOP_INBOX_FRESH_S = 300.0
+
+
+def _emit_stop(payload: dict[str, Any]) -> int:
+    print(json.dumps(payload))
+    return 0
+
+
+def _swarph_subcommand(argv: list[str]) -> list[str]:
+    """Return the subcommand arguments following an anchored swarph entry point."""
+    if not argv:
+        return []
+    exe = os.path.basename(argv[0])
+    if exe == "swarph":
+        return argv[1:]
+    if not exe.startswith("python"):
+        return []
+    if argv[1:3] == ["-m", "swarph_cli"]:
+        return argv[3:]
+    if len(argv) > 1 and os.path.basename(argv[1]) == "swarph":
+        return argv[2:]
+    return []
+
+
+def _cmdline_matches_wait(argv: list[str], cell: str) -> bool:
+    """Return True iff argv invokes ``swarph mesh wait --once`` targeting ``cell``."""
+    if not cell:
+        return False
+    sub = _swarph_subcommand(argv)
+    if sub[:2] != ["mesh", "wait"]:
+        return False
+    rest = sub[2:]
+    if "--once" not in rest:
+        return False
+    if f"--as={cell}" in rest:
+        return True
+    return any(
+        rest[i] == "--as" and rest[i + 1] == cell
+        for i in range(len(rest) - 1)
+    )
+
+
+def _wait_process_running(cell: str) -> bool:
+    """Check whether a live ``swarph mesh wait`` process is running for ``cell``."""
+    self_pid = os.getpid()
+    if _PROC_ROOT.is_dir():
+        try:
+            entries = list(_PROC_ROOT.iterdir())
+        except OSError:
+            return False
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                if int(entry.name) == self_pid:
+                    continue
+                raw = (entry / "cmdline").read_bytes()
+            except OSError:
+                continue
+            if not raw:
+                continue
+            argv = [
+                part.decode("utf-8", errors="replace")
+                for part in raw.split(b"\x00")
+                if part
+            ]
+            if _cmdline_matches_wait(argv, cell):
+                return True
+        return False
+
+    try:
+        proc = subprocess.run(
+            ["ps", "-eo", "pid=,args="],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+    except Exception:
+        return False
+    if proc.returncode != 0:
+        return False
+    for line in proc.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split(None, 1)
+        if len(parts) < 2:
+            continue
+        pid_str, cmdline = parts
+        if pid_str.isdigit() and int(pid_str) == self_pid:
+            continue
+        try:
+            argv = shlex.split(cmdline)
+        except ValueError:
+            continue
+        if _cmdline_matches_wait(argv, cell):
+            return True
+    return False
+
+
+def _sidecar_ready(cell_name: str) -> bool:
+    """Return True if the cell's sidecar inbox is fresh or its monitor is live."""
+    from swarph_cli.channel import sidecar_of
+
+    side = sidecar_of(cell_name)
+    inbox = side / "inbox.log"
+    if not inbox.is_file():
+        return False
+    try:
+        age = time.time() - inbox.stat().st_mtime
+    except OSError:
+        return False
+    if age <= _STOP_INBOX_FRESH_S:
+        return True
+    try:
+        from swarph_cli.commands.mesh import pidfile_status
+
+        status, _ = pidfile_status(side / "monitor.pid")
+        return status in ("live_ours", "foreign")
+    except Exception:
+        return False
+
+
+def _handle_antigravity_stop(cell: Optional[str], max_wait_s: int) -> int:
+    """Fail-open Antigravity Stop hook keeping ``swarph mesh wait --once`` armed."""
+    try:
+        if (
+            os.environ.get("SWARPH_DISABLE_WAIT_STOP_HOOK", "").strip().lower()
+            in _OPTOUT_TRUTHY
+        ):
+            return _emit_stop({})
+        if (Path.home() / ".swarph" / "disable-wait-stop-hook").exists():
+            return _emit_stop({})
+
+        payload = _read_stdin_payload()
+        if not isinstance(payload, dict) or not payload:
+            return _emit_stop({})
+
+        term_reason = payload.get("terminationReason")
+        if term_reason is not None and term_reason != "model_stop":
+            return _emit_stop({})
+
+        if payload.get("fullyIdle") is not True:
+            return _emit_stop({})
+
+        exec_num = payload.get("executionNum")
+        if (
+            isinstance(exec_num, int)
+            and not isinstance(exec_num, bool)
+            and exec_num > 2
+        ):
+            return _emit_stop({})
+
+        cell_name, _ = _resolve_cell(cell)
+        if cell_name is None:
+            return _emit_stop({})
+
+        if _wait_process_running(cell_name):
+            return _emit_stop({})
+
+        if not _sidecar_ready(cell_name):
+            return _emit_stop({})
+
+        return _emit_stop(
+            {
+                "decision": "continue",
+                "reason": (
+                    f"No `swarph mesh wait` background watcher is armed for {cell_name}. "
+                    f"Start `swarph mesh wait --once --as {cell_name} --max-wait-s {max_wait_s}` "
+                    "in the background before going idle."
+                ),
+            }
+        )
+    except Exception:
+        return _emit_stop({})
+
+
 def run_wake_hook_output(argv: Optional[list[str]] = None) -> int:
     p = argparse.ArgumentParser(prog="swarph wake-hook-output")
     p.add_argument(
@@ -489,11 +671,28 @@ def run_wake_hook_output(argv: Optional[list[str]] = None) -> int:
         help="cell name baked in at install time (outranked by the tmux "
         "session name, wins over $SWARPH_SELF and cwd discovery)",
     )
+    p.add_argument(
+        "--event",
+        choices=("session-start", "stop"),
+        default="session-start",
+        help="hook event to render for (default: session-start)",
+    )
+    p.add_argument(
+        "--max-wait-s",
+        type=int,
+        default=1500,
+        help="max wait seconds suggested to swarph mesh wait --once (default: 1500)",
+    )
     args = p.parse_args(argv)
 
-    stdin_data = _read_stdin_payload()
-
     harness = args.harness.strip().lower()
+    if args.event == "stop":
+        if harness != "antigravity":
+            return _emit_stop({})
+        max_wait_s = args.max_wait_s if args.max_wait_s > 0 else 1500
+        return _handle_antigravity_stop(args.cell, max_wait_s)
+
+    stdin_data = _read_stdin_payload()
     from swarph_cli.shim_ledger import record_shim_firing
     if harness not in _KNOWN_HARNESSES:
         record_shim_firing(
