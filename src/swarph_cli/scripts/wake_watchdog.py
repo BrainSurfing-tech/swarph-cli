@@ -387,6 +387,22 @@ def _watching(inbox: str, cmdlines: Iterable[str], *,
     return False
 
 
+def _swarph_subcommand(parts: list[str]) -> list[str]:
+    """Strip the real swarph entry point, never search for one inside argv."""
+    if not parts:
+        return []
+    executable = os.path.basename(parts[0])
+    if executable == "swarph":
+        return parts[1:]
+    if not executable.startswith("python"):
+        return []
+    if parts[1:3] == ["-m", "swarph_cli"]:
+        return parts[3:]
+    if len(parts) > 1 and os.path.basename(parts[1]) == "swarph":
+        return parts[2:]
+    return []
+
+
 def _monitor_sink_pushes(parts: list[str], cell: str) -> bool:
     """A running `swarph monitor`, started with `--as <cell>` and a tmux sink,
     is a wake path.
@@ -399,45 +415,34 @@ def _monitor_sink_pushes(parts: list[str], cell: str) -> bool:
     a log line) is not the monitor -- it must BE swarph running the monitor for
     this cell with a tmux deliver sink.
     """
-    for i in (0, 1):
-        if len(parts) < i + 4 or os.path.basename(parts[i]) != "swarph":
-            continue
-        if i == 1 and not os.path.basename(parts[0]).startswith("python"):
-            continue
-        if parts[i + 1:i + 3] != ["monitor", "start"]:
-            continue
-        rest = parts[i + 3:]
-        named = f"--as={cell}" in rest or any(
-            a == "--as" and b == cell for a, b in zip(rest, rest[1:]))
-        # Any tmux: pane counts, in either form (`--deliver tmux:<pane>` or
-        # `--deliver=tmux:<pane>`) -- the sink is the cell's wake, whatever pane
-        # it names, so the two spellings must agree.
-        has_tmux = any(p.startswith("--deliver=tmux:") for p in rest) or any(
-            a == "--deliver" and b.startswith("tmux:")
-            for a, b in zip(rest, rest[1:]))
-        return named and has_tmux
-    return False
+    args = _swarph_subcommand(parts)
+    if args[:2] != ["monitor", "start"]:
+        return False
+    rest = args[2:]
+    named = f"--as={cell}" in rest or any(
+        a == "--as" and b == cell for a, b in zip(rest, rest[1:]))
+    # Any tmux: pane counts, in either form (`--deliver tmux:<pane>` or
+    # `--deliver=tmux:<pane>`) -- the sink is the cell's wake, whatever pane
+    # it names, so the two spellings must agree.
+    has_tmux = any(p.startswith("--deliver=tmux:") for p in rest) or any(
+        a == "--deliver" and b.startswith("tmux:")
+        for a, b in zip(rest, rest[1:]))
+    return named and has_tmux
 
 
 def _waits_on(parts: list[str], cell: str) -> bool:
     """`swarph mesh wait --once --as <cell>` names the cell, not the inbox path.
 
-    copilot wakes on this waiter's exit (card #387). The process must BE swarph
-    (argv[0], or argv[1] after an interpreter), so a prompt that quotes the
-    command is not a reader.
+    copilot wakes on this waiter's exit (card #387). The process must invoke
+    swarph itself, so a prompt that quotes the command is not a reader.
     """
-    for i in (0, 1):
-        if len(parts) < i + 3 or os.path.basename(parts[i]) != "swarph":
-            continue
-        if i == 1 and not os.path.basename(parts[0]).startswith("python"):
-            continue
-        if parts[i + 1:i + 3] != ["mesh", "wait"]:
-            continue
-        rest = parts[i + 3:]
-        named = f"--as={cell}" in rest or any(
-            a == "--as" and b == cell for a, b in zip(rest, rest[1:]))
-        return "--once" in rest and named
-    return False
+    args = _swarph_subcommand(parts)
+    if args[:2] != ["mesh", "wait"]:
+        return False
+    rest = args[2:]
+    named = f"--as={cell}" in rest or any(
+        a == "--as" and b == cell for a, b in zip(rest, rest[1:]))
+    return "--once" in rest and named
 
 
 def _cron_watched(name: str, crontab: str) -> bool:
