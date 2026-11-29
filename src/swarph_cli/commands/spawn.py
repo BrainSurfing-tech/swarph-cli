@@ -24,6 +24,7 @@ for users (alpha #891 D2).
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -1731,25 +1732,45 @@ def _tmux_session_command(
     env_pairs = _reentry_env_assignments()
     spawn_arg = name if spawn_role is None else spawn_role
     tail = [spawn_arg, *(extra_args or [])]
+    has_passthrough = "--" in (extra_args or [])
     if sys.platform == "win32":
         assigns = "; ".join(
             f"$env:{key}={_powershell_quote(value)}" for key, value in env_pairs
         )
-        quoted_tail = " ".join(_powershell_quote(part) for part in tail)
-        command = (
-            f"{assigns}; "
-            f"Set-Location -LiteralPath {_powershell_quote(str(cwd))}; "
-            f"& {_powershell_quote(reentry)} spawn {quoted_tail}"
-        )
+        if has_passthrough:
+            # Windows PowerShell's call operator can strip embedded quotes from
+            # native argv. Give Start-Process a single Windows command line.
+            native_args = _powershell_quote(subprocess.list2cmdline(["spawn", *tail]))
+            script = (
+                f"{assigns}; "
+                f"$child = Start-Process -FilePath {_powershell_quote(reentry)} "
+                f"-ArgumentList {native_args} -WorkingDirectory {_powershell_quote(str(cwd))} "
+                "-NoNewWindow -Wait -PassThru -ErrorAction Stop; exit $child.ExitCode"
+            )
+            command_flag = "-EncodedCommand"
+            command = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        else:
+            quoted_tail = " ".join(_powershell_quote(part) for part in tail)
+            command_flag = "-Command"
+            command = (
+                f"{assigns}; "
+                f"Set-Location -LiteralPath {_powershell_quote(str(cwd))}; "
+                f"& {_powershell_quote(reentry)} spawn {quoted_tail}"
+            )
         return [
             tmux, "new-session", "-d", "-s", name, "--",
             "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-            "-Command", command,
+            command_flag, command,
         ]
     cmd = [tmux, "new-session", "-d", "-s", name, "-c", str(cwd)]
     for key, value in env_pairs:
         cmd.extend(["-e", f"{key}={value}"])
-    cmd.extend([reentry, "spawn", *tail])
+    if has_passthrough and spawn_role is None:
+        # A standalone semicolon in tmux's own argv separates tmux commands.
+        # Keep the existing explicit-role os_user hand-off argv intact.
+        cmd.append(shlex.join(["exec", reentry, "spawn", *tail]))
+    else:
+        cmd.extend([reentry, "spawn", *tail])
     return cmd
 
 
@@ -1845,6 +1866,7 @@ def _attach_tmux_in_windows_terminal(
 
 def _launch_via_tmux(
     binary: str, argv: list[str], cwd: Path, session_name: str,
+    *, passthrough: Optional[list[str]] = None,
 ) -> bool:
     """Run the claude cell inside a named tmux session — the single-command UX on
     EVERY OS (``swarph spawn <name>`` → create-or-attach the session, hand off).
@@ -1920,7 +1942,10 @@ def _launch_via_tmux(
         # $TMUX (and SWARPH_SPAWN) stop it from re-deciding. _tmux_create_session
         # also clears a stale (server-less) registration that would otherwise make
         # psmux's new-session a silent no-op and strand the cell.
-        if not _tmux_create_session(tmux, session_name, cwd):
+        if not _tmux_create_session(
+            tmux, session_name, cwd,
+            extra_args=["--", *passthrough] if passthrough else None,
+        ):
             print(
                 "swarph spawn: tmux session create failed (stale registration "
                 "could not be cleared?); falling back to the standard launch.",
@@ -2068,6 +2093,7 @@ class ProviderMembrane:
     def pre_launch(
         self, cell: Cell, binary: str, argv: list[str], *, no_banner: bool,
         session_name: Optional[str] = None,
+        passthrough: Optional[list[str]] = None,
     ) -> Optional[int]:
         """Hook run after binary resolution, before launch.
 
@@ -2080,7 +2106,8 @@ class ProviderMembrane:
         # supervisable), for EVERY provider. No-op when unnamed / already inside
         # tmux / tmux absent (then fall through to None). tmux's PTY answers the
         # TUI's terminal queries so every provider's TUI renders correctly.
-        if session_name and _launch_via_tmux(binary, argv, cell.cwd, session_name):
+        pane_options = {"passthrough": passthrough} if passthrough else {}
+        if session_name and _launch_via_tmux(binary, argv, cell.cwd, session_name, **pane_options):
             return 0
 
         # conhost TUI auto-fix fallback (no tmux), for EVERY provider. On a legacy
@@ -4038,6 +4065,7 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
     pre = membrane.pre_launch(
         cell, provider_bin, spawn_argv, no_banner=args.no_banner,
         session_name=effective_role or cell.role,
+        passthrough=passthrough,
     )
     if pre is not None:
         return pre
