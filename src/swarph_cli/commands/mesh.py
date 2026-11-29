@@ -4327,7 +4327,8 @@ def _tmux_wake(target: str, *, opencode_only: bool = False) -> Optional[bool]:
             inject and seen and _copilot_frame(seen) is None
             and not (_is_grok_pane(seen) or _is_opencode_pane(seen))
             and _is_muse_pane(seen)
-            and (_is_claude_code_pane(seen) or _muse_input(seen)))
+            and (_is_claude_code_pane(seen)
+                 or _muse_composer_style(target, _muse_input(seen)) == "dim"))
         if claude_code:
             # Ruling 108786: the literal carries a fresh random token, and
             # Enter goes only to a composer whose PLAIN read is exactly that

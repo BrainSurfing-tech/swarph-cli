@@ -341,6 +341,53 @@ def test_deliver_dim_wake_suggestion_with_a_dropped_literal(monkeypatch):
     assert _enters(calls) == []
 
 
+# Base ac616d9 traces of a direct _tmux_wake on the stock pane fixtures (a
+# static screen: the literal never shows). No token, and the same keys.
+_FIXTURES = Path(__file__).resolve().parent / "fixtures"
+BASE_TRACES = {
+    "muse-1017/draft.txt": (None, [mesh._MUSE_WAKE_PROMPT, "Enter"]),
+    "muse-1017/idle.txt": (True, [mesh._MUSE_WAKE_PROMPT, "Enter"]),
+    "muse-1017/running.txt": (True, [mesh._MUSE_WAKE_PROMPT, "Enter"]),
+    "cell-wake-20/idle-real-20261115.txt": (True, [mesh._MUSE_WAKE_PROMPT, "Enter"]),
+    "cell-wake-20/running-real-20261115.txt": (True, [mesh._MUSE_WAKE_PROMPT, "Enter"]),
+}
+
+
+@pytest.mark.parametrize("name", sorted(BASE_TRACES))
+def test_stock_pane_fixtures_keep_the_base_trace(monkeypatch, name):
+    # muse-1017/draft.txt holds a human draft: typed, not dim, so the pane
+    # is not Claude Code and keeps the bare prompt (#7149 accept (c)).
+    pane = (_FIXTURES / name).read_text(encoding="utf-8")
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kw):
+        calls.append(list(argv))
+        out = pane if argv[1] == "capture-pane" else ""
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(mesh.subprocess, "run", fake_run)
+    monkeypatch.setattr(mesh.time, "sleep", lambda _s: None)
+    result, keys = BASE_TRACES[name]
+    assert mesh._tmux_wake("probe-cell") is result
+    assert _keys(calls) == keys
+
+
+def test_token_waits_while_a_turn_runs(monkeypatch):
+    # The ledger's own token sits alone in the composer, but a turn is
+    # running: an Enter would queue, so defer with zero keys and keep the
+    # token for the next poll.
+    tok = f"{mesh._MUSE_WAKE_PROMPT} wake-k3f9x2"
+    calls = _fake_tmux(monkeypatch, lands=False, suggestion=_row(tok))
+    monkeypatch.setattr(mesh, "_agent_running", lambda target: True)
+    for state in (lambda led: _standing(monkeypatch, led), _State):
+        led = {"wake_token": tok}
+        sink = mesh.TmuxSink("some-cell")
+        assert sink.deliver(state(led), [], 2) is None
+        assert led["wake_token"] == tok
+        assert "turn runs" in sink.deferred_reason
+    assert _keys(calls) == []
+
+
 def test_deliver_dim_wake_suggestion_with_a_landed_literal(monkeypatch):
     calls = _fake_tmux(monkeypatch, lands=True, suggestion=WAKE_SUGGESTION_ROW)
     led: dict = {}
