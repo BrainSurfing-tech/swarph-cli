@@ -1985,7 +1985,10 @@ class TmuxSink(Sink):
     def _wake(self, led: dict) -> Optional[bool]:
         """_tmux_wake, then put the Claude Code token it sent (if any, and
         not yet spent on an Enter) on the ledger. Every wake replaces the
-        previous token: a wake with no token clears it."""
+        previous token: a wake with no token clears it. A delivery whose
+        earlier read failed sends nothing and leaves the ledger as it is."""
+        if self._key_blocked():
+            return None
         _WAKE_TOKENS.pop(self.target, None)
         ok = _tmux_wake(self.target)
         sent = _WAKE_TOKENS.pop(self.target, None)
@@ -1994,6 +1997,26 @@ class TmuxSink(Sink):
         else:
             led.pop("wake_token", None)
         return ok
+
+    _fails_base: Optional[int] = None
+
+    def _key_blocked(self) -> bool:
+        """Ruling 108813: True when a real pane read failed earlier in this
+        delivery (a routing probe included, not only the read before the
+        key). No key; the wake stays owed and the reason is logged."""
+        if self._fails_base is None:
+            return False
+        if _CAPTURE_FAILS.get(self.target, 0) == self._fails_base:
+            return False
+        self._defer_unread("an earlier pane")
+        return True
+
+    def _defer_unread(self, what: str) -> None:
+        """Ruling 108813: a capture that failed before a key defers — no
+        Enter, not True, the wake stays owed, and the reason is logged."""
+        self.deferred_reason = (f"{what} capture failed before a key — no "
+                                "Enter, wake stays owed")
+        print(f"[monitor] {self.name}: {self.deferred_reason}", flush=True)
 
     def _token_nudge(self, led: dict) -> tuple:
         """The Claude Code nudge (ruling 108786): ``(handled, result)``.
@@ -2015,7 +2038,13 @@ class TmuxSink(Sink):
             return (False, None)
         seen = _capture_pane_lines(self.target)
         if not seen:
-            return (False, None)
+            # Ruling 108813: no Enter, not True, the token kept (never looked
+            # at). Loud like base's unreadable pane, so a dead pane holding a
+            # token still rings the dead-sink alarm instead of deferring.
+            self.failure_reason = _sink_failure_detail(self.target)
+            print(f"[monitor] {self.name}: pane capture failed before the "
+                  "token nudge — no Enter, wake stays owed", flush=True)
+            return (True, False)
         if _muse_input(seen) != token:
             del led["wake_token"]
             return (False, None)
@@ -2025,9 +2054,15 @@ class TmuxSink(Sink):
                                     "echo after a human Enter) — no Enter, "
                                     "token retired")
             return (True, None)
-        if _agent_running(self.target):
+        running, failed = _runstate_read(self.target)
+        if failed:
+            self._defer_unread("run-state")
+            return (True, None)
+        if running:
             self.deferred_reason = ("tokened wake literal waits in the "
                                     "composer while a turn runs")
+            return (True, None)
+        if self._key_blocked():
             return (True, None)
         del led["wake_token"]  # one Enter per token, ever
         if not _tmux_enter(self.target):
@@ -2043,6 +2078,8 @@ class TmuxSink(Sink):
         # a hardcoded cause is a lie on every path that defers for another
         # reason (the standing-wake hold defers with a CLEAR composer).
         self.deferred_reason = None
+        # Ruling 108813: the read-failure count this delivery starts from.
+        self._fails_base = _CAPTURE_FAILS.get(self.target, 0)
         # #723: a rate-limit or usage-limit screen is not deliverable. An
         # empty composer beside "Retry failed: rate limit" used to inject
         # again, and the 1.0.44 upgrade modal (no Grok footer) used to
@@ -2151,16 +2188,25 @@ class TmuxSink(Sink):
                     # instead of submitting it, and the queue is input-gated
                     # — the nudge would convert a submittable draft into a
                     # wake that never fires. Defer to the first idle poll.
-                    if _agent_running(self.target):
+                    running, failed = _runstate_read(self.target)
+                    if failed:
+                        self._defer_unread("run-state")
+                        return None
+                    if running:
                         return None
                     # Claude Code: bare wake text carries no token, so it is
                     # not proven to be this delivery's literal (ruling
                     # 108786). No Enter; the wake stays owed.
                     seen = _capture_pane_lines(self.target)
-                    if seen and _is_claude_code_pane(seen):
+                    if not seen:
+                        self._defer_unread("pane")
+                        return None
+                    if _is_claude_code_pane(seen):
                         self.deferred_reason = (
                             "Claude Code composer holds wake text without "
                             "this delivery's token — no Enter")
+                        return None
+                    if self._key_blocked():
                         return None
                     _tmux_enter(self.target)  # one verified nudge, no new text
                     _note_fresh_wake(led, unread, expired=(swake == "expired"))
@@ -2197,7 +2243,11 @@ class TmuxSink(Sink):
                     if created is not None and created > injected_at:
                         # #619: never re-inject mid-turn — the queue is
                         # input-gated; defer to the first idle poll.
-                        if _agent_running(self.target):
+                        running, failed = _runstate_read(self.target)
+                        if failed:
+                            self._defer_unread("run-state")
+                            return None
+                        if running:
                             return None
                         ok = self._wake(led)
                         if ok:
@@ -2228,7 +2278,11 @@ class TmuxSink(Sink):
                         # #619: a stale re-inject into a RUNNING TUI lands in
                         # the input-gated queue — lost again, just later.
                         # Defer; the first idle poll re-injects for real.
-                        if _agent_running(self.target):
+                        running, failed = _runstate_read(self.target)
+                        if failed:
+                            self._defer_unread("run-state")
+                            return None
+                        if running:
                             return None
                         ok = self._wake(led)
                         if ok:
@@ -2292,16 +2346,25 @@ class TmuxSink(Sink):
             if composer == "wake":
                 # #619: nudging while the agent runs queues the text instead of
                 # submitting it — and the queue is input-gated. Defer to idle.
-                if _agent_running(self.target):
+                running, failed = _runstate_read(self.target)
+                if failed:
+                    self._defer_unread("run-state")
+                    return None
+                if running:
                     return None
                 # Claude Code: no literal was sent for this wake text, so an
                 # Enter here would report a delivery that sent none. Defer; the
                 # wake stays owed. Stock muse keeps the nudge.
                 seen = _capture_pane_lines(self.target)
-                if seen and _is_claude_code_pane(seen):
+                if not seen:
+                    self._defer_unread("pane")
+                    return None
+                if _is_claude_code_pane(seen):
                     self.deferred_reason = (
                         "Claude Code composer holds wake text without this "
                         "delivery's token — no Enter")
+                    return None
+                if self._key_blocked():
                     return None
                 if _tmux_enter(self.target):
                     led["wake_outstanding"] = True
@@ -2324,7 +2387,11 @@ class TmuxSink(Sink):
             # the wake stays owed, no failure is counted, and the first poll
             # after the turn ends injects into an IDLE composer, where Enter
             # submits immediately. Cost: <= one poll interval of delay.
-            if _agent_running(self.target):
+            running, failed = _runstate_read(self.target)
+            if failed:
+                self._defer_unread("run-state")
+                return None
+            if running:
                 seen = _capture_pane_lines(self.target)
                 if seen and _muse_running(seen):
                     print(
@@ -3109,11 +3176,29 @@ _CC_WAKE_TOKEN_LEN = 6
 # Claude Code pane and taken by TmuxSink onto its ledger. A side channel so
 # _tmux_wake keeps its one-argument call shape.
 _WAKE_TOKENS: dict = {}
+# Targets whose last _agent_running capture failed or came back empty
+# (ruling 108813). A None from a readable pane (a '>' or '›' composer it
+# cannot judge) is not here.
+_RUNSTATE_READ_FAILED: set = set()
 # How long a wake_outstanding flag is trusted without a drain (#616). Long
 # enough that a legitimately queued follow-up survives a marathon agent turn;
 # short enough that a lost wake costs minutes of silence, not hours. The
 # retry self-rate-limits: a successful re-injection re-anchors the clock.
 _WAKE_STALE_S = STANDING_WAKE_EXPIRY_S
+
+
+# Real plain tmux pane reads that failed (error or rc != 0) or came back
+# empty, per target (ruling 108813). TmuxSink snapshots this at the start of
+# a delivery: a failed read anywhere before a key, a routing probe included,
+# means no key. Counted here, so suites that patch the helper itself are
+# unseen. Styled (-e) reads are not counted: each styled reader already
+# fails closed on an unreadable read (busy, or zero keys), except the dim
+# veto, whose unproven read must never block the exact token (ruling 108797).
+_CAPTURE_FAILS: dict = {}
+
+
+def _note_capture_fail(target: str) -> None:
+    _CAPTURE_FAILS[target] = _CAPTURE_FAILS.get(target, 0) + 1
 
 
 def _capture_pane_lines(target: str) -> Optional[list[str]]:
@@ -3135,10 +3220,15 @@ def _capture_pane_lines(target: str) -> Optional[list[str]]:
             text=True, encoding="utf-8", errors="replace",
         )
     except (OSError, subprocess.TimeoutExpired):
+        _note_capture_fail(target)
         return None
     if r.returncode != 0:
+        _note_capture_fail(target)
         return None
-    return [ln for ln in (r.stdout or "").splitlines() if ln.strip()]
+    lines = [ln for ln in (r.stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        _note_capture_fail(target)  # nothing on screen: unreadable too
+    return lines
 
 
 _COMPOSER_MARKERS = (">", "›", "→")
@@ -3906,6 +3996,11 @@ def _muse_composer_style(target: str, text: Optional[str]) -> Optional[str]:
     raw_lines = _capture_pane_ansi(target)
     if not raw_lines:
         return None
+    return _muse_style_of(raw_lines, text)
+
+
+def _muse_style_of(raw_lines: list[str], text: str) -> Optional[str]:
+    """_muse_composer_style on an -e capture already taken."""
     # The tail is found on the non-blank rows, as _muse_input does; the
     # styling is read as one stream over EVERY captured row, so the composer
     # row starts in the faint state the rows above it leave (tmux carries
@@ -4061,6 +4156,8 @@ def _agent_running(target: str) -> Optional[bool]:
     only vets the timing).
     """
     lines = _capture_pane_lines(target)
+    if not lines:
+        _RUNSTATE_READ_FAILED.add(target)  # failed, or nothing on screen
     if lines is None:
         return None
     copilot = _copilot_frame(lines)
@@ -4094,6 +4191,20 @@ def _agent_running(target: str) -> Optional[bool]:
             return False
         anchor -= 1
     return bool(_CURSOR_SPINNER_ROW.match(tail[anchor].strip()))
+
+
+def _runstate_read(target: str) -> tuple:
+    """``(running, failed)``: _agent_running, and whether ITS capture failed.
+
+    Ruling 108813 (fail closed): a failed capture before a key defers, but a
+    readable pane _agent_running cannot judge (None for a '>' or '›'
+    composer) keeps base behaviour. Module lookup of _agent_running on
+    purpose, so suites that patch it still steer this read."""
+    _RUNSTATE_READ_FAILED.discard(target)
+    running = _agent_running(target)
+    failed = target in _RUNSTATE_READ_FAILED
+    _RUNSTATE_READ_FAILED.discard(target)
+    return running, failed
 
 
 def _composer_state(target: str) -> Optional[str]:
@@ -4337,6 +4448,13 @@ def _tmux_wake(target: str, *, opencode_only: bool = False) -> Optional[bool]:
             inject = composer == "clear"
             prompt = _OPENCODE_WAKE_PROMPT
         else:
+            if not seen:
+                # Ruling 108813: the pane kind decides which literal and how
+                # many Enters; unread, nothing is typed.
+                print("[monitor] tmux wake unverifiable (capture failed before "
+                      "typing); failing closed — zero keys, wake stays owed",
+                      file=sys.stderr, flush=True)
+                return False
             prompt = _wake_prompt_for(seen)
         # Claude Code pane: same dispatch order as _wake_prompt_for (the
         # prompts are equal strings, so the pane kind is tested, not the
@@ -4344,12 +4462,22 @@ def _tmux_wake(target: str, *, opencode_only: bool = False) -> Optional[bool]:
         # non-empty input read "clear" (only a dim suggestion does). Stock
         # muse, grok, opencode and copilot keep the bare prompt and base
         # behaviour.
-        claude_code = bool(
+        muse_kind = bool(
             inject and seen and _copilot_frame(seen) is None
             and not (_is_grok_pane(seen) or _is_opencode_pane(seen))
-            and _is_muse_pane(seen)
-            and (_is_claude_code_pane(seen)
-                 or _muse_composer_style(target, _muse_input(seen)) == "dim"))
+            and _is_muse_pane(seen))
+        claude_code = muse_kind and _is_claude_code_pane(seen)
+        if muse_kind and not claude_code and _muse_input(seen):
+            raw = _capture_pane_ansi(target)
+            if not raw:
+                # Ruling 108813: without the styled read a dim suggestion
+                # cannot be told from a typed draft, and the stock path's
+                # Enter could land on the suggestion. Nothing is typed.
+                print("[monitor] tmux wake unverifiable (styled capture failed "
+                      "before typing); failing closed — zero keys, wake stays "
+                      "owed", file=sys.stderr, flush=True)
+                return False
+            claude_code = _muse_style_of(raw, _muse_input(seen)) == "dim"
         if claude_code:
             # Ruling 108786: the literal carries a fresh random token, and
             # Enter goes only to a composer whose PLAIN read is exactly that
@@ -4398,7 +4526,13 @@ def _tmux_wake(target: str, *, opencode_only: bool = False) -> Optional[bool]:
                 return None
             # "wake" while a turn is already on screen: another Enter stacks
             # a follow-up. Defer; the sink does not advance.
-            if _agent_running(target):
+            running, failed = _runstate_read(target)
+            if failed:
+                print("[monitor] tmux wake unverifiable (run-state capture "
+                      "failed); failing closed — no further Enter, wake stays "
+                      "owed", file=sys.stderr, flush=True)
+                return False
+            if running:
                 return None
             # "wake": still sitting unsubmitted — loop another Enter.
         print(

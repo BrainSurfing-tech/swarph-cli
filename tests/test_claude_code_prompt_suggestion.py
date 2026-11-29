@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -49,9 +50,12 @@ def _plain(row: str) -> str:
     return mesh._strip_ansi(row)
 
 
-def _screens(composer_raw: str, *, upper: str = NAMED_RULE):
-    raw = ["● Ran a shell command", "› Message from @general-purpose (ctrl+o to expand)",
-           upper, composer_raw, PURE_RULE] + FOOTER
+def _screens(composer_raw: str, *, upper: str = NAMED_RULE, footer=FOOTER,
+             lead=None):
+    if lead is None:
+        lead = ["● Ran a shell command",
+                "› Message from @general-purpose (ctrl+o to expand)"]
+    raw = list(lead) + [upper, composer_raw, PURE_RULE] + list(footer)
     return [_plain(r) for r in raw], raw
 
 
@@ -173,24 +177,37 @@ class _Calls(list):
     """The send-keys/capture log, plus the fake pane's state: ``typed`` (the
     literals that landed), ``pane["base"]`` (the row shown when nothing is
     typed), ``pane["lands"]`` (overrides ``lands`` once set) and
-    ``pane["typed_dim"]`` (draw what landed dim)."""
+    ``pane["typed_dim"]`` (draw what landed dim).
+
+    Fault injection (validate #7150): ``pane["fail"](i, ansi, site)`` makes
+    capture ``i`` fail with ``pane.get("fail_rc", 1)`` and no output. Every
+    capture is recorded in ``captures`` with its index, whether it was the
+    ``-e`` read, the code that asked for it (``site``: the first two
+    callers outside the capture helpers) and its position in the log."""
 
 
 def _fake_tmux(monkeypatch, *, lands: bool, suggestion: str = SUGGESTION_ROW,
                enter_submits: bool = True, after_enter: str | None = None,
-               upper: str = NAMED_RULE):
+               upper: str = NAMED_RULE, footer=FOOTER, lead=None):
     calls = _Calls()
     typed: list[str] = []
     pane = {"base": suggestion}
-    calls.typed, calls.pane = typed, pane
+    calls.typed, calls.pane, calls.captures = typed, pane, []
 
     def screen():
         row = _row(typed[-1], dim=pane.get("typed_dim", False)) if typed else pane["base"]
-        return _screens(row, upper=upper)[1]
+        return _screens(row, upper=upper, footer=footer, lead=lead)[1]
 
     def fake_run(argv, **kw):
         calls.append(list(argv))
         if argv[1] == "capture-pane":
+            ansi, site, i = "-e" in argv, _capture_site(), len(calls.captures)
+            failed = bool(pane.get("fail") and pane["fail"](i, ansi, site))
+            calls.captures.append({"i": i, "ansi": ansi, "site": site,
+                                   "pos": len(calls) - 1, "failed": failed})
+            if failed:
+                return subprocess.CompletedProcess(
+                    argv, pane.get("fail_rc", 1), stdout="", stderr="injected")
             raw = screen()
             out = raw if "-e" in argv else [_plain(r) for r in raw]
             return subprocess.CompletedProcess(argv, 0, stdout="\n".join(out), stderr="")
@@ -207,6 +224,20 @@ def _fake_tmux(monkeypatch, *, lands: bool, suggestion: str = SUGGESTION_ROW,
     monkeypatch.setattr(mesh.subprocess, "run", fake_run)
     monkeypatch.setattr(mesh.time, "sleep", lambda _s: None)
     return calls
+
+
+_CAPTURE_HELPERS = {"_capture_pane_lines", "_capture_pane_ansi",
+                    "_muse_composer_style"}
+
+
+def _capture_site() -> tuple:
+    """The first two callers outside the capture helpers, innermost first."""
+    f, names = sys._getframe(2), []  # 0 = here, 1 = fake_run
+    while f is not None and len(names) < 2:
+        if f.f_code.co_name not in _CAPTURE_HELPERS:
+            names.append(f.f_code.co_name)
+        f = f.f_back
+    return tuple(names)
 
 
 def _enters(calls):
@@ -743,3 +774,295 @@ def test_permission_mode_footer_keeps_the_pane_readable(monkeypatch, footer):
 def test_other_rows_under_a_box_do_not_make_it_a_composer(footer):
     raw = ["● Ran a shell command", NAMED_RULE, "❯ quoted", PURE_RULE, footer]
     assert mesh._bottom_tui(raw) is None
+
+
+# --- fail closed on a failed capture (validate #7150, ruling 108813) -----------
+#
+# gpt-lc's fault injection at 7c31fc3: an rc=1 on the last plain capture
+# before the fresh or standing nudge fell through to the stock nudge and sent
+# [Enter]/True on a Claude Code pane with no token; a failed _tmux_wake
+# classification read plus a dropped literal on a dim bare suggestion sent
+# ['check mesh', Enter]/True. Ruling 108813: a failed or unreadable capture
+# on a path that could send Enter defers — no Enter after it, never True, the
+# wake owed and logged. One exception stands: a failed styled read after the
+# plain read equalled this delivery's exact token (ruling 108797's trade).
+
+# A stock muse pane, laid out as tests/fixtures/muse-1017/idle.txt: no
+# permission-mode row, a one-line footer.
+STOCK = {"upper": PURE_RULE, "lead": ["◆ pong"],
+         "footer": ["  muse-spark-1.3-contributor · high · /tmp/muse-1017-ws · YOLO"]}
+TOK = f"{mesh._MUSE_WAKE_PROMPT} wake-k3f9x2"
+EMPTY_ROW = _row("")
+
+
+def _fail_first(pred):
+    """Fail only the first capture matching ``pred``."""
+    hit: list[int] = []
+
+    def fail(i, ansi, site):
+        if not hit and pred(i, ansi, site):
+            hit.append(i)
+            return True
+        return False
+    return fail
+
+
+def _deliver(monkeypatch, led, *, standing=False, expired=False,
+             reanchor=False, **fake):
+    calls = _fake_tmux(monkeypatch, **{"lands": False, **fake})
+    if reanchor:
+        monkeypatch.setattr(mesh, "_tmux_session_created",
+                            lambda target: mesh.time.time() + 100)
+    sink = mesh.TmuxSink("some-cell")
+
+    def run():
+        st = _standing(monkeypatch, led) if standing else _State(led)
+        if expired:
+            led["last_wake_injected_at"] = 1.0
+        return sink.deliver(st, [], 2)
+    return calls, run
+
+
+def _direct(monkeypatch, **fake):
+    calls = _fake_tmux(monkeypatch, **{"lands": False, **fake})
+    return calls, lambda: mesh._tmux_wake("some-cell")
+
+
+# name -> (builder, the unfaulted result)
+SCENARIOS = {
+    "fresh-inject-cc": (lambda mp: _deliver(
+        mp, {}, lands=True, after_enter="❯"), True),
+    "fresh-inject-dropped-on-dim-wake": (lambda mp: _deliver(
+        mp, {}, suggestion=WAKE_SUGGESTION_ROW), False),
+    "fresh-inject-stock": (lambda mp: _deliver(
+        mp, {}, lands=True, suggestion=EMPTY_ROW, after_enter="❯",
+        **STOCK), True),
+    "fresh-token-nudge": (lambda mp: _deliver(
+        mp, {"wake_token": TOK}, suggestion=_row(TOK), after_enter="❯"), True),
+    "standing-token-nudge": (lambda mp: _deliver(
+        mp, {"wake_token": TOK}, standing=True, suggestion=_row(TOK),
+        after_enter="❯"), True),
+    "fresh-bare-wake-cc": (lambda mp: _deliver(
+        mp, {}, suggestion=WAKE_TYPED_ROW), None),
+    "standing-bare-wake-cc": (lambda mp: _deliver(
+        mp, {}, standing=True, suggestion=WAKE_TYPED_ROW), None),
+    "fresh-bare-wake-stock": (lambda mp: _deliver(
+        mp, {}, suggestion=WAKE_TYPED_ROW, after_enter="❯",
+        **STOCK), True),
+    "standing-bare-wake-stock": (lambda mp: _deliver(
+        mp, {}, standing=True, suggestion=WAKE_TYPED_ROW, after_enter="❯",
+        **STOCK), True),
+    "standing-expired-reinject": (lambda mp: _deliver(
+        mp, {}, standing=True, expired=True, lands=True, after_enter="❯"), True),
+    "standing-reanchor-reinject": (lambda mp: _deliver(
+        mp, {}, standing=True, reanchor=True, lands=True, after_enter="❯"), True),
+    "tmux-wake-cc": (lambda mp: _direct(mp, lands=True, after_enter="❯"), True),
+    "tmux-wake-dropped-on-dim-wake": (lambda mp: _direct(
+        mp, suggestion=WAKE_SUGGESTION_ROW), False),
+    "tmux-wake-stock": (lambda mp: _direct(
+        mp, lands=True, suggestion=EMPTY_ROW, after_enter="❯",
+        **STOCK), True),
+}
+
+
+def _exempt(c) -> bool:
+    # Ruling 108797's trade: the veto's styled read runs only after the plain
+    # read equalled this delivery's exact token; unreadable style never vetoes.
+    return c["ansi"] and c["site"][0] in ("_cc_submit", "_token_nudge")
+
+
+def _violation(calls, result):
+    """Ruling 108813 on one faulted run: None, or what broke it."""
+    failed = [c for c in calls.captures if c["failed"]]
+    if not failed or _exempt(failed[0]):
+        return None
+    f = failed[0]
+    after = [c for c in calls[f["pos"] + 1:]
+             if c[1] == "send-keys" and c[-1] == "Enter"]
+    if after or result is True:
+        return (f"capture {f['i']} ({'-e' if f['ansi'] else 'plain'} from "
+                f"{'<'.join(f['site'])}) failed: {len(after)} Enter after it, "
+                f"result {result!r}")
+    return None
+
+
+@pytest.mark.parametrize("name", sorted(SCENARIOS))
+def test_every_failed_capture_fails_closed(monkeypatch, name):
+    build, expected = SCENARIOS[name]
+    calls, run = build(monkeypatch)
+    assert run() is expected  # the scenario does what it says, unfaulted
+    n = len(calls.captures)
+    assert n
+    bad = []
+    for k in range(n):
+        calls, run = build(monkeypatch)
+        calls.pane["fail"] = lambda i, ansi, site, k=k: i == k
+        v = _violation(calls, run())
+        if v:
+            bad.append(v)
+    assert bad == []
+
+
+@pytest.mark.parametrize("rc", [1, 0], ids=["rc1", "empty"])
+@pytest.mark.parametrize("name", sorted(SCENARIOS))
+def test_failed_runstate_reads_fail_closed(monkeypatch, name, rc):
+    # Every run-state read fails (rc=1), or comes back empty (rc=0): no
+    # Enter after the first one, never True.
+    build, _ = SCENARIOS[name]
+    calls, run = build(monkeypatch)
+    calls.pane["fail"] = lambda i, ansi, site: site[0] == "_agent_running"
+    calls.pane["fail_rc"] = rc
+    assert _violation(calls, run()) is None
+
+
+@pytest.mark.parametrize("path", ["fresh", "standing"])
+def test_failed_last_capture_before_the_bare_nudge_defers(monkeypatch, path):
+    # gpt-lc's #7150 injection 1. Claude Code pane, bare typed wake text, no
+    # token: unfaulted, the nudge defers on the pane test. With the last
+    # plain read before the nudge failed, 7c31fc3 skipped that test and sent
+    # [Enter]/True.
+    build = lambda mp: _deliver(mp, {}, standing=(path == "standing"),
+                                suggestion=WAKE_TYPED_ROW)
+    calls, run = build(monkeypatch)
+    assert run() is None
+    k = max(c["i"] for c in calls.captures
+            if not c["ansi"] and c["site"][0] == "deliver")
+    calls, run = build(monkeypatch)
+    calls.pane["fail"] = lambda i, ansi, site: i == k
+    assert run() is None
+    assert _keys(calls) == []
+
+
+def test_failed_classification_read_on_a_dim_bare_suggestion_types_nothing(monkeypatch):
+    # gpt-lc's #7150 injection 2: the classification read fails, the literal
+    # would drop, and the composer shows a dim bare 'check mesh'. 7c31fc3
+    # typed the stock prompt, pressed Enter and read the suggestion as clear:
+    # ['check mesh', Enter]/True.
+    calls, run = _direct(monkeypatch, suggestion=WAKE_SUGGESTION_ROW)
+    calls.pane["fail"] = lambda i, ansi, site: i == 0
+    assert run() is False
+    assert _keys(calls) == []
+
+
+def test_failed_classification_read_through_deliver_leaves_no_state(monkeypatch):
+    # The same injection through the sink: zero keys, not True, and the
+    # ledger gains no outstanding flag, stamp or token.
+    led: dict = {}
+    calls, run = _deliver(monkeypatch, led, suggestion=WAKE_SUGGESTION_ROW)
+    calls.pane["fail"] = _fail_first(lambda i, ansi, site: site[0] == "_tmux_wake")
+    assert run() is False
+    assert _keys(calls) == []
+    for key in ("wake_outstanding", "last_wake_injected_at", "wake_token"):
+        assert key not in led
+
+
+def test_failed_styled_read_on_a_typed_stock_draft_types_nothing(monkeypatch):
+    # A muse pane with no mode row and text in the composer: without the -e
+    # read a dim suggestion cannot be told from a typed draft. Nothing typed.
+    calls, run = _direct(monkeypatch, suggestion=_row("half a line"),
+                         **STOCK)
+    calls.pane["fail"] = lambda i, ansi, site: ansi and site[0] == "_tmux_wake"
+    assert run() is False
+    assert _keys(calls) == []
+
+
+@pytest.mark.parametrize("site", ["_token_nudge", "_runstate_read"])
+@pytest.mark.parametrize("path", ["fresh", "standing"])
+def test_token_nudge_never_enters_after_a_failed_read(monkeypatch, path, site):
+    # The ledger's own token sits alone in the composer; the token look (a
+    # loud False: the pane is unreadable) or the run-state read before the
+    # Enter fails. No Enter, never True, and the token is kept.
+    led = {"wake_token": TOK}
+    calls, run = _deliver(monkeypatch, led, standing=(path == "standing"),
+                          suggestion=_row(TOK), after_enter="❯")
+    calls.pane["fail"] = _fail_first(
+        lambda i, ansi, s: not ansi and site in s)
+    assert run() is (False if site == "_token_nudge" else None)
+    assert _keys(calls) == []
+    assert led["wake_token"] == TOK
+
+
+@pytest.mark.parametrize("token", [False, True], ids=["no-token", "token"])
+@pytest.mark.parametrize("path", ["fresh", "standing"])
+def test_dead_pane_stays_loud_with_or_without_a_token(monkeypatch, path, token):
+    # Every capture fails. Both paths report the dead pane as a failure
+    # (False + detail) whether or not the ledger holds a token, so the
+    # dead-sink alarm still rings (as at 7c31fc3).
+    led = {"wake_token": TOK} if token else {}
+    calls, run = _deliver(monkeypatch, led, standing=(path == "standing"),
+                          lands=True)
+    calls.pane["fail"] = lambda i, ansi, site: True
+    sink_result = run()
+    assert sink_result is False
+    assert _keys(calls) == []
+
+
+@pytest.mark.parametrize("path", ["fresh", "standing"])
+def test_failed_styled_reads_never_block_the_exact_token(monkeypatch, path):
+    # Ruling 108797's trade, kept under 108813: every -e read fails (rc=1)
+    # and the composer holds this delivery's exact token. The dim veto cannot
+    # be proven, so it never vetoes, and the delivery-wide gate does not
+    # count styled reads: exactly one Enter, True, the token spent.
+    led = {"wake_token": TOK}
+    calls, run = _deliver(monkeypatch, led, standing=(path == "standing"),
+                          suggestion=_row(TOK), after_enter="❯")
+    calls.pane["fail"] = lambda i, ansi, site: ansi
+    assert run() is True
+    assert _keys(calls) == ["Enter"]
+    assert "wake_token" not in led
+
+
+@pytest.mark.parametrize("rc", [1, 0], ids=["rc1", "empty"])
+@pytest.mark.parametrize("path", ["fresh", "standing"])
+def test_failed_entry_probe_blocks_the_exact_token(monkeypatch, path, rc):
+    # gpt-lc's shape, one read earlier: the delivery's first capture (the
+    # rate-limit / grok probe) fails and every later read is fine, with the
+    # exact token in the composer. A failed read anywhere in the delivery
+    # means no key: no Enter, not True, the token kept, the reason logged.
+    led = {"wake_token": TOK}
+    calls, run = _deliver(monkeypatch, led, standing=(path == "standing"),
+                          suggestion=_row(TOK), after_enter="❯")
+    calls.pane["fail"] = lambda i, ansi, site: i == 0
+    calls.pane["fail_rc"] = rc
+    assert run() is not True
+    assert _keys(calls) == []
+    assert led["wake_token"] == TOK
+
+
+def _none_from(monkeypatch, calls, caller, skip=0):
+    """Patch _capture_pane_lines itself (not tmux): reads made from
+    ``caller`` return None after the first ``skip`` of them, each marked in
+    ``calls``. The real helper never runs for them, so only the value
+    checks at the read before a key can stop the key."""
+    real = mesh._capture_pane_lines
+    seen = {"n": 0}
+
+    def patched(target):
+        if sys._getframe(1).f_code.co_name == caller:
+            seen["n"] += 1
+            if seen["n"] > skip:
+                calls.append(["fn", "none"])
+                return None
+        return real(target)
+    monkeypatch.setattr(mesh, "_capture_pane_lines", patched)
+
+
+@pytest.mark.parametrize("caller,skip", [("_agent_running", 0),
+                                         ("_token_nudge", 0),
+                                         ("deliver", 1)],
+                         ids=["run-state", "token-look", "nudge-look"])
+@pytest.mark.parametrize("name", sorted(SCENARIOS))
+def test_unreadable_value_at_the_read_before_a_key_fails_closed(
+        monkeypatch, name, caller, skip):
+    # The same rule when the None comes from _capture_pane_lines itself
+    # rather than from tmux: no key after it, never True. (The delivery's
+    # first read, the entry probe, is skipped: a None there from a patched
+    # helper is the placeholder other suites use for an absent pane.)
+    build, _ = SCENARIOS[name]
+    calls, run = build(monkeypatch)
+    _none_from(monkeypatch, calls, caller, skip)
+    result = run()
+    marks = [i for i, c in enumerate(calls) if c == ["fn", "none"]]
+    if marks:
+        assert not [c for c in calls[marks[0]:] if c[1] == "send-keys"]
+        assert result is not True

@@ -92,8 +92,10 @@ def test_capture_failure_fails_closed_no_unverified_retries(tmux, monkeypatch):
 
     monkeypatch.setattr(mesh.subprocess, "run", failing_capture)
     assert mesh._tmux_wake("pane") is False
-    # exactly the one Enter whose outcome we tried to verify — no blind retries
-    assert enters(calls) == 1
+    # Ruling 108813 (#1815, fail closed): the read before typing failed, so
+    # nothing is typed and no Enter is sent (was: exactly one Enter).
+    assert enters(calls) == 0
+    assert calls == []
 
 
 def test_capture_failure_mid_loop_stops_the_loop(tmux, monkeypatch):
@@ -114,7 +116,9 @@ def test_capture_failure_mid_loop_stops_the_loop(tmux, monkeypatch):
 
     monkeypatch.setattr(mesh.subprocess, "run", flaky)
     assert mesh._tmux_wake("pane") is False
-    assert enters(calls) == 2  # the first attempt + the one verified retry
+    # Ruling 108813 (#1815, fail closed): the run-state capture before the
+    # retry failed, so the retry is not sent (was: 2, first + one retry).
+    assert enters(calls) == 1
 
 
 def test_send_keys_failure_returns_false_not_raise(tmux, monkeypatch):
@@ -131,7 +135,9 @@ def test_empty_capture_is_unknown_not_clear(tmux):
     calls, state = tmux
     state["captures"] = [""]
     assert mesh._tmux_wake("pane") is False
-    assert enters(calls) == 1
+    # Ruling 108813 (#1815, fail closed): an empty capture before typing is
+    # unreadable, so nothing is typed (was: one Enter).
+    assert enters(calls) == 0
 
 
 def test_unrecognizable_capture_is_unknown_not_clear(tmux):
@@ -194,7 +200,8 @@ def gate(monkeypatch):
     sink = mesh.TmuxSink("pane")
     # composer: the politeness gate's four-way ("clear"/"wake"/"busy"/None);
     # pending: _wake_still_pending's three-way, still used by the False-split.
-    box = {"unread": 1, "pending": False, "wake_ok": True, "composer": "clear"}
+    box = {"unread": 1, "pending": False, "wake_ok": True, "composer": "clear",
+           "pane": None}
     monkeypatch.setattr(mesh, "_tmux_wake",
                         lambda t: calls.__setitem__("wake", calls["wake"] + 1) or box["wake_ok"])
     monkeypatch.setattr(mesh, "_tmux_enter",
@@ -208,8 +215,10 @@ def gate(monkeypatch):
     # (grok-block probe), the run-state and the session age before it
     # acts — unpatched those reach the REAL tmux binary. A missing pane
     # reads unreadable at base; False/None keep the same falsy
-    # fall-through these tests pin.
-    monkeypatch.setattr(mesh, "_capture_pane_lines", lambda t: None)
+    # fall-through these tests pin. The three nudge tests set a readable
+    # stock pane instead: ruling 108813 (#1815) sends no Enter after an
+    # unreadable read before it.
+    monkeypatch.setattr(mesh, "_capture_pane_lines", lambda t: box["pane"])
     monkeypatch.setattr(mesh, "_agent_running", lambda t: False)
     monkeypatch.setattr(mesh, "_tmux_session_created", lambda t: None)
     import swarph_cli.commands.watchdog as wd
@@ -239,6 +248,7 @@ def test_outstanding_wake_is_not_stacked_while_undrained(gate):
 
 def test_outstanding_unsubmitted_wake_gets_a_nudge_not_new_text(gate):
     sink, state, calls, box = gate
+    box["pane"] = ["> check mesh"]  # readable stock pane (ruling 108813)
     sink.deliver(state, [], 1)  # wake "succeeds"... but say it didn't:
     state.ledger("x")["wake_outstanding"] = True
     box["composer"] = "wake"  # composer observably holds ONLY the wake
@@ -278,6 +288,7 @@ def test_failed_wake_with_text_stuck_marks_outstanding_without_stacking(gate):
     """Submit-unverified: text is IN the composer. The flag goes up so the
     next poll nudges (Enter) instead of injecting a second copy."""
     sink, state, calls, box = gate
+    box["pane"] = ["> check mesh"]  # readable stock pane (ruling 108813)
     box["wake_ok"] = False
     box["pending"] = True
     assert sink.deliver(state, [], 1) is False
@@ -466,6 +477,7 @@ def test_fresh_path_nudges_a_wake_only_composer(gate):
     NUDGE it (one Enter, flag re-armed) — not stack a second copy, and not
     fail loud against a pane that holds exactly what we would have typed."""
     sink, state, calls, box = gate
+    box["pane"] = ["> check mesh"]  # readable stock pane (ruling 108813)
     box["composer"] = "wake"  # flag lost, text present — the restart shape
     assert sink.deliver(state, [], 1) is True
     assert calls == {"wake": 0, "enter": 1}  # nudged, never injected
