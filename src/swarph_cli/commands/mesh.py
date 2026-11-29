@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -1981,6 +1982,47 @@ class TmuxSink(Sink):
         super().__init__(f"tmux:{target}")
         self.target = target
 
+    def _wake(self, led: dict) -> Optional[bool]:
+        """_tmux_wake, then put the Claude Code token it sent (if any, and
+        not yet spent on an Enter) on the ledger. Every wake replaces the
+        previous token: a wake with no token clears it."""
+        _WAKE_TOKENS.pop(self.target, None)
+        ok = _tmux_wake(self.target)
+        sent = _WAKE_TOKENS.pop(self.target, None)
+        if sent is not None and not sent.get("spent"):
+            led["wake_token"] = sent["text"]
+        else:
+            led.pop("wake_token", None)
+        return ok
+
+    def _token_nudge(self, led: dict) -> tuple:
+        """The Claude Code nudge (ruling 108786): ``(handled, result)``.
+
+        Only for this ledger's own unspent token, and only when the PLAIN
+        composer read is exactly that tokened literal (it landed after
+        _tmux_wake looked). One look per token: a look that does not find it
+        retires it, so a later echo of the same text never earns an Enter,
+        and the Enter retires it too. Bare wake text, typed or dim, never
+        reaches here."""
+        token = led.get("wake_token")
+        if not token:
+            return (False, None)
+        seen = _capture_pane_lines(self.target)
+        if not seen:
+            return (False, None)
+        if _muse_input(seen) != token:
+            del led["wake_token"]
+            return (False, None)
+        if _agent_running(self.target):
+            self.deferred_reason = ("tokened wake literal waits in the "
+                                    "composer while a turn runs")
+            return (True, None)
+        del led["wake_token"]  # one Enter per token, ever
+        if not _tmux_enter(self.target):
+            return (True, False)
+        time.sleep(_WAKE_SETTLE_S)
+        return (True, _cc_submitted(self.target, token))
+
     def deliver(self, state: "MonitorState", dms: list, up_to_id: int) -> Optional[bool]:
         led = state.ledger(self.name)
         self.failure_reason = None
@@ -2084,6 +2126,13 @@ class TmuxSink(Sink):
             if swake == "drained":
                 led["wake_outstanding"] = False  # drained since — re-arm
             else:
+                handled, ok = self._token_nudge(led)
+                if handled:
+                    if ok:
+                        _stamp_wake(led)
+                        _note_fresh_wake(led, unread, expired=(swake == "expired"))
+                        self.refresh_send = (swake == "expired")
+                    return ok
                 composer = _composer_state(self.target)
                 if composer == "wake":
                     # #619: an Enter into a RUNNING TUI queues the text
@@ -2091,6 +2140,15 @@ class TmuxSink(Sink):
                     # — the nudge would convert a submittable draft into a
                     # wake that never fires. Defer to the first idle poll.
                     if _agent_running(self.target):
+                        return None
+                    # Claude Code: bare wake text carries no token, so it is
+                    # not proven to be this delivery's literal (ruling
+                    # 108786). No Enter; the wake stays owed.
+                    seen = _capture_pane_lines(self.target)
+                    if seen and _is_claude_code_pane(seen):
+                        self.deferred_reason = (
+                            "Claude Code composer holds wake text without "
+                            "this delivery's token — no Enter")
                         return None
                     _tmux_enter(self.target)  # one verified nudge, no new text
                     _note_fresh_wake(led, unread, expired=(swake == "expired"))
@@ -2102,7 +2160,7 @@ class TmuxSink(Sink):
                     # claim would swallow every later DM. Inject again.
                     if (_opencode_turn_finished_target(self.target)
                             or _grok_turn_finished_target(self.target)):
-                        ok = _tmux_wake(self.target)
+                        ok = self._wake(led)
                         if ok:
                             _stamp_wake(led)
                             _note_fresh_wake(led, unread, expired=(swake == "expired"))
@@ -2129,7 +2187,7 @@ class TmuxSink(Sink):
                         # input-gated; defer to the first idle poll.
                         if _agent_running(self.target):
                             return None
-                        ok = _tmux_wake(self.target)
+                        ok = self._wake(led)
                         if ok:
                             _stamp_wake(led)
                             _note_fresh_wake(led, unread, expired=(swake == "expired"))
@@ -2160,7 +2218,7 @@ class TmuxSink(Sink):
                         # Defer; the first idle poll re-injects for real.
                         if _agent_running(self.target):
                             return None
-                        ok = _tmux_wake(self.target)
+                        ok = self._wake(led)
                         if ok:
                             _stamp_wake(led)
                             _note_fresh_wake(led, unread, expired=True)
@@ -2214,6 +2272,13 @@ class TmuxSink(Sink):
         # Unreadable FAILS (False) without a single keystroke: we never type
         # blind into a pane, and a dead pane must stay loud — deferring it
         # would silently freeze the dead-sink alarm the ledger exists to ring.
+        handled, ok = self._token_nudge(led)
+        if handled:
+            if ok:
+                led["wake_outstanding"] = True
+                _stamp_wake(led)
+                _note_fresh_wake(led)
+            return ok
         composer = _composer_state(self.target)
         if composer == "wake":
             # #619: nudging while the agent runs queues the text instead of
@@ -2226,8 +2291,8 @@ class TmuxSink(Sink):
             seen = _capture_pane_lines(self.target)
             if seen and _is_claude_code_pane(seen):
                 self.deferred_reason = (
-                    "Claude Code composer holds wake text this ledger never "
-                    "sent — no Enter without a sent literal")
+                    "Claude Code composer holds wake text without this "
+                    "delivery's token — no Enter")
                 return None
             if _tmux_enter(self.target):
                 led["wake_outstanding"] = True
@@ -2259,9 +2324,10 @@ class TmuxSink(Sink):
                     flush=True,
                 )
             return None
-        # Module-global lookup on purpose: the sidecar regression suites patch
-        # `mesh._tmux_wake`, and a `from`-import here would silently bypass them.
-        ok = _tmux_wake(self.target)
+        # Module-global lookup on purpose (inside _wake): the sidecar
+        # regression suites patch `mesh._tmux_wake`, and a `from`-import
+        # would silently bypass them.
+        ok = self._wake(led)
         if ok is None:
             # The human ADOPTED the composer mid-settle (gpt-ops, #312 round
             # 5): the wake text never submitted as ours. DEFER — the cursor
@@ -3025,6 +3091,13 @@ _OPENCODE_DONE = re.compile(
 # forever — the wake stays owed instead.
 _WAKE_SETTLE_S = 0.6
 _WAKE_SUBMIT_ATTEMPTS = 4
+# Claude Code wake literal token (ruling 108786): base36, 6 chars.
+_CC_WAKE_TOKEN_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
+_CC_WAKE_TOKEN_LEN = 6
+# target -> {"text": literal, "spent": bool}, written by _tmux_wake for a
+# Claude Code pane and taken by TmuxSink onto its ledger. A side channel so
+# _tmux_wake keeps its one-argument call shape.
+_WAKE_TOKENS: dict = {}
 # How long a wake_outstanding flag is trusted without a drain (#616). Long
 # enough that a legitimately queued follow-up survives a marathon agent turn;
 # short enough that a lost wake costs minutes of silence, not hours. The
@@ -3709,19 +3782,68 @@ def _capture_pane_ansi(target: str) -> Optional[list[str]]:
         return None
     if r.returncode != 0:
         return None
-    return [ln for ln in (r.stdout or "").splitlines() if _strip_ansi(ln).strip()]
+    # Every row, blank ones included: tmux carries the SGR state across
+    # rows, and a row with no visible text can still change it.
+    return (r.stdout or "").splitlines()
 
 
-def _after_marker_style(raw: str) -> Optional[tuple[str, str]]:
+def _sgr_dim(params: Optional[str], dim: Optional[bool]) -> tuple:
+    """Apply one SGR sequence's parameters to the faint state ``dim``.
+    Returns ``(dim, ok)``; ``ok`` is False for a malformed 38/48/58 colour
+    sequence, whose remaining parameters cannot be read (``dim`` is then
+    None: unknown).
+
+    A colour sequence consumes exactly its own parameters (a colon group is
+    one parameter; ``38;5;n`` three; ``38;2;r;g;b`` five), so ``38;5;2`` is
+    a colour index, never dim, and the 2 in ``38:5:7;2`` is faint."""
+    groups = (params or "0").split(";")
+    i = 0
+    while i < len(groups):
+        # A colon-joined group (38:5:7, 38:2::r:g:b, 4:3) is ONE parameter:
+        # its subparameters never reach the next group (validate #7144).
+        head = groups[i].split(":")[0]
+        code = int(head) if head.isdigit() else 0
+        if code in (38, 48, 58):
+            if ":" in groups[i]:
+                i += 1
+                continue
+            # Semicolon form: 38;5;n and 38;2;r;g;b consume exactly their
+            # own fields. Any other mode, or missing fields, is styling this
+            # walk cannot prove: unproven, never plain.
+            mode = groups[i + 1] if i + 1 < len(groups) else ""
+            width = 3 if mode == "5" else 5 if mode == "2" else 0
+            if not width or i + width > len(groups):
+                return None, False
+            i += width
+            continue
+        if code == 0 or code == 22:
+            dim = False
+        elif code == 2:
+            dim = True
+        i += 1
+    return dim, True
+
+
+def _row_dim_after(raw: str, dim: Optional[bool]) -> Optional[bool]:
+    """The faint state a captured row leaves for the next row. None
+    (unknown) after a malformed colour sequence, until a later 0, 22 or 2
+    sets it again."""
+    for m in _ANSI_ESCAPE.finditer(raw):
+        sgr = _SGR.fullmatch(m.group(0))
+        if sgr is not None:
+            dim, _ok = _sgr_dim(sgr.group(1), dim)
+    return dim
+
+
+def _after_marker_style(raw: str, dim: Optional[bool] = False
+                        ) -> Optional[tuple[str, str]]:
     """The text after the ``❯`` and how it is drawn: ``"dim"`` when every
     visible character after the marker is dim (SGR 2), ``"plain"`` when
-    none is, ``"mixed"`` otherwise. None when the row does not start with
-    the marker or holds no text after it, or when a 38/48/58 colour
-    sequence is malformed. A colour sequence consumes exactly its own
-    parameters (a colon group is one parameter; ``38;5;n`` three;
-    ``38;2;r;g;b`` five), so ``38;5;2`` is a colour index, never dim, and
-    the 2 in ``38:5:7;2`` is faint."""
-    dim = False
+    none is, ``"mixed"`` otherwise. ``dim`` is the faint state the row
+    starts in (the rows above it leave it; see _row_dim_after). None when
+    the row does not start with the marker or holds no text after it, when
+    a 38/48/58 colour sequence in it is malformed (_sgr_dim), or when a
+    character after the marker is drawn in an unknown faint state."""
     seen_marker = False
     saw_dim = saw_plain = False
     out: list[str] = []
@@ -3736,6 +3858,8 @@ def _after_marker_style(raw: str) -> Optional[tuple[str, str]]:
                     return None
                 continue
             if not ch.isspace():
+                if dim is None:
+                    return None
                 if dim:
                     saw_dim = True
                 else:
@@ -3747,32 +3871,9 @@ def _after_marker_style(raw: str) -> Optional[tuple[str, str]]:
         sgr = _SGR.fullmatch(m.group(0))
         if sgr is None:
             continue
-        groups = (sgr.group(1) or "0").split(";")
-        i = 0
-        while i < len(groups):
-            # A colon-joined group (38:5:7, 38:2::r:g:b, 4:3) is ONE
-            # parameter: its subparameters never reach the next group, so
-            # the 2 in 38:5:7;2 is faint (validate #7144).
-            head = groups[i].split(":")[0]
-            code = int(head) if head.isdigit() else 0
-            if code in (38, 48, 58):
-                if ":" in groups[i]:
-                    i += 1
-                    continue
-                # Semicolon form: 38;5;n and 38;2;r;g;b consume exactly
-                # their own fields. Any other mode, or missing fields, is
-                # styling this walk cannot prove: unproven, never plain.
-                mode = groups[i + 1] if i + 1 < len(groups) else ""
-                width = 3 if mode == "5" else 5 if mode == "2" else 0
-                if not width or i + width > len(groups):
-                    return None
-                i += width
-                continue
-            if code == 0 or code == 22:
-                dim = False
-            elif code == 2:
-                dim = True
-            i += 1
+        dim, ok = _sgr_dim(sgr.group(1), dim)
+        if not ok:
+            return None
     text = "".join(out).strip()
     if not (seen_marker and text):
         return None
@@ -3794,14 +3895,22 @@ def _muse_composer_style(target: str, text: Optional[str]) -> Optional[str]:
     raw_lines = _capture_pane_ansi(target)
     if not raw_lines:
         return None
-    raw_tail = raw_lines[-_CURSOR_COMPOSER_TAIL:]
-    tail = [_strip_ansi(ln) for ln in raw_tail]
+    # The tail is found on the non-blank rows, as _muse_input does; the
+    # styling is read as one stream over EVERY captured row, so the composer
+    # row starts in the faint state the rows above it leave (tmux carries
+    # SGR state across rows; gpt-lc's #7147: a rule row ending in SGR 2).
+    rows = [k for k, ln in enumerate(raw_lines) if _strip_ansi(ln).strip()]
+    idx = rows[-_CURSOR_COMPOSER_TAIL:]
+    tail = [_strip_ansi(raw_lines[k]) for k in idx]
     for i in range(len(tail) - 1, -1, -1):
         if (_is_cursor_composer_row(tail[i]) or _is_grok_composer_row(tail, i)
                 or _is_opencode_composer_row(tail[i])):
             return None
         if _is_muse_composer_row(tail, i):
-            got = _after_marker_style(raw_tail[i])
+            dim: Optional[bool] = False
+            for ln in raw_lines[:idx[i]]:
+                dim = _row_dim_after(ln, dim)
+            got = _after_marker_style(raw_lines[idx[i]], dim)
             if got is None or got[0] != text or got[1] == "mixed":
                 return None
             return got[1]
@@ -4112,6 +4221,64 @@ def _tmux_enter(target: str) -> bool:
         return False
 
 
+def _cc_wake_literal() -> str:
+    """The Claude Code wake literal: the bare prompt plus a fresh random
+    token. ASCII only (psmux mangles non-ASCII in ``-l``), and the token is
+    residue to _only_wake_text, so a tokened row never reads "wake" and the
+    base nudges never fire on it."""
+    token = "".join(secrets.choice(_CC_WAKE_TOKEN_ALPHABET)
+                    for _ in range(_CC_WAKE_TOKEN_LEN))
+    return f"{_MUSE_WAKE_PROMPT} wake-{token}"
+
+
+def _cc_submit(target: str, literal: str) -> Optional[bool]:
+    """Submit a tokened literal just typed by _tmux_wake: one Enter, only
+    when the PLAIN composer read equals ``literal`` exactly."""
+    seen = _capture_pane_lines(target)
+    if not seen:
+        print("[monitor] tmux wake unverifiable (capture failed); failing "
+              "closed — wake stays owed", file=sys.stderr, flush=True)
+        return False
+    if _muse_input(seen) != literal:
+        # Dropped, partly landed, or merged with a human's typing. No
+        # Enter. Human text defers (None) as in base; anything else fails
+        # (False) and the wake stays owed.
+        if _composer_state(target) == "busy":
+            return None
+        print("[monitor] tmux wake literal not observed in the composer; "
+              "no Enter sent — wake stays owed", file=sys.stderr, flush=True)
+        return False
+    tok = _WAKE_TOKENS.get(target)
+    if tok is not None and tok.get("text") == literal:
+        tok["spent"] = True  # one Enter per token, ever
+    if not _tmux_enter(target):
+        return False
+    time.sleep(_WAKE_SETTLE_S)
+    return _cc_submitted(target, literal)
+
+
+def _cc_submitted(target: str, literal: str) -> Optional[bool]:
+    """After the one Enter on a tokened literal: True when the composer
+    reads clear (the typed literal is gone; a dim echo of it reads clear
+    too), False when the literal still sits typed or the pane is
+    unreadable (the wake stays owed and no second Enter follows), None when
+    a human's text now holds the composer."""
+    state = _composer_state(target)
+    if state is None:
+        print("[monitor] tmux wake unverifiable (capture failed); failing "
+              "closed — wake stays owed", file=sys.stderr, flush=True)
+        return False
+    if state == "clear":
+        return True
+    if state == "busy":
+        after = _capture_pane_lines(target)
+        if not after or _muse_input(after) != literal:
+            return None
+    print("[monitor] tmux wake still unsubmitted after 1 Enter; wake stays "
+          "owed", file=sys.stderr, flush=True)
+    return False
+
+
 def _tmux_wake(target: str, *, opencode_only: bool = False) -> Optional[bool]:
     """Inject the wake prompt and confirm it SUBMITTED (#533).
 
@@ -4146,6 +4313,24 @@ def _tmux_wake(target: str, *, opencode_only: bool = False) -> Optional[bool]:
             prompt = _OPENCODE_WAKE_PROMPT
         else:
             prompt = _wake_prompt_for(seen)
+        # Claude Code pane: same dispatch order as _wake_prompt_for (the
+        # prompts are equal strings, so the pane kind is tested, not the
+        # prompt). A muse-kind box with Claude Code's mode row, or one whose
+        # non-empty input read "clear" (only a dim suggestion does). Stock
+        # muse, grok, opencode and copilot keep the bare prompt and base
+        # behaviour.
+        claude_code = bool(
+            inject and seen and _copilot_frame(seen) is None
+            and not (_is_grok_pane(seen) or _is_opencode_pane(seen))
+            and _is_muse_pane(seen)
+            and (_is_claude_code_pane(seen) or _muse_input(seen)))
+        if claude_code:
+            # Ruling 108786: the literal carries a fresh random token, and
+            # Enter goes only to a composer whose PLAIN read is exactly that
+            # string. A suggestion cannot draw a token it has never seen, so
+            # styling no longer decides Enter.
+            prompt = _cc_wake_literal()
+            _WAKE_TOKENS[target] = {"text": prompt, "spent": False}
         bounded = {"timeout": 5} if opencode_only else {}
         if inject:
             subprocess.run(
@@ -4156,35 +4341,9 @@ def _tmux_wake(target: str, *, opencode_only: bool = False) -> Optional[bool]:
                 text=True, encoding="utf-8", errors="replace", **bounded,
             )
         time.sleep(_WAKE_SETTLE_S)
-        attempts = _WAKE_SUBMIT_ATTEMPTS
-        # Same dispatch order as _wake_prompt_for; the prompts are equal
-        # strings, so the pane kind is tested, not the prompt. A Claude Code
-        # pane is a muse-kind box with Claude Code's mode row, or one whose
-        # non-empty input read "clear" (only a dim suggestion does). Stock
-        # muse panes keep base behaviour.
-        if inject and seen and _copilot_frame(seen) is None and not (
-                _is_grok_pane(seen) or _is_opencode_pane(seen)) and _is_muse_pane(seen) and (
-                _is_claude_code_pane(seen) or _muse_input(seen)):
-            # Claude Code: Enter on a composer that still shows its dim
-            # prompt suggestion SUBMITS the suggestion as the user's own
-            # line. A literal that did not land (psmux -l drops) would turn
-            # the first Enter into a forged prompt. Press Enter only once
-            # the wake text is observed in the composer, typed (not dim),
-            # and press it once: a second Enter lands on whatever Claude
-            # Code draws next.
-            attempts = 1
-            landed = _composer_state(target)
-            if landed == "busy":
-                return None
-            if landed != "wake":
-                print(
-                    "[monitor] tmux wake text not observed in the composer; "
-                    "no Enter sent — wake stays owed",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                return False
-        for _ in range(attempts):
+        if claude_code:
+            return _cc_submit(target, prompt)
+        for _ in range(_WAKE_SUBMIT_ATTEMPTS):
             subprocess.run(
                 ["tmux", "send-keys", "-t", target, "Enter"],
                 check=True,
@@ -4218,7 +4377,7 @@ def _tmux_wake(target: str, *, opencode_only: bool = False) -> Optional[bool]:
             # "wake": still sitting unsubmitted — loop another Enter.
         print(
             f"[monitor] tmux wake still unsubmitted after "
-            f"{attempts} Enter{'' if attempts == 1 else 's'}; wake stays owed",
+            f"{_WAKE_SUBMIT_ATTEMPTS} Enters; wake stays owed",
             file=sys.stderr,
             flush=True,
         )

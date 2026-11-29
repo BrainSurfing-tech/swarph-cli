@@ -16,9 +16,16 @@ The gate now re-reads the composer row with ``-e`` when the plain read says
 busy or wake. Dim text matching the plain read reads clear, even when it equals
 the wake prompt. Wake text counts as the wake only when the styled read proves
 it typed; anything else (unreadable, changed screen, partly dim) reads busy.
+The styled read is one stream over every captured row, so a row starts in the
+faint state the rows above it leave (validate #7147).
+
+Enter on a Claude Code pane no longer rests on styling (ruling 108786): each
+wake literal carries a fresh random token, and Enter goes only to a composer
+whose PLAIN read is exactly that tokened literal, once per token.
 """
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 
@@ -162,14 +169,23 @@ def test_dim_text_above_the_box_is_not_the_composer(monkeypatch):
 # sent only after the literal, only on typed wake text, and at most once.
 
 
+class _Calls(list):
+    """The send-keys/capture log, plus the fake pane's state: ``typed`` (the
+    literals that landed), ``pane["base"]`` (the row shown when nothing is
+    typed) and ``pane["lands"]`` (overrides ``lands`` once set)."""
+
+
 def _fake_tmux(monkeypatch, *, lands: bool, suggestion: str = SUGGESTION_ROW,
-               enter_submits: bool = True):
-    calls: list[list[str]] = []
+               enter_submits: bool = True, after_enter: str | None = None,
+               upper: str = NAMED_RULE):
+    calls = _Calls()
     typed: list[str] = []
+    pane = {"base": suggestion}
+    calls.typed, calls.pane = typed, pane
 
     def screen():
-        row = f"\x1b[0m❯\xa0{typed[-1]}\x1b[0m" if typed else suggestion
-        return _screens(row)[1]
+        row = f"\x1b[0m❯\xa0{typed[-1]}\x1b[0m" if typed else pane["base"]
+        return _screens(row, upper=upper)[1]
 
     def fake_run(argv, **kw):
         calls.append(list(argv))
@@ -179,10 +195,12 @@ def _fake_tmux(monkeypatch, *, lands: bool, suggestion: str = SUGGESTION_ROW,
             return subprocess.CompletedProcess(argv, 0, stdout="\n".join(out), stderr="")
         if argv[1] == "send-keys":
             if "-l" in argv:
-                if lands:
+                if pane.get("lands", lands):
                     typed.append(argv[-1])
             elif argv[-1] == "Enter" and enter_submits:
                 typed.clear()
+                if after_enter is not None:
+                    pane["base"] = after_enter
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
     monkeypatch.setattr(mesh.subprocess, "run", fake_run)
@@ -196,6 +214,29 @@ def _enters(calls):
 
 def _keys(calls):
     return [c[-1] for c in calls if c[1] == "send-keys"]
+
+
+TOKENED = re.compile(re.escape(mesh._MUSE_WAKE_PROMPT) + r" wake-[a-z0-9]{6}")
+
+
+def _literals(calls):
+    return [c[-1] for c in calls if c[1] == "send-keys" and "-l" in c]
+
+
+def _one_tokened_then_enter(calls) -> str:
+    keys = _keys(calls)
+    assert len(keys) == 2 and keys[1] == "Enter", keys
+    assert TOKENED.fullmatch(keys[0]), keys[0]
+    return keys[0]
+
+
+def _row(text: str, *, dim: bool = False) -> str:
+    if dim:
+        return f"\x1b[0m❯\xa0\x1b[0;2m{text}\x1b[0m"
+    return f"\x1b[0m❯\xa0{text}\x1b[0m"
+
+
+STALE = f"{mesh._MUSE_WAKE_PROMPT} wake-old0ld"
 
 
 SUGGESTIONS = pytest.mark.parametrize(
@@ -214,13 +255,70 @@ def test_dropped_literal_never_presses_enter_on_a_suggestion(monkeypatch, sugges
 def test_landed_literal_is_submitted_once(monkeypatch, suggestion):
     calls = _fake_tmux(monkeypatch, lands=True, suggestion=suggestion)
     assert mesh._tmux_wake("some-cell") is True
-    assert _keys(calls) == [mesh._MUSE_WAKE_PROMPT, "Enter"]
+    _one_tokened_then_enter(calls)
 
 
 def test_enter_that_does_not_submit_is_not_repeated(monkeypatch):
     # At most one Enter per delivery on a Claude Code pane: the wake stays owed.
     calls = _fake_tmux(monkeypatch, lands=True, enter_submits=False)
     assert mesh._tmux_wake("some-cell") is False
+    _one_tokened_then_enter(calls)
+
+
+# --- the token (ruling 108786) -------------------------------------------------
+
+
+def test_each_claude_code_wake_carries_a_fresh_token(monkeypatch):
+    calls = _fake_tmux(monkeypatch, lands=True)
+    assert mesh._tmux_wake("some-cell") is True
+    assert mesh._tmux_wake("some-cell") is True
+    first, second = _literals(calls)
+    assert TOKENED.fullmatch(first) and TOKENED.fullmatch(second)
+    assert first != second
+    assert first.isascii()
+
+
+@pytest.mark.parametrize("composer", [
+    WAKE_TYPED_ROW, _row(STALE), _row(STALE, dim=True),
+    _row(mesh._MUSE_WAKE_PROMPT + " wake-"), _row("yes, send it to lab")],
+    ids=["bare-typed", "stale-typed", "stale-dim", "token-cut", "other-typed"])
+def test_dropped_literal_never_presses_enter_on_text_without_its_token(monkeypatch, composer):
+    calls = _fake_tmux(monkeypatch, lands=False, suggestion=composer)
+    assert mesh._tmux_wake("some-cell") is not True
+    assert _enters(calls) == []
+
+
+@pytest.mark.parametrize("merge", ["suffix", "prefix"])
+def test_literal_merged_with_other_text_gets_no_enter(monkeypatch, merge):
+    # The plain read must EQUAL the tokened literal; a prefix or suffix match
+    # is a human's line with our text in it.
+    calls = _fake_tmux(monkeypatch, lands=True)
+    fake_run = mesh.subprocess.run
+
+    def run(argv, **kw):
+        out = fake_run(argv, **kw)
+        if argv[1] == "send-keys" and "-l" in argv:
+            lit = calls.typed[-1]
+            calls.typed[-1] = lit + " and the PR" if merge == "suffix" else "re: " + lit
+        return out
+
+    monkeypatch.setattr(mesh.subprocess, "run", run)
+    assert mesh._tmux_wake("some-cell") is None
+    assert _enters(calls) == []
+
+
+def test_stock_muse_literal_is_the_bare_prompt(monkeypatch):
+    pane = (_FIX / "idle.txt").read_text(encoding="utf-8")
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kw):
+        calls.append(list(argv))
+        out = pane if argv[1] == "capture-pane" else ""
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(mesh.subprocess, "run", fake_run)
+    monkeypatch.setattr(mesh.time, "sleep", lambda _s: None)
+    assert mesh._tmux_wake("muse-1017-sac") is True
     assert _keys(calls) == [mesh._MUSE_WAKE_PROMPT, "Enter"]
 
 
@@ -245,8 +343,10 @@ def test_deliver_dim_wake_suggestion_with_a_dropped_literal(monkeypatch):
 
 def test_deliver_dim_wake_suggestion_with_a_landed_literal(monkeypatch):
     calls = _fake_tmux(monkeypatch, lands=True, suggestion=WAKE_SUGGESTION_ROW)
-    assert mesh.TmuxSink("some-cell").deliver(_State({}), [], 1) is True
-    assert _keys(calls) == [mesh._MUSE_WAKE_PROMPT, "Enter"]
+    led: dict = {}
+    assert mesh.TmuxSink("some-cell").deliver(_State(led), [], 1) is True
+    _one_tokened_then_enter(calls)
+    assert "wake_token" not in led  # spent on its Enter
 
 
 def test_deliver_sends_no_enter_on_wake_text_it_never_sent(monkeypatch):
@@ -256,7 +356,81 @@ def test_deliver_sends_no_enter_on_wake_text_it_never_sent(monkeypatch):
     sink = mesh.TmuxSink("some-cell")
     assert sink.deliver(_State({}), [], 1) is None
     assert _keys(calls) == []
-    assert "no Enter without a sent literal" in sink.deferred_reason
+    assert "without this delivery's token" in sink.deferred_reason
+
+
+def test_late_literal_gets_one_enter_on_the_next_deliver(monkeypatch):
+    # psmux delivered the literal after the settle: the first deliver saw
+    # no token and sent no Enter; the next one finds this ledger's own token,
+    # alone and exact, and presses Enter once.
+    calls = _fake_tmux(monkeypatch, lands=False, after_enter="❯")
+    led: dict = {}
+    sink = mesh.TmuxSink("some-cell")
+    assert sink.deliver(_State(led), [], 1) is not True
+    assert _enters(calls) == []
+    (literal,) = _literals(calls)
+    assert led["wake_token"] == literal
+    calls.typed.append(literal)  # lands late
+    assert sink.deliver(_State(led), [], 1) is True
+    assert _keys(calls) == [literal, "Enter"]
+    assert "wake_token" not in led and led["wake_outstanding"] is True
+
+
+def test_token_echoed_after_its_enter_gets_no_second_enter(monkeypatch):
+    # Claude Code can show the submitted prompt back as its suggestion, token
+    # included. The Enter spent the token, so the echo earns nothing.
+    calls = _fake_tmux(monkeypatch, lands=True)
+    led: dict = {}
+    sink = mesh.TmuxSink("some-cell")
+    assert sink.deliver(_State(led), [], 1) is True
+    literal = _one_tokened_then_enter(calls)
+    calls.pane["lands"] = False  # later wakes drop: only the echo is on screen
+    for echo in (_row(literal, dim=True), _row(literal)):
+        calls.pane["base"] = echo
+        sink.deliver(_standing(monkeypatch, led), [], 2)
+        led.pop("wake_outstanding", None)
+        sink.deliver(_State(led), [], 2)
+    assert len(_enters(calls)) == 1
+
+
+def test_a_look_that_misses_the_token_retires_it(monkeypatch):
+    # The token is live only while the composer is seen holding it: once a
+    # look finds anything else, the same text showing up later is an echo.
+    calls = _fake_tmux(monkeypatch, lands=False)
+    led: dict = {}
+    sink = mesh.TmuxSink("some-cell")
+    sink.deliver(_State(led), [], 1)
+    (literal,) = _literals(calls)
+    assert led["wake_token"] == literal
+    calls.pane["base"] = "❯"
+    sink.deliver(_standing(monkeypatch, led), [], 1)
+    assert "wake_token" not in led
+    calls.pane["base"] = _row(literal)
+    sink.deliver(_standing(monkeypatch, led), [], 1)
+    led.pop("wake_outstanding", None)
+    sink.deliver(_State(led), [], 1)
+    assert _enters(calls) == []
+
+
+def test_enter_that_did_not_submit_is_never_repeated_across_polls(monkeypatch):
+    calls = _fake_tmux(monkeypatch, lands=True, enter_submits=False)
+    led: dict = {}
+    sink = mesh.TmuxSink("some-cell")
+    assert sink.deliver(_State(led), [], 1) is False
+    for _ in range(3):
+        sink.deliver(_State(led), [], 1)
+        sink.deliver(_standing(monkeypatch, led), [], 1)
+        led.pop("wake_outstanding", None)
+    assert len(_enters(calls)) == 1
+
+
+def test_stale_ledger_token_does_not_match_a_new_composer(monkeypatch):
+    calls = _fake_tmux(monkeypatch, lands=False, suggestion=_row(STALE))
+    led = {"wake_token": f"{mesh._MUSE_WAKE_PROMPT} wake-abc123"}
+    mesh.TmuxSink("some-cell").deliver(_standing(monkeypatch, led), [], 2)
+    led.pop("wake_outstanding", None)
+    mesh.TmuxSink("some-cell").deliver(_State(led), [], 2)
+    assert _enters(calls) == []
 
 
 # --- grouped SGR parameters (validate #7144) ------------------------------------
@@ -302,11 +476,13 @@ def test_colour_then_faint_never_reaches_enter(monkeypatch, form):
     assert _enters(calls) == []
 
 
-def _standing(monkeypatch):
+def _standing(monkeypatch, led: dict | None = None):
     from swarph_cli.commands import watchdog
     monkeypatch.setattr(watchdog, "_gateway_unread_count", lambda *a, **k: 1)
-    return _State({"wake_outstanding": True,
-                   "last_wake_injected_at": mesh.time.time()})
+    led = {} if led is None else led
+    led.update({"wake_outstanding": True,
+                "last_wake_injected_at": mesh.time.time()})
+    return _State(led)
 
 
 @COLOUR_FORMS
@@ -319,12 +495,69 @@ def test_standing_wake_withholds_enter_on_a_faint_suggestion(monkeypatch, form):
 
 
 @COLOUR_FORMS
-def test_standing_wake_nudges_proven_typed_wake_text_once(monkeypatch, form):
-    # Ruling 108758 kept the standing nudge for text this ledger's literal
-    # left; coloured but not faint is typed, so it gets exactly one Enter.
+def test_standing_wake_never_nudges_bare_wake_text(monkeypatch, form):
+    # Ruling 108786: bare wake text, typed or not, carries no token, so it is
+    # not this delivery's literal and gets no Enter on a Claude Code pane.
     calls = _fake_tmux(monkeypatch, lands=False, suggestion=_coloured_wake(form, False))
-    assert mesh.TmuxSink("some-cell").deliver(_standing(monkeypatch), [], 2) is True
+    assert mesh.TmuxSink("some-cell").deliver(_standing(monkeypatch), [], 2) is None
+    assert _keys(calls) == []
+
+
+@COLOUR_FORMS
+def test_standing_wake_nudges_its_own_token_once(monkeypatch, form):
+    # The standing nudge needs the outstanding delivery's own token, matched
+    # on the plain read: the colour it is drawn in does not matter.
+    tok = f"{mesh._MUSE_WAKE_PROMPT} wake-k3f9x2"
+    row = f"\x1b[0m❯\xa0\x1b[{form}m{tok}\x1b[0m"
+    calls = _fake_tmux(monkeypatch, lands=False, suggestion=row, after_enter="❯")
+    led = {"wake_token": tok}
+    assert mesh.TmuxSink("some-cell").deliver(_standing(monkeypatch, led), [], 2) is True
     assert _keys(calls) == ["Enter"]
+    assert "wake_token" not in led
+
+
+# --- the styled read is one stream (validate #7147) -----------------------------
+#
+# tmux carries SGR state across rows. gpt-lc's counterexample: the rule row
+# above the box ends in SGR 2 and the composer row adds no SGR, so the wake
+# text is drawn faint, a suggestion. Read per row, it looked typed.
+
+CARRIED = NAMED_RULE + "\x1b[2m"
+WAKE_BARE_ROW = f"❯\xa0{mesh._MUSE_WAKE_PROMPT}"
+
+
+def test_faint_carried_from_the_row_above_reads_clear(monkeypatch):
+    assert _state(monkeypatch, WAKE_BARE_ROW, upper=CARRIED) == "clear"
+
+
+def test_carried_faint_reset_at_the_row_reads_typed(monkeypatch):
+    row = f"\x1b[22m❯\xa0{mesh._MUSE_WAKE_PROMPT}"
+    assert _state(monkeypatch, row, upper=CARRIED) == "wake"
+
+
+def test_faint_carried_across_a_blank_row_reads_clear(monkeypatch):
+    plain, raw = _screens(WAKE_BARE_ROW)
+    k = raw.index(NAMED_RULE)
+    raw = raw[:k] + ["\x1b[2m"] + raw[k:]
+    monkeypatch.setattr(mesh, "_capture_pane_lines", lambda target: plain)
+    monkeypatch.setattr(mesh, "_capture_pane_ansi", lambda target: raw)
+    assert mesh._composer_state("some-cell") == "clear"
+
+
+def test_malformed_colour_above_leaves_the_state_unproven(monkeypatch):
+    upper = NAMED_RULE + "\x1b[38;9;2m"
+    assert _state(monkeypatch, WAKE_BARE_ROW, upper=upper) == "busy"
+    row = f"\x1b[0m❯\xa0{mesh._MUSE_WAKE_PROMPT}"
+    assert _state(monkeypatch, row, upper=upper) == "wake"
+
+
+def test_carried_faint_trace_never_reaches_enter(monkeypatch):
+    # #7147's two traces: the standing deliver sent [Enter]/True, and the
+    # dropped-literal wake sent [literal, Enter]/False.
+    calls = _fake_tmux(monkeypatch, lands=False, suggestion=WAKE_BARE_ROW, upper=CARRIED)
+    assert mesh.TmuxSink("some-cell").deliver(_standing(monkeypatch), [], 2) is not True
+    assert mesh._tmux_wake("some-cell") is False
+    assert _enters(calls) == []
 
 
 def test_stock_muse_keeps_the_fresh_nudge(monkeypatch):
