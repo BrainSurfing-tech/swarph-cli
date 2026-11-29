@@ -171,7 +171,7 @@ def _full_usage_dir(tmp_path: Path) -> Path:
         encoding="utf-8")
     (usage_dir / "muse.json").write_text(json.dumps({
         "provider": "muse", "source": "test",
-        "read_at": _iso(NOW - timedelta(hours=17)),
+        "read_at": _iso(NOW - timedelta(hours=27)),
         "windows": {"5h": {"used_percentage": 1.0,
                            "resets_at": _iso(NOW + timedelta(hours=3))},
                     "week": {"used_percentage": 75.0,

@@ -2,7 +2,7 @@
 
 One table over ``~/swarph_state/usage/*.json``: pool, used %, resets (UTC
 and in-hours from now), read age, burn per hour when two readings exist.
-A reading older than ``stale_after_hours`` (6h, from the data file) is
+A reading older than its pool's ``stale_after_hours`` (from the data file) is
 marked STALE in its row, never presented as current. A pool with no file
 still appears as missing, visibly not current. Burn is never negative:
 when used% drops or the window resets_at moves between the snapshot and
@@ -99,27 +99,26 @@ def _packaged_pools_text() -> str:
     return here.read_text(encoding="utf-8")
 
 
-def _validate_pool_map(data, *, where: str) -> dict:
-    """Shape-check a pool map; ValueError names the bad entry, never KeyError.
-
-    ``where`` names the map under check (packaged default or override path)
-    so the message says which file to fix.
-    """
-    if not isinstance(data, dict) or not isinstance(data.get("pools"), list):
-        raise ValueError(f"pool map {where} has no pools list")
-    stale = data.get("stale_after_hours", 6)
+def _validate_stale_after_hours(stale, label: str) -> None:
     if isinstance(stale, bool) or not isinstance(stale, (int, float)):
-        raise ValueError(f"pool map {where}: stale_after_hours is not a number")
+        raise ValueError(f"{label}: stale_after_hours is not a number")
     # NaN and ±inf pass the isinstance check (they are floats) but
     # `age_h > nan` is never true, so a days-old reading stayed status ok.
     # Non-positive thresholds are not a duration.
     if not math.isfinite(stale):
         raise ValueError(
-            f"pool map {where}: stale_after_hours must be finite "
+            f"{label}: stale_after_hours must be finite "
             f"(not NaN or infinite)")
     if stale <= 0:
         raise ValueError(
-            f"pool map {where}: stale_after_hours must be positive")
+            f"{label}: stale_after_hours must be positive")
+
+
+def _validate_pool_map(data, *, where: str) -> dict:
+    """Shape-check a pool map; ValueError names the bad entry, never KeyError."""
+    if not isinstance(data, dict) or not isinstance(data.get("pools"), list):
+        raise ValueError(f"pool map {where} has no pools list")
+    _validate_stale_after_hours(data.get("stale_after_hours", 6), f"pool map {where}")
     seen_names = set()
     for index, entry in enumerate(data["pools"]):
         label = f"pool map {where} entry #{index}"
@@ -136,6 +135,13 @@ def _validate_pool_map(data, *, where: str) -> dict:
         producer = entry.get("producer")
         if producer is not None and (not isinstance(producer, str) or not producer.strip()):
             raise ValueError(f"{label} ({name}): producer must be a name or null")
+        if "producer_live" in entry and not isinstance(entry["producer_live"], bool):
+            raise ValueError(f"{label} ({name}): producer_live must be a boolean")
+        cadence = entry.get("cadence")
+        if cadence is not None and (not isinstance(cadence, str) or not cadence.strip()):
+            raise ValueError(f"{label} ({name}): cadence must be a label or null")
+        if "stale_after_hours" in entry:
+            _validate_stale_after_hours(entry["stale_after_hours"], f"{label} ({name})")
         for key in ("files", "providers", "cells"):
             if key in entry and not isinstance(entry[key], list):
                 raise ValueError(
@@ -279,11 +285,21 @@ def _pool_files(usage_dir: Path) -> list:
     return [p for p in entries if p.is_file() and not p.name.startswith(".")]
 
 
+def _producer_fields(pool: dict, default_stale_h: float) -> dict:
+    producer = pool.get("producer")
+    return {
+        "producer": producer,
+        "producer_live": pool.get("producer_live", bool(producer)),
+        "cadence": pool.get("cadence"),
+        "stale_after_hours": float(pool.get("stale_after_hours", default_stale_h)),
+    }
+
+
 def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
                  snapshot: "dict | None" = None) -> list:
     """One row per pool+window in map order; missing pools keep a row."""
     moment = now or datetime.now(timezone.utc)
-    stale_after_h = float(pool_map.get("stale_after_hours", 6))
+    default_stale_h = float(pool_map.get("stale_after_hours", 6))
     prev_map = (snapshot or {}).get("readings")
     if not isinstance(prev_map, dict):
         prev_map = {}
@@ -305,6 +321,7 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
         pool = pool_for_file(pool_map, path.name, document.get("provider"))
         if pool is None:
             continue
+        producer = _producer_fields(pool, default_stale_h)
         parsed = _windows_from_document(document)
         if not parsed:
             continue
@@ -322,7 +339,7 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
             )
             resets_at = parse_time(resets_iso)
             age_h = (moment - read_at).total_seconds() / 3600.0
-            stale = age_h > stale_after_h
+            stale = age_h > producer["stale_after_hours"]
             resets_in_h = ((resets_at - moment).total_seconds() / 3600.0
                            if resets_at else None)
             row = {
@@ -330,7 +347,7 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
                 "window": window,
                 "cells": list(pool.get("cells") or []),
                 "source": source,
-                "producer": pool.get("producer"),
+                **producer,
                 "plan": plan,
                 "plan_changed": plan_changed,
                 "used_pct": used,
@@ -402,7 +419,7 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
                 "window": None,
                 "cells": list(pool.get("cells") or []),
                 "source": None,
-                "producer": pool.get("producer"),
+                **_producer_fields(pool, default_stale_h),
                 "plan": None,
                 "plan_changed": False,
                 "used_pct": None,
@@ -529,6 +546,12 @@ def render_table(rows: list) -> str:
             if row.get("plan_changed"):
                 parts.append("PLAN-CHANGED")
             note = "+".join(parts)
+        producer = row.get("producer") or ""
+        if row.get("producer_live", bool(producer)):
+            if row.get("cadence"):
+                producer += f" ({row['cadence']})"
+        else:
+            producer = f"{producer} — NO LIVE PRODUCER" if producer else "NO LIVE PRODUCER"
         cells = {
             "pool": row["pool"],
             "window": row["window"] or "—",
@@ -539,7 +562,7 @@ def render_table(rows: list) -> str:
             "burn": _fmt_burn(row["burn_per_h"]),
             "note": note,
             "plan": row.get("plan") or "unknown",
-            "producer": row.get("producer") or "NO PRODUCER",
+            "producer": producer,
         }
         body.append(cells)
         for key, value in cells.items():
@@ -575,6 +598,9 @@ def rows_to_json(rows: list) -> dict:
             "cells": row["cells"],
             "source": row["source"],
             "producer": row.get("producer"),
+            "producer_live": bool(row.get("producer_live")),
+            "cadence": row.get("cadence"),
+            "stale_after_hours": row.get("stale_after_hours"),
             "plan": row.get("plan"),
             "plan_changed": bool(row.get("plan_changed")),
             "used_pct": row["used_pct"],

@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 
+import pytest
 from swarph_cli.commands.usage import run_usage
 
 
@@ -58,16 +60,21 @@ def test_show_names_producers_even_when_a_reading_is_missing(tmp_path, capsys):
         "windows": {"week": {"used_percentage": 80}},
     })
     listing = _show(tmp_path, capsys)
-    for pool in ("Muse", "Cursor+SuperGrok"):
-        line = next(line for line in listing.splitlines() if line.startswith(pool))
-        assert "NO PRODUCER" in line
+    cursor = next(line for line in listing.splitlines() if line.startswith("Cursor+SuperGrok"))
+    muse = next(line for line in listing.splitlines() if line.startswith("Muse"))
+    assert "usage-cursor-daily" in cursor and "NO LIVE PRODUCER" in cursor
+    assert "usage-muse-daily" in muse and "05:45Z" in muse
+    assert "NO LIVE PRODUCER" not in muse
     for producer in ("lab statusline", "~/.gemini/antigravity-cli/statusline.sh", "usage sync"):
         assert producer in listing
     rows = {row["pool"]: row for row in json.loads(_show(tmp_path, capsys, as_json=True))["rows"]}
     assert rows["Antigravity"]["producer"] == "~/.gemini/antigravity-cli/statusline.sh"
     assert rows["OpenAI"]["producer"] == rows["opencode"]["producer"] == "usage sync"
     assert rows["Claude"]["producer"] == "lab statusline"
-    assert rows["Muse"]["producer"] is rows["Cursor+SuperGrok"]["producer"] is None
+    assert rows["Muse"]["producer"] == "usage-muse-daily (meta-muse)"
+    assert rows["Muse"]["producer_live"] is True
+    assert rows["Cursor+SuperGrok"]["producer"] == "usage-cursor-daily (cursor-lin, retired)"
+    assert rows["Cursor+SuperGrok"]["producer_live"] is False
     assert rows["Muse"]["plan"] == "Muse fixture"
 
 
@@ -86,14 +93,48 @@ def test_legacy_claude_plan_stays_unknown(tmp_path, capsys):
     assert claude["burn_per_h"] == 5
 
 
-def test_sync_records_owned_plans_without_touching_antigravity(tmp_path, capsys):
+@pytest.mark.parametrize(("age_hours", "stale"), [(25, False), (26, False), (27, True)])
+def test_muse_uses_daily_cadence(tmp_path, capsys, monkeypatch, age_hours, stale):
+    now = datetime(2026, 11, 29, 7, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is not None else now.replace(tzinfo=None)
+
+    monkeypatch.setattr("swarph_cli.commands.usage.datetime", Clock)
+    for name, path, hours in (
+        ("muse", "muse.json", age_hours),
+        ("openai", "openai.json", 7),
+        ("anthropic-claude", "claude.json", 7),
+        ("google-antigravity", "google.json", 7),
+        ("opencode", "opencode.json", 7),
+    ):
+        _write(tmp_path / "usage" / path, {
+            "provider": name, "read_at": (now - timedelta(hours=hours)).isoformat(),
+            "windows": {"week": {"used_percentage": 50}},
+        })
+    rows = {row["pool"]: row for row in json.loads(_show(tmp_path, capsys, as_json=True))["rows"]}
+    assert rows["Muse"]["stale"] is stale
+    assert rows["Muse"]["stale_after_hours"] == 26
+    for pool in ("OpenAI", "opencode", "Claude", "Antigravity"):
+        assert rows[pool]["stale"]
+        assert rows[pool]["stale_after_hours"] == 6
+
+
+def test_sync_records_owned_plans_without_touching_statusline_or_muse(tmp_path, capsys):
     usage = tmp_path / "usage"
     google = usage / "google.json"
     _write(google, {
         "read_at": "2026-01-05T00:00:00Z", "plan_tier": "Google fixture",
         "quota": {"gemini-weekly": {"remaining_fraction": 0.5}},
     })
-    before = google.read_bytes(), google.stat().st_mtime_ns
+    muse = usage / "muse.json"
+    _write(muse, {
+        "read_at": "2026-01-05T00:00:00Z", "tier": "Muse fixture",
+        "windows": {"week": {"used_percentage": 50}},
+    })
+    before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (google, muse)}
     sessions = tmp_path / "sessions"
     sessions.mkdir()
     (sessions / "rollout-fixture.jsonl").write_text(json.dumps({
@@ -113,7 +154,7 @@ def test_sync_records_owned_plans_without_touching_antigravity(tmp_path, capsys)
     assert run_usage(["sync", "--state-root", str(tmp_path), "--codex-sessions", str(sessions),
                       "--opencode-file", str(timer)]) == 0
     capsys.readouterr()
-    assert (google.read_bytes(), google.stat().st_mtime_ns) == before
+    assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (google, muse)} == before
     openai = json.loads((usage / "openai.json").read_text(encoding="utf-8"))
     opencode = json.loads((usage / "opencode.json").read_text(encoding="utf-8"))
     assert (openai["plan"], openai["read_at"]) == ("pro", "2026-01-05T00:00:00Z")

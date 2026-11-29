@@ -14,8 +14,8 @@ and the opencode Go reader, writing ``usage/opencode.json`` from
 document's ``read_at`` is that file body's ``read_at``, not the file
 mtime and not the sync clock. A window with no finite numeric percent
 (missing, non-numeric, NaN, or Infinity) is omitted, never written as
-a fresh zero. Sync does not touch Antigravity's google.json: its agy
-statusline is the producer, not this command.
+a fresh zero. Sync does not touch google.json (agy's statusline) or
+muse.json (the daily usage-muse-daily schedule).
 
 Keep ``openai.json`` under the 6h STALE mark by running sync on a user
 crontab or a user systemd timer. This package installs neither. Cron's
@@ -44,8 +44,9 @@ a rise right after a reset, with no resets_at to compare, cannot be told
 apart from ordinary burn. The snapshot only advances on a strictly newer
 reading, so re-showing the same reading carries the last burn forward
 instead of blanking it. A change between known plans is PLAN-CHANGED:
-burn never compares readings across plans. A pool without an automatic
-producer shows NO PRODUCER even when a manual reading exists.
+burn never compares readings across plans. STALE follows each pool's
+cadence threshold. A pool without a working producer shows NO LIVE
+PRODUCER even when an older reading exists.
 """
 
 from __future__ import annotations
@@ -94,9 +95,9 @@ def _build_parser() -> argparse.ArgumentParser:
             f"    # {SYNC_TIMER_EXECSTART}\n"
         ),
         description="Usage pools table (card #1445): pool, used %, resets, "
-                    "read age, burn/hr, plan and producer. A reading older than 6h is STALE. "
+                    "read age, burn/hr, plan and producer. STALE follows each pool's producer cadence. "
                     "Changes between known plans show PLAN-CHANGED and reset the burn baseline. "
-                    "A pool without an automatic source shows NO PRODUCER. "
+                    "A pool without a working source shows NO LIVE PRODUCER. "
                     "A source change from null to a value counts as a reset. "
                     "A used rise with an unchanged or null resets_at keeps "
                     "the burn. Limit that remains: a rise right after a "
