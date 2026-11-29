@@ -1,0 +1,11 @@
+  Antigravity CLI 1.5.19
+
+> check mesh
+
+  Error: Request failed with status 404: model endpoint returned HTTP 404 Not Found.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+How's the CLI experience so far? Help us improve:
+[1] Good  [2] Fine  [3] Bad  [0] Skip
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚙ IDLE | Gemini 4 Neon (High) | /tmp/ws

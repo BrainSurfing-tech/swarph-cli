@@ -39,6 +39,7 @@ from swarph_cli.redact import redact_text, encode_outbound_json, redact_opt_out_
 import urllib.request
 from collections import deque
 from collections.abc import MutableMapping
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -2009,6 +2010,11 @@ class TmuxSink(Sink):
             print(f"[monitor] {self.name}: pane in copy-mode — deferring, zero keys",
                   flush=True)
             return None
+        if pane and _is_agy_feedback_survey(pane):
+            print(f"[monitor] {self.name}: agy feedback survey detected — sending 0 (Skip)",
+                  flush=True)
+            if _tmux_dismiss_agy_survey(self.target):
+                time.sleep(_AGY_SURVEY_SETTLE_S)
         # #620: a wake's job is done the moment a TURN is observed running —
         # the cell is awake, whoever woke it (our injected wake fired, or
         # the human typed). Both older clearing paths miss the zombie
@@ -2780,6 +2786,8 @@ def _new_ledger() -> dict:
         "last_delivered_id": 0,
         "last_delivery_at": 0.0,
         "consecutive_failures": 0,
+        "first_failure_at": None,
+        "failure_alert_sent": False,
         "deferred_ticks": 0,
         "created_at": time.time(),
     }
@@ -3687,7 +3695,9 @@ def _sink_failure_detail(target: str) -> str:
     the failure line.
     """
     lines = _capture_pane_lines(target)
-    if lines and _bottom_tui(lines) is None and _composer_line(lines) is None:
+    if lines and _bottom_tui(lines) is None and (
+        _composer_line(lines) is None or _is_agy_feedback_survey(lines)
+    ):
         return "unrecognised TUI"
     return "the sink is probably gone (session restart / renamed target)"
 
@@ -3832,6 +3842,8 @@ def _composer_state(target: str) -> Optional[str]:
         return _grok_composer_state(lines)
     if _is_muse_pane(lines):
         return _muse_composer_state(lines)
+    if _is_agy_feedback_survey(lines):
+        return None
     composer = _composer_line(lines)
     if composer is not None and composer.startswith("→"):
         # A cursor marker above the bottom tail is a quoted row. The
@@ -4035,6 +4047,60 @@ def _tmux_notify(target: str, dm_count: int) -> bool:
         return False
 
 
+_AGY_SURVEY_TAIL = 8
+_AGY_SURVEY_SETTLE_S = _WAKE_SETTLE_S
+_AGY_SURVEY_REJECT_PREFIXES = (">", "›", "→", "│", "┃", "▎", "$", "#", "%", '"', "'")
+
+
+def _is_agy_feedback_survey(lines: list[str]) -> bool:
+    """True when the Antigravity CLI feedback survey widget sits at the bottom.
+
+    Recognises ``How's the CLI experience so far?`` paired with ``[0] Skip`` in
+    the non-empty tail, while failing closed if any known TUI composer is
+    active, if the matching lines look quoted/prompted/boxed, or if a composer
+    marker sits below the survey in the tail.
+    """
+    if not lines:
+        return False
+    if _bottom_tui(lines) is not None or _copilot_frame(lines) is not None:
+        return False
+    tail = _nonempty_tail(lines, _AGY_SURVEY_TAIL)
+    q_idx: Optional[int] = None
+    skip_idx: Optional[int] = None
+    for i, ln in enumerate(tail):
+        s = ln.strip()
+        if not s or s.startswith(_AGY_SURVEY_REJECT_PREFIXES):
+            continue
+        normalized = s.replace("\u2019", "'")
+        if normalized.startswith("How's the CLI experience so far?"):
+            q_idx = i
+        if "[0] Skip" in s and "'[0] Skip'" not in s and '"[0] Skip"' not in s:
+            skip_idx = i
+    if q_idx is None or skip_idx is None:
+        return False
+    if not (0 <= skip_idx - q_idx <= 3):
+        return False
+    if any(ln.strip().startswith(_COMPOSER_MARKERS) for ln in tail[skip_idx + 1:]):
+        return False
+    return True
+
+
+def _tmux_dismiss_agy_survey(target: str) -> bool:
+    """Send bare ``0`` (Skip) to dismiss the Antigravity CLI feedback survey."""
+    try:
+        subprocess.run(
+            ["tmux", "send-keys", "-t", target, "0"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace",
+            timeout=5,
+        )
+        return True
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return False
+
+
 def _select_next_poll_seconds(state: MonitorState) -> int:
     if state.disconnect_since is not None:
         if time.time() - state.disconnect_since > _BACKOFF_5XX_THRESHOLD_SECONDS:
@@ -4178,6 +4244,113 @@ def _poll_channel_subscriptions_inner(state: MonitorState) -> None:
         # Persist channel polling state to disk so separate `monitor status` can read it
         state.cursor["pending_channel_posts"] = state.pending_channel_posts
         _write_cursor_atomic(state.cursor_path, dict(state.cursor))
+
+
+_DELIVERY_FAILURE_ALERT_S = 15 * 60.0
+
+
+def _delivery_failure_alert_target(self_name: str) -> Optional[str]:
+    """Resolve who receives a 15-minute DELIVERY FAILED streak DM."""
+    from swarph_cli import escalation
+
+    target = escalation.target()
+    if target is None:
+        escalation.say_none("swarph-monitor", "delivery-failure alert target")
+        return None
+    if self_name == target:
+        alt = escalation.alternate()
+        if alt is None:
+            escalation.say_none(
+                "swarph-monitor",
+                "delivery-failure alert alternate",
+                escalation.ENV_ALTERNATE,
+                escalation.KEY_ALTERNATE,
+            )
+            return None
+        return alt
+    return target
+
+
+def _send_delivery_failure_alert(
+    state: MonitorState,
+    sink: Sink,
+    failures: int,
+    first_failure_at: float,
+    detail: str,
+) -> bool:
+    """Send ONE DM reporting a >=15m consecutive DELIVERY FAILED streak."""
+    gateway = getattr(state, "gateway", None)
+    token = getattr(state, "token", None)
+    self_name = getattr(state, "self_name", None)
+    if not gateway or not token or not self_name:
+        return False
+    to_peer = _delivery_failure_alert_target(self_name)
+    if to_peer is None:
+        return False
+    first_iso = datetime.fromtimestamp(first_failure_at, tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    content = (
+        f"DELIVERY FAILED streak (>=15m): cell={self_name} sink={sink.name} "
+        f"failures={failures} first_failure_at={first_iso} ({detail})"
+    )
+    log_prefix = getattr(state, "log_prefix", "[monitor]")
+    try:
+        status, _body = _post_json(
+            f"{gateway.rstrip('/')}/messages",
+            {"from_node": self_name, "to_node": to_peer, "kind": "fyi", "content": content},
+            token,
+        )
+    except (GatewayNotConfigured, OSError, ValueError, RuntimeError) as exc:
+        print(
+            f"{log_prefix} delivery-failure alert failed for {sink.name}: {exc}",
+            file=sys.stderr, flush=True,
+        )
+        return False
+    if 200 <= status < 300:
+        print(
+            f"{log_prefix} delivery-failure alert sent to {to_peer} for {sink.name} "
+            f"({failures} consecutive since {first_iso})",
+            flush=True,
+        )
+        return True
+    print(
+        f"{log_prefix} delivery-failure alert failed (status={status}) for {sink.name}",
+        file=sys.stderr, flush=True,
+    )
+    return False
+
+
+def _record_delivery_success(led: dict, now: float) -> None:
+    led["last_delivery_at"] = now
+    led["consecutive_failures"] = 0
+    led["first_failure_at"] = None
+    led["failure_alert_sent"] = False
+
+
+def _record_delivery_failure(
+    state: MonitorState,
+    sink: Sink,
+    led: dict,
+    now: float,
+    observed: int,
+    detail: str,
+) -> None:
+    failures = int(led.get("consecutive_failures", 0) or 0) + 1
+    led["consecutive_failures"] = failures
+    first = led.get("first_failure_at")
+    if not isinstance(first, (int, float)) or isinstance(first, bool) or first < 0:
+        first = float(now)
+        led["first_failure_at"] = first
+    print(
+        f"{state.log_prefix} DELIVERY FAILED to {sink.name} "
+        f"({led['consecutive_failures']} consecutive) -- DMs up to "
+        f"id {observed} were still observed and archived; {detail}",
+        file=sys.stderr, flush=True,
+    )
+    if not led.get("failure_alert_sent") and (now - float(first)) >= _DELIVERY_FAILURE_ALERT_S:
+        if _send_delivery_failure_alert(state, sink, failures, float(first), detail):
+            led["failure_alert_sent"] = True
 
 
 def _monitor_deliver(state: MonitorState) -> None:
@@ -4325,8 +4498,7 @@ def _monitor_deliver(state: MonitorState) -> None:
                 led["standing_refresh_count"] = refresh_count + 1
                 led["standing_refresh_for_id"] = delivered
                 if outcome:
-                    led["last_delivery_at"] = now
-                    led["consecutive_failures"] = 0
+                    _record_delivery_success(led, now)
                     state.deliveries[sink.name] = state.deliveries.get(sink.name, 0) + 1
                     print(f"{state.log_prefix} standing wake refreshed for "
                           f"{sink.name} (refresh "
@@ -4334,14 +4506,10 @@ def _monitor_deliver(state: MonitorState) -> None:
                           f"for id {delivered}; nothing newly owed)",
                           flush=True)
                 else:
-                    led["consecutive_failures"] = int(led["consecutive_failures"]) + 1
                     detail = getattr(sink, "failure_reason", None) or (
                         "the sink is probably gone (session restart / renamed target)"
                     )
-                    print(f"{state.log_prefix} DELIVERY FAILED to {sink.name} "
-                          f"({led['consecutive_failures']} consecutive) -- DMs up to "
-                          f"id {observed} were still observed and archived; {detail}",
-                          file=sys.stderr, flush=True)
+                    _record_delivery_failure(state, sink, led, now, observed, detail)
                 changed = True
                 continue
             # Something is newly owed: a new DM resets the caught-up
@@ -4405,8 +4573,7 @@ def _monitor_deliver(state: MonitorState) -> None:
                 led["deferred_ticks"] = 0
             if outcome:
                 led["last_delivered_id"] = observed
-                led["last_delivery_at"] = now
-                led["consecutive_failures"] = 0
+                _record_delivery_success(led, now)
                 state.deliveries[sink.name] = state.deliveries.get(sink.name, 0) + 1
                 print(f"{state.log_prefix} delivered to {sink.name} up to id {observed}",
                       flush=True)
@@ -4416,14 +4583,10 @@ def _monitor_deliver(state: MonitorState) -> None:
                         state.gateway, state.token, state.self_name)
             else:
                 # A dead sink is VISIBLE instead of silently freezing anything.
-                led["consecutive_failures"] = int(led["consecutive_failures"]) + 1
                 detail = getattr(sink, "failure_reason", None) or (
                     "the sink is probably gone (session restart / renamed target)"
                 )
-                print(f"{state.log_prefix} DELIVERY FAILED to {sink.name} "
-                      f"({led['consecutive_failures']} consecutive) -- DMs up to "
-                      f"id {observed} were still observed and archived; {detail}",
-                      file=sys.stderr, flush=True)
+                _record_delivery_failure(state, sink, led, now, observed, detail)
             changed = True
 
     if changed:
