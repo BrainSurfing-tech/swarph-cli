@@ -2038,13 +2038,13 @@ class TmuxSink(Sink):
             return (False, None)
         seen = _capture_pane_lines(self.target)
         if not seen:
-            # Ruling 108813: no Enter, not True, the token kept (never looked
-            # at). Loud like base's unreadable pane, so a dead pane holding a
-            # token still rings the dead-sink alarm instead of deferring.
-            self.failure_reason = _sink_failure_detail(self.target)
+            # Ruling 108813: the token is kept (never looked at) and the
+            # delivery goes on as at 7c31fc3. A failed tmux read is counted,
+            # so the gate blocks every later key and the wake defers; a dead
+            # pane still ends at the composer read's loud False.
             print(f"[monitor] {self.name}: pane capture failed before the "
-                  "token nudge — no Enter, wake stays owed", flush=True)
-            return (True, False)
+                  "token nudge — token kept, no Enter from it", flush=True)
+            return (False, None)
         if _muse_input(seen) != token:
             del led["wake_token"]
             return (False, None)

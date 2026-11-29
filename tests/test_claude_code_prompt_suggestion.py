@@ -180,7 +180,8 @@ class _Calls(list):
     ``pane["typed_dim"]`` (draw what landed dim).
 
     Fault injection (validate #7150): ``pane["fail"](i, ansi, site)`` makes
-    capture ``i`` fail with ``pane.get("fail_rc", 1)`` and no output. Every
+    capture ``i`` fail with ``pane.get("fail_rc", 1)`` and no output (or
+    time out, with ``fail_rc="timeout"``). Every
     capture is recorded in ``captures`` with its index, whether it was the
     ``-e`` read, the code that asked for it (``site``: the first two
     callers outside the capture helpers) and its position in the log."""
@@ -205,6 +206,8 @@ def _fake_tmux(monkeypatch, *, lands: bool, suggestion: str = SUGGESTION_ROW,
             failed = bool(pane.get("fail") and pane["fail"](i, ansi, site))
             calls.captures.append({"i": i, "ansi": ansi, "site": site,
                                    "pos": len(calls) - 1, "failed": failed})
+            if failed and pane.get("fail_rc") == "timeout":
+                raise subprocess.TimeoutExpired(argv, 5)
             if failed:
                 return subprocess.CompletedProcess(
                     argv, pane.get("fail_rc", 1), stdout="", stderr="injected")
@@ -969,15 +972,16 @@ def test_failed_styled_read_on_a_typed_stock_draft_types_nothing(monkeypatch):
 @pytest.mark.parametrize("site", ["_token_nudge", "_runstate_read"])
 @pytest.mark.parametrize("path", ["fresh", "standing"])
 def test_token_nudge_never_enters_after_a_failed_read(monkeypatch, path, site):
-    # The ledger's own token sits alone in the composer; the token look (a
-    # loud False: the pane is unreadable) or the run-state read before the
-    # Enter fails. No Enter, never True, and the token is kept.
+    # The ledger's own token sits alone in the composer; the token look or
+    # the run-state read before the Enter fails. The wake defers: no Enter,
+    # never True, and the token is kept. (A failed token look falls through
+    # as at 7c31fc3; the delivery-wide gate blocks every later key.)
     led = {"wake_token": TOK}
     calls, run = _deliver(monkeypatch, led, standing=(path == "standing"),
                           suggestion=_row(TOK), after_enter="❯")
     calls.pane["fail"] = _fail_first(
         lambda i, ansi, s: not ansi and site in s)
-    assert run() is (False if site == "_token_nudge" else None)
+    assert run() is None
     assert _keys(calls) == []
     assert led["wake_token"] == TOK
 
@@ -1012,7 +1016,7 @@ def test_failed_styled_reads_never_block_the_exact_token(monkeypatch, path):
     assert "wake_token" not in led
 
 
-@pytest.mark.parametrize("rc", [1, 0], ids=["rc1", "empty"])
+@pytest.mark.parametrize("rc", [1, 0, "timeout"], ids=["rc1", "empty", "timeout"])
 @pytest.mark.parametrize("path", ["fresh", "standing"])
 def test_failed_entry_probe_blocks_the_exact_token(monkeypatch, path, rc):
     # gpt-lc's shape, one read earlier: the delivery's first capture (the
@@ -1066,3 +1070,60 @@ def test_unreadable_value_at_the_read_before_a_key_fails_closed(
     if marks:
         assert not [c for c in calls[marks[0]:] if c[1] == "send-keys"]
         assert result is not True
+
+
+_FIXTURE_PANES = sorted(
+    str(p.relative_to(_FIXTURES)).replace("\\", "/")
+    for p in _FIXTURES.rglob("*.txt"))
+
+
+def _wake_chain():
+    f, names = sys._getframe(2), []
+    while f is not None and len(names) < 12:
+        names.append(f.f_code.co_name)
+        f = f.f_back
+    return names
+
+
+@pytest.mark.parametrize("mode", ["rc1", "empty", "timeout"])
+@pytest.mark.parametrize("name", _FIXTURE_PANES)
+def test_every_failed_capture_on_every_pane_fixture_fails_closed(monkeypatch, name, mode):
+    # Ruling 108813 on every pane kind (stock muse, Claude Code, grok,
+    # opencode, copilot, cursor): a direct _tmux_wake on each fixture, with
+    # capture k failed, for every k. No key after the failed read, never
+    # True. Exempt: the dim veto's styled read in _cc_submit, reached only
+    # after an exact-token match (ruling 108797's trade).
+    pane = (_FIXTURES / name).read_text(encoding="utf-8", errors="replace")
+    monkeypatch.setattr(mesh.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(mesh, "_WAKE_TOKENS", {})
+
+    def wake(fail_k):
+        calls, n = [], [0]
+
+        def fake_run(argv, **kw):
+            if argv[1] == "capture-pane":
+                k = n[0]
+                n[0] += 1
+                calls.append(["capture", k, "-e" in argv, _wake_chain()])
+                if k == fail_k:
+                    if mode == "timeout":
+                        raise subprocess.TimeoutExpired(argv, 5)
+                    return subprocess.CompletedProcess(
+                        argv, 1 if mode == "rc1" else 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout=pane, stderr="")
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(mesh.subprocess, "run", fake_run)
+        return mesh._tmux_wake("probe-cell"), calls, n[0]
+
+    _, _, captures = wake(None)
+    assert captures
+    for k in range(captures):
+        result, calls, _ = wake(k)
+        at = next(i for i, c in enumerate(calls) if c[:2] == ["capture", k])
+        if calls[at][2] and "_cc_submit" in calls[at][3]:
+            continue
+        after = [c[-1] for c in calls[at + 1:]
+                 if c[0] != "capture" and c[1] == "send-keys"]
+        assert after == [] and result is not True, (k, calls[at][3][:3], result, after)
