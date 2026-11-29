@@ -146,8 +146,15 @@ class Channel:
             self._heartbeat(now, None)
             return notes
         st = self.inbox.stat()
-        text = self.inbox.read_text(encoding="utf-8", errors="replace")
-        rows = _rows(text)
+        data = self.inbox.read_bytes()
+        # One snapshot for every reader in this poll: the bytes up to the last
+        # newline. A half-written tail is not a row yet. First-start
+        # classification, delivery, the held lookup and inbox_newest_id all
+        # read the same lines, so a JSON-complete tail without its newline is
+        # neither classified stale (and lost) nor delivered early (gpt-lc
+        # validate #7097).
+        complete = data.rfind(b"\n") + 1
+        rows = _rows(data[:complete].decode("utf-8", errors="replace"))
         newest = max((int(r["id"]) for r in rows if str(r.get("id", "")).isdigit()), default=None)
         if self.cursor is None:
             stale = []
@@ -173,7 +180,16 @@ class Channel:
             self.cursor["inode"] = st.st_ino
             self.cursor["offset"] = 0
         offset = int(self.cursor.get("offset") or 0)
-        fresh = _rows(text[offset:])
+        if offset > len(data):  # truncated or rewritten in place
+            offset = 0
+        # The offset counts BYTES and is sliced as bytes. It used to be the byte
+        # size used as an index into decoded text: read_text() folds CRLF to LF
+        # and UTF-8 runs multi-byte, so on a Windows (CRLF) inbox the index ran
+        # one char further past each line, every later DM was read from
+        # mid-line, failed to parse and was dropped while the heartbeat said
+        # STALLED. Only whole lines are read; a half-written tail waits.
+        end = max(offset, complete)
+        fresh = _rows(data[offset:end].decode("utf-8", errors="replace"))
         last = self.cursor.get("last_pushed_id")
         last_i = int(last) if last is not None else -1
         held = self._held_entries()
@@ -229,7 +245,7 @@ class Channel:
         # into a cursor that never had it.
         if quiet_on or "held_quiet" in self.cursor:
             self.cursor["held_quiet"] = kept
-        self.cursor["offset"] = st.st_size
+        self.cursor["offset"] = end
         self.cursor["inode"] = st.st_ino
         self._save()
         covered = self.cursor.get("last_pushed_id")
