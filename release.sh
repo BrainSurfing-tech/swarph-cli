@@ -197,6 +197,7 @@ install_release() {
 restart_importers() {
   local install_epoch="$1"
   local unit pid
+  local helper=/usr/local/sbin/swarph-release
   local units=()
   # bash 3.2 (macOS) has no mapfile. One name per line, one restart per name.
   if [ -n "${RELEASE_UNITS_FILE:-}" ]; then
@@ -217,6 +218,11 @@ restart_importers() {
   for unit in "${units[@]}"; do
     [ -n "$unit" ] || continue
     echo "restarting one unit: ${unit}"
+    if [ -e "$helper" ] || [ -L "$helper" ]; then
+      sudo -n "$helper" restart "$unit"
+      sudo -n "$helper" verify "$unit" "$VERSION" "$install_epoch"
+      continue
+    fi
     sudo -n systemctl restart "$unit"
     pid=$(systemctl show -p MainPID --value "$unit")
     if [ -n "${RELEASE_VERIFY_CMD:-}" ]; then
