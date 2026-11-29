@@ -424,6 +424,20 @@ def test_enter_that_did_not_submit_is_never_repeated_across_polls(monkeypatch):
     assert len(_enters(calls)) == 1
 
 
+@pytest.mark.parametrize("merge", ["suffix", "prefix"])
+def test_nudge_needs_the_exact_token_not_a_match_inside_more_text(monkeypatch, merge):
+    # A human typed onto the late literal: the token is in the line, but the
+    # line is theirs. Both nudges need the plain read to EQUAL the literal.
+    tok = f"{mesh._MUSE_WAKE_PROMPT} wake-k3f9x2"
+    line = tok + " and the PR" if merge == "suffix" else "re: " + tok
+    calls = _fake_tmux(monkeypatch, lands=False, suggestion=_row(line))
+    led = {"wake_token": tok}
+    mesh.TmuxSink("some-cell").deliver(_standing(monkeypatch, led), [], 2)
+    led = {"wake_token": tok}
+    mesh.TmuxSink("some-cell").deliver(_State(led), [], 2)
+    assert _enters(calls) == []
+
+
 def test_stale_ledger_token_does_not_match_a_new_composer(monkeypatch):
     calls = _fake_tmux(monkeypatch, lands=False, suggestion=_row(STALE))
     led = {"wake_token": f"{mesh._MUSE_WAKE_PROMPT} wake-abc123"}

@@ -2272,68 +2272,65 @@ class TmuxSink(Sink):
         # Unreadable FAILS (False) without a single keystroke: we never type
         # blind into a pane, and a dead pane must stay loud — deferring it
         # would silently freeze the dead-sink alarm the ledger exists to ring.
+        # Ruling 108786: this delivery's own tokened literal, alone and exact,
+        # gets its one Enter here; that success shares the inject's bookkeeping.
         handled, ok = self._token_nudge(led)
-        if handled:
-            if ok:
-                led["wake_outstanding"] = True
-                _stamp_wake(led)
-                _note_fresh_wake(led)
-            return ok
-        composer = _composer_state(self.target)
-        if composer == "wake":
-            # #619: nudging while the agent runs queues the text instead of
-            # submitting it — and the queue is input-gated. Defer to idle.
+        if not handled:
+            composer = _composer_state(self.target)
+            if composer == "wake":
+                # #619: nudging while the agent runs queues the text instead of
+                # submitting it — and the queue is input-gated. Defer to idle.
+                if _agent_running(self.target):
+                    return None
+                # Claude Code: no literal was sent for this wake text, so an
+                # Enter here would report a delivery that sent none. Defer; the
+                # wake stays owed. Stock muse keeps the nudge.
+                seen = _capture_pane_lines(self.target)
+                if seen and _is_claude_code_pane(seen):
+                    self.deferred_reason = (
+                        "Claude Code composer holds wake text without this "
+                        "delivery's token — no Enter")
+                    return None
+                if _tmux_enter(self.target):
+                    led["wake_outstanding"] = True
+                    # The wake text was OBSERVED already sitting in this pane, so
+                    # the injection anchor stays valid for this session — nudging
+                    # it does not re-anchor (the text predates us).
+                    if "last_wake_injected_at" not in led:
+                        _stamp_wake(led)
+                    return True
+                return False
+            if composer == "busy":
+                return None
+            if composer != "clear":
+                self.failure_reason = _sink_failure_detail(self.target)
+                return False
+            # #619: never inject mid-turn. A wake into a RUNNING TUI lands in
+            # cursor's follow-up queue, which is input-gated (measured live
+            # 2026-08-26, twice: queued wakes fired only when the human next
+            # typed). On an unattended cell a queued wake never fires. Defer —
+            # the wake stays owed, no failure is counted, and the first poll
+            # after the turn ends injects into an IDLE composer, where Enter
+            # submits immediately. Cost: <= one poll interval of delay.
             if _agent_running(self.target):
+                seen = _capture_pane_lines(self.target)
+                if seen and _muse_running(seen):
+                    print(
+                        f"[monitor] {self.name}: muse turn in progress — "
+                        "deferring, zero keys",
+                        flush=True,
+                    )
                 return None
-            # Claude Code: no literal was sent for this wake text, so an
-            # Enter here would report a delivery that sent none. Defer; the
-            # wake stays owed. Stock muse keeps the nudge.
-            seen = _capture_pane_lines(self.target)
-            if seen and _is_claude_code_pane(seen):
-                self.deferred_reason = (
-                    "Claude Code composer holds wake text without this "
-                    "delivery's token — no Enter")
+            # Module-global lookup on purpose (inside _wake): the sidecar
+            # regression suites patch `mesh._tmux_wake`, and a `from`-import
+            # would silently bypass them.
+            ok = self._wake(led)
+            if ok is None:
+                # The human ADOPTED the composer mid-settle (gpt-ops, #312 round
+                # 5): the wake text never submitted as ours. DEFER — the cursor
+                # must NOT advance, or the wake is silently lost when the human
+                # never sends their line.
                 return None
-            if _tmux_enter(self.target):
-                led["wake_outstanding"] = True
-                # The wake text was OBSERVED already sitting in this pane, so
-                # the injection anchor stays valid for this session — nudging
-                # it does not re-anchor (the text predates us).
-                if "last_wake_injected_at" not in led:
-                    _stamp_wake(led)
-                return True
-            return False
-        if composer == "busy":
-            return None
-        if composer != "clear":
-            self.failure_reason = _sink_failure_detail(self.target)
-            return False
-        # #619: never inject mid-turn. A wake into a RUNNING TUI lands in
-        # cursor's follow-up queue, which is input-gated (measured live
-        # 2026-08-26, twice: queued wakes fired only when the human next
-        # typed). On an unattended cell a queued wake never fires. Defer —
-        # the wake stays owed, no failure is counted, and the first poll
-        # after the turn ends injects into an IDLE composer, where Enter
-        # submits immediately. Cost: <= one poll interval of delay.
-        if _agent_running(self.target):
-            seen = _capture_pane_lines(self.target)
-            if seen and _muse_running(seen):
-                print(
-                    f"[monitor] {self.name}: muse turn in progress — "
-                    "deferring, zero keys",
-                    flush=True,
-                )
-            return None
-        # Module-global lookup on purpose (inside _wake): the sidecar
-        # regression suites patch `mesh._tmux_wake`, and a `from`-import
-        # would silently bypass them.
-        ok = self._wake(led)
-        if ok is None:
-            # The human ADOPTED the composer mid-settle (gpt-ops, #312 round
-            # 5): the wake text never submitted as ours. DEFER — the cursor
-            # must NOT advance, or the wake is silently lost when the human
-            # never sends their line.
-            return None
         if ok:
             led["wake_outstanding"] = True
             _stamp_wake(led)
@@ -2344,6 +2341,8 @@ class TmuxSink(Sink):
             # double-wakes inside the trust limit.
             _note_fresh_wake(led)
             return True
+        if handled:
+            return ok  # our token's one Enter did not submit; never a second
         # False splits by what the pane actually holds: text observably STUCK
         # in the composer -> mark outstanding so the next poll nudges instead
         # of stacking; nothing there / unreadable -> leave the flag clear so
@@ -4299,6 +4298,11 @@ def _tmux_wake(target: str, *, opencode_only: bool = False) -> Optional[bool]:
     could not be verified (the wake stays owed). An UNREADABLE pane (capture
     failure) fails closed — no unverified retries, no claimed success; the
     wake stays owed and the ledger retries the whole wake later.
+
+    On a Claude Code pane (ruling 108786) the literal carries a fresh random
+    token and gets at most ONE Enter, sent only when the plain composer read
+    equals the tokened literal exactly (_cc_submit). The token is left in
+    _WAKE_TOKENS for TmuxSink's ledger.
     """
     try:
         seen = _capture_pane_lines(target)
