@@ -4050,6 +4050,19 @@ def _tmux_notify(target: str, dm_count: int) -> bool:
 _AGY_SURVEY_TAIL = 8
 _AGY_SURVEY_SETTLE_S = _WAKE_SETTLE_S
 _AGY_SURVEY_REJECT_PREFIXES = (">", "›", "→", "│", "┃", "▎", "$", "#", "%", '"', "'")
+_AGY_RULE_CHARS = frozenset("─━═")
+_AGY_STATUS_BAR_RE = re.compile(r"^[●⚙✖◈]\s+[A-Z][A-Z0-9_-]*\s+\|\s+\S")
+
+
+def _is_agy_rule_line(line: str) -> bool:
+    """True when *line* is a horizontal box-drawing border of length >= 3."""
+    s = line.strip()
+    return len(s) >= 3 and all(ch in _AGY_RULE_CHARS for ch in s)
+
+
+def _is_agy_status_bar_line(line: str) -> bool:
+    """True when *line* matches the Antigravity CLI status bar below a survey."""
+    return bool(_AGY_STATUS_BAR_RE.match(line.strip()))
 
 
 def _is_agy_feedback_survey(lines: list[str]) -> bool:
@@ -4057,8 +4070,9 @@ def _is_agy_feedback_survey(lines: list[str]) -> bool:
 
     Recognises ``How's the CLI experience so far?`` paired with ``[0] Skip`` in
     the non-empty tail, while failing closed if any known TUI composer is
-    active, if the matching lines look quoted/prompted/boxed, or if a composer
-    marker sits below the survey in the tail.
+    active, if the matching lines look quoted/prompted/boxed, or if anything
+    other than an optional survey border rule and/or single agy status bar
+    appears below ``[0] Skip``.
     """
     if not lines:
         return False
@@ -4080,8 +4094,12 @@ def _is_agy_feedback_survey(lines: list[str]) -> bool:
         return False
     if not (0 <= skip_idx - q_idx <= 3):
         return False
-    if any(ln.strip().startswith(_COMPOSER_MARKERS) for ln in tail[skip_idx + 1:]):
-        return False
+    after = [ln.strip() for ln in tail[skip_idx + 1:]]
+    if after and _is_agy_rule_line(after[0]):
+        after = after[1:]
+    if after:
+        if len(after) != 1 or not _is_agy_status_bar_line(after[0]):
+            return False
     return True
 
 

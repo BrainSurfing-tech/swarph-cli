@@ -281,6 +281,96 @@ def test_survey_with_expired_standing_wake_dismisses_and_refreshes(monkeypatch):
     ]
 
 
+def test_transcript_shell_fixture_gets_zero_keys(monkeypatch):
+    pane = _pane("transcript-shell.txt")
+    assert mesh._is_agy_feedback_survey(pane.splitlines()) is False
+    calls = _script_tmux(monkeypatch, pane)
+    sink = mesh.TmuxSink("gemini-researcher:0.0")
+    assert sink.deliver(_StubState({}), [], 1) is False
+    assert _send_keys(calls) == []
+    assert sink.failure_reason == "unrecognised TUI"
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [
+        (
+            "How's the CLI experience so far? Help us improve:\n"
+            "[1] Good  [2] Fine  [3] Bad  [0] Skip\n"
+            "────────────────────────────────────────\n"
+            "  ⚙ IDLE | Gemini 4 Neon (High) | /tmp/ws\n"
+            "End of transcript.\n"
+            "operator@demo:~$\n"
+        ),
+        (
+            "How's the CLI experience so far?  [1] Good  [2] Fine  [3] Bad  [0] Skip\n"
+            "operator@demo:~$\n"
+        ),
+        (
+            "How's the CLI experience so far?  [1] Good  [2] Fine  [3] Bad  [0] Skip\n"
+            "End of transcript.\n"
+        ),
+        (
+            "How's the CLI experience so far?  [1] Good  [2] Fine  [3] Bad  [0] Skip\n"
+            "────────────────────────────────────────\n"
+            "operator@demo:~$\n"
+        ),
+        (
+            "How's the CLI experience so far?  [1] Good  [2] Fine  [3] Bad  [0] Skip\n"
+            "● IDLE | Gemini 4 Carbon (High) | /tmp/ws\n"
+            "operator@demo:~$\n"
+        ),
+    ],
+)
+def test_survey_followed_by_non_survey_trailing_lines_gets_zero_keys(monkeypatch, pane):
+    assert mesh._is_agy_feedback_survey(pane.splitlines()) is False
+    calls = _script_tmux(monkeypatch, pane)
+    sink = mesh.TmuxSink("gemini-researcher:0.0")
+    assert sink.deliver(_StubState({}), [], 1) is False
+    assert _send_keys(calls) == []
+    assert sink.failure_reason == "unrecognised TUI"
+
+
+def test_survey_wrapped_fixture_with_trailing_transcript_not_detected_as_survey():
+    pane = _pane("survey-wrapped.txt") + "End of transcript.\noperator@demo:~$\n"
+    assert mesh._is_agy_feedback_survey(pane.splitlines()) is False
+
+
+def test_survey_with_skip_as_last_nonempty_line_dismisses_and_delivers(monkeypatch):
+    pane = "How's the CLI experience so far?  [1] Good  [2] Fine  [3] Bad  [0] Skip\n\n"
+    idle = _pane("idle.txt")
+    assert mesh._is_agy_feedback_survey(pane.splitlines()) is True
+    calls = _script_tmux(monkeypatch, [pane, idle, idle, idle, idle])
+    led: dict = {}
+    assert mesh.TmuxSink("gemini-researcher:0.0").deliver(_StubState(led), [], 1) is True
+    assert _send_keys(calls) == [
+        ["tmux", "send-keys", "-t", "gemini-researcher:0.0", "0"],
+        ["tmux", "send-keys", "-t", "gemini-researcher:0.0", "-l", mesh._WAKE_PROMPT],
+        ["tmux", "send-keys", "-t", "gemini-researcher:0.0", "Enter"],
+    ]
+
+
+@pytest.mark.parametrize("with_rule", [False, True])
+@pytest.mark.parametrize(
+    "status_line",
+    [
+        "● IDLE | Gemini 4 Carbon (High) | ctx:12.3% | wk:16.2% | subs:0/44 | tasks:0 | art:28 | sbx:OFF | gemini-researcher",
+        "⚙ WORKING | Gemini 4 Neon (XHigh) | ctx:16.4% | wk:16.3% | subs:0/51 |",
+    ],
+)
+def test_survey_with_real_status_bar_positive_boundaries(monkeypatch, status_line, with_rule):
+    parts = ["How's the CLI experience so far?  [1] Good  [2] Fine  [3] Bad  [0] Skip"]
+    if with_rule:
+        parts.append("────────────────────────────────────────")
+    parts.append(f"  {status_line}")
+    pane = "\n".join(parts) + "\n"
+    idle = _pane("idle.txt")
+    assert mesh._is_agy_feedback_survey(pane.splitlines()) is True
+    calls = _script_tmux(monkeypatch, [pane, idle, idle, idle, idle])
+    assert mesh.TmuxSink("gemini-researcher:0.0").deliver(_StubState({}), [], 1) is True
+    assert _send_keys(calls)[0] == ["tmux", "send-keys", "-t", "gemini-researcher:0.0", "0"]
+
+
 # ── Part (b): 15-minute consecutive DELIVERY FAILED streak DM alert ──────────
 
 
