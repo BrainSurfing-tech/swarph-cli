@@ -98,7 +98,7 @@ class HookBundle:
 
 
 # The bundled cell-resilience script. POSIX sh. Observational only: it
-# records WHY a session went idle (throttle vs normal completion) into the
+# records WHY a session went idle (failure vs normal completion) into the
 # watchdog's state home so a wake-on-throttle loop can read it. It MUST NOT
 # fail the session — every path exits 0, and jq is optional (a printf/sed
 # fallback handles the flat hook-stdin JSON when jq is absent).
@@ -107,10 +107,11 @@ _CELL_RESILIENCE_SH = r"""#!/bin/sh
 #
 # Reads the hook stdin JSON and records WHY the session just went idle into
 #   $XDG_STATE_HOME/swarph/idle_since.json   (default ~/.local/state/swarph/)
-# as {"session","reason","hook_event","ts"} where reason is "throttle" when
-# the event is StopFailure (or error_type == rate_limit) else "normal".
+# as {"session","reason","hook_event","ts"}, with "error" for recognized
+# Claude Code error identifiers. Rate limits keep the watchdog's "throttle"
+# reason; other recognized StopFailure errors keep their own identifier.
 # Observational: never blocks, always exits 0. jq used if present, else a
-# printf/sed/grep fallback parses the flat hook-stdin JSON shape.
+# printf/sed fallback parses the flat hook-stdin JSON shape.
 
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/swarph"
 mkdir -p "$STATE_DIR" 2>/dev/null || true
@@ -120,33 +121,43 @@ TS=$(date +%s 2>/dev/null || echo 0)
 
 SESSION=""
 EVENT=""
-ERROR_TYPE=""
-
 if command -v jq >/dev/null 2>&1; then
     SESSION=$(printf '%s' "$PAYLOAD" | jq -r '.session_id // ""' 2>/dev/null)
     EVENT=$(printf '%s' "$PAYLOAD" | jq -r '.hook_event_name // ""' 2>/dev/null)
-    ERROR_TYPE=$(printf '%s' "$PAYLOAD" | jq -r '.error_type // ""' 2>/dev/null)
+    ERROR=$(printf '%s' "$PAYLOAD" | jq -r '[.error, .error_type] | map(strings | select(length > 0)) | first // ""' 2>/dev/null)
 else
-    # Degraded fallback: extract "key":"value" from flat JSON via sed.
+    # shortcut: only flat, unescaped fields, require a JSON parser for nested or escaped fields.
     _extract() {
         printf '%s' "$PAYLOAD" \
             | tr ',' '\n' \
-            | grep "\"$1\"" \
-            | sed -e 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"//' -e 's/".*//' \
+            | sed -n 's/^[[:space:]{]*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"\\]*\)"[[:space:]}]*$/\1/p' \
             | head -n 1
     }
     SESSION=$(_extract session_id)
     EVENT=$(_extract hook_event_name)
-    ERROR_TYPE=$(_extract error_type)
+    ERROR=$(_extract error)
+    ERROR=${ERROR:-$(_extract error_type)}
 fi
 
 REASON="normal"
-if [ "$EVENT" = "StopFailure" ] || [ "$ERROR_TYPE" = "rate_limit" ]; then
+if [ "$EVENT" = "StopFailure" ] || [ "$ERROR" = "rate_limit" ]; then
     REASON="throttle"
 fi
 
-printf '{"session":"%s","reason":"%s","hook_event":"%s","ts":%s}\n' \
-    "$SESSION" "$REASON" "$EVENT" "$TS" \
+# Persist only documented identifiers, never arbitrary strings or error_details.
+ERROR_FIELD=""
+case "$ERROR" in
+    rate_limit|authentication_failed|oauth_org_not_allowed|account_on_hold|billing_error|\
+    invalid_request|model_not_found|server_error|max_output_tokens|cloud_credential_error|unknown)
+        ERROR_FIELD=",\"error\":\"$ERROR\""
+        if [ "$EVENT" = "StopFailure" ] && [ "$ERROR" != "rate_limit" ]; then
+            REASON="$ERROR"
+        fi
+        ;;
+esac
+
+printf '{"session":"%s","reason":"%s","hook_event":"%s","ts":%s%s}\n' \
+    "$SESSION" "$REASON" "$EVENT" "$TS" "$ERROR_FIELD" \
     > "$STATE_DIR/idle_since.json" 2>/dev/null || true
 
 exit 0
@@ -239,7 +250,7 @@ BUILTIN_HOOKS: dict = {
     "cell-resilience": HookBundle(
         name="cell-resilience",
         description=(
-            "Records why a Claude Code session went idle (throttle vs normal) "
+            "Records why a Claude Code session went idle (failure vs normal) "
             "into $XDG_STATE_HOME/swarph/idle_since.json for the watchdog's "
             "wake-on-throttle loop."
         ),
