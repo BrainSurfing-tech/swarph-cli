@@ -9,7 +9,8 @@ except ModuleNotFoundError:  # py3.10
 from pathlib import Path
 from urllib.parse import urlparse
 
-_FIELDS = {"kind", "base_url", "path", "auth", "usage", "price", "egress"}
+_GENERATION = {"model", "max_output_tokens", "thinking"}
+_FIELDS = {"kind", "base_url", "path", "auth", "usage", "price", "egress"} | _GENERATION
 _AUTH = {"env", "header", "scheme"}
 _USAGE = {"in", "out"}
 _PRICE = {"in_per_mtok", "out_per_mtok", "source"}
@@ -54,6 +55,15 @@ def _check(name: str, entry: dict) -> dict:
     kind = entry.get("kind")
     if kind not in {"typed", "semantic", "decisions"}:
         raise RegistryError(f"{name}: kind must be typed, semantic, or decisions")
+    if kind != "semantic" and set(entry) & _GENERATION:
+        raise RegistryError(f"{name}: generation settings require kind=semantic")
+    if "model" in entry and (not isinstance(entry["model"], str) or not entry["model"]):
+        raise RegistryError(f"{name}: model must be a non-empty string")
+    cap = entry.get("max_output_tokens", 512)
+    if type(cap) is not int or not 1 <= cap <= 393216:
+        raise RegistryError(f"{name}: max_output_tokens must be an integer from 1 to 393216")
+    if "thinking" in entry and type(entry["thinking"]) is not bool:
+        raise RegistryError(f"{name}: thinking must be true or false")
     base = entry.get("base_url")
     if not isinstance(base, str) or not base.strip():
         raise RegistryError(f"{name}: base_url is required")
@@ -118,4 +128,8 @@ def provider_arm(name: str, entry: dict, noul_threshold):
     )
     if entry["kind"] == "decisions":
         return DecisionsBackend(**common)
-    return HttpBackend(kind=entry["kind"], **common)
+    arm = HttpBackend(kind=entry["kind"], **common,
+                      **{k: entry[k] for k in _GENERATION if k in entry})
+    if set(entry) & {"max_output_tokens", "thinking"} and not arm.supports_bounded_attempt(name):
+        raise RegistryError(f"{name}: output and thinking controls require native DeepSeek")
+    return arm

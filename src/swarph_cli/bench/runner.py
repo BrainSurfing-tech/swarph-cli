@@ -12,12 +12,17 @@ alongside the aggregate, and the CLI always PRINTS it.
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Optional
 
-from .backends import Backend, BackendResult, _redact
+from .backends import (
+    DEEPSEEK_PEAK_SOURCE, Backend, BackendResult, BoundedAttempt, SubscriptionBackend, _redact,
+)
 from .prices import cost_usd, is_known, lookup
 from .providers import egress_of_url
 from .quality import score
@@ -144,31 +149,113 @@ def _bound(spec: ModelSpec, backends: dict[str, Backend]):
 def _arm_egress(spec: ModelSpec, backend) -> str:
     if getattr(backend, "egress", None):
         return backend.egress
+    if _is_codex(spec, backend):
+        return "external"
     if spec.backend == "typed-http":
         return egress_of_url(spec.id)
     return "local"
 
 
-def _priced(spec: ModelSpec, backend) -> bool:
-    if getattr(backend, "price", None):
-        return True
-    return is_known(spec.id)
+def _is_codex(spec: ModelSpec, backend) -> bool:
+    return spec.backend == "codex" and isinstance(backend, SubscriptionBackend)
+
+
+def _limit(value) -> Optional[Decimal]:
+    if value is None:
+        return None
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError("dollar limits must be finite and non-negative") from exc
+    if not number.is_finite() or number < 0:
+        raise ValueError("dollar limits must be finite and non-negative")
+    return number
+
+
+def _count_limit(value, name):
+    if value is not None and (type(value) is not int or value < 1):
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+class _Admission:
+    def __init__(self, max_usd, max_usd_per_arm, max_tokens, max_calls, max_codex_calls):
+        self.max_usd = _limit(max_usd)
+        self.max_usd_per_arm = _limit(max_usd_per_arm)
+        self.max_tokens = _count_limit(max_tokens, "max_tokens")
+        self.max_calls = _count_limit(max_calls, "max_calls")
+        self.max_codex_calls = _count_limit(max_codex_calls, "max_codex_calls")
+        if self.max_codex_calls is None:
+            raise ValueError("a Codex call ceiling is required")
+        self.hard = any(x is not None for x in (max_usd, max_usd_per_arm, max_tokens, max_calls))
+        self.usd = Decimal(0)
+        self.arm_usd: dict[str, Decimal] = {}
+        self.tokens = 0
+        self.codex_calls = 0
+        self.entries: list[dict] = []
+
+    def reserve(self, label, task_id, attempt: Optional[BoundedAttempt], codex):
+        # The runner is serial: this check + debit has no I/O, callback,
+        # or suspension between it and the next attempt's use of the totals.
+        if (self.max_calls is not None and len(self.entries) >= self.max_calls
+                or codex and self.codex_calls >= self.max_codex_calls):
+            return "call_cap", None
+        tokens = attempt.input_limit + attempt.output_limit if attempt else 0
+        usd = attempt.cost(attempt.input_limit, attempt.output_limit) if attempt else Decimal(0)
+        arm_usd = self.arm_usd.get(label, Decimal(0))
+        if ((self.max_usd is not None and self.usd + usd > self.max_usd)
+                or (self.max_usd_per_arm is not None and arm_usd + usd > self.max_usd_per_arm)):
+            return "spend_cap", None
+        if self.max_tokens is not None and self.tokens + tokens > self.max_tokens:
+            return "token_cap", None
+        entry = {"arm": label, "task_id": task_id, "kind": "subscription" if codex else "metered",
+                 "reserved_tokens": tokens if attempt else None, "reserved_usd": float(usd),
+                 "accounted_tokens": tokens if attempt else None, "accounted_usd": float(usd),
+                 "usage_verified": False}
+        self.usd += usd
+        self.arm_usd[label] = arm_usd + usd
+        self.tokens += tokens
+        self.codex_calls += int(codex)
+        self.entries.append(entry)
+        return None, entry
+
+    def reconcile(self, entry, attempt: BoundedAttempt, result: BackendResult) -> Optional[str]:
+        if not result.usage_verified:
+            return None  # Timeouts, 429s and unknown usage retain the entire reserve.
+        generated = result.tokens_out + result.tokens_thought
+        actual = attempt.cost(result.tokens_in, generated)
+        reserved = attempt.cost(attempt.input_limit, attempt.output_limit)
+        delta = actual - reserved
+        self.usd += delta
+        self.arm_usd[entry["arm"]] += delta
+        self.tokens += result.total_tokens - (attempt.input_limit + attempt.output_limit)
+        entry.update(usage_verified=True, accounted_tokens=result.total_tokens, accounted_usd=float(actual))
+        if result.tokens_in > attempt.input_limit or generated > attempt.output_limit:
+            return "provider_bound_violation"
+        return None
+
+    def report(self):
+        return {"attempts": len(self.entries), "subscription_attempts": self.codex_calls,
+                "accounted_usd": float(self.usd), "accounted_metered_tokens": self.tokens,
+                "ledger": self.entries}
 
 
 def preflight(specs: list[ModelSpec], backends: dict[str, Backend], *,
               pack: Optional[dict] = None, allow_egress: Optional[set[str]] = None,
               allow_unpriced: Optional[set[str]] = None,
-              max_usd: Optional[float] = None) -> tuple[list[ModelSpec], list[str]]:
+              max_usd=None, max_usd_per_arm=None, max_tokens=None, max_calls=None,
+              ) -> tuple[list[ModelSpec], list[str]]:
     """Credential preflight — BEFORE any dispatch, not discovered via a
     mid-run 401. Checks each spec's resolved backend's declared credential
     requirement (``Backend.missing_creds()``). -> ``(runnable_specs,
     warnings)``: specs with a missing/unwired backend are dropped and a
     clear, actionable warning is emitted naming exactly which model needs
     which credential."""
+    # `allow_unpriced` is accepted for old callers but no longer grants an override.
     runnable: list[ModelSpec] = []
     warnings: list[str] = []
     allow_egress = allow_egress or set()
-    allow_unpriced = allow_unpriced or set()
+    hard = any(value is not None for value in (max_usd, max_usd_per_arm, max_tokens, max_calls))
     pack = pack or {}
     pack_kind = pack.get("request_kind")
     for spec in specs:
@@ -199,13 +286,10 @@ def preflight(specs: list[ModelSpec], backends: dict[str, Backend], *,
                     f"pack is on_box_only; arm {who} is external — "
                     f"pass --allow-egress {who} to override")
                 continue
-        if max_usd is not None and not _priced(spec, backend):
-            who = spec.provider or spec.id
-            if who not in allow_unpriced:
-                warnings.append(
-                    f"{spec.label}: unpriced arm refused under --max-usd "
-                    f"(pass --allow-unpriced {who})")
-                continue
+        supports = getattr(backend, "supports_bounded_attempt", None)
+        if hard and not (_is_codex(spec, backend) or (supports and supports(spec.id))):
+            warnings.append(f"{spec.label}: backend has no proven single-attempt cost bound — skipped")
+            continue
         runnable.append(spec)
     return runnable, warnings
 
@@ -267,6 +351,9 @@ def run_pack(
     task_ids: Optional[list[str]] = None,
     max_usd: Optional[float] = None,
     max_usd_per_arm: Optional[float] = None,
+    max_tokens: Optional[int] = None,
+    max_calls: Optional[int] = None,
+    max_codex_calls: int = 56,
     allow_egress: Optional[set[str]] = None,
     ledger_path: Optional[str] = None,
     sleeper=None,
@@ -290,7 +377,9 @@ def run_pack(
 
     board: list[ModelBoardRow] = []
     detail: dict[str, list[TaskRow]] = {}
-    spent = 0.0
+    admission = _Admission(max_usd, max_usd_per_arm, max_tokens, max_calls, max_codex_calls)
+    if admission.hard and len({s.label for s in specs}) != len(specs):
+        raise ValueError("hard limits require distinct arm labels")
     partial = None
     secrets = _secrets_of(specs, backends)
     allow_egress = allow_egress or set()
@@ -299,9 +388,12 @@ def run_pack(
     run_aborted = False
     prior_detail: dict = {}
     if ledger_path:
-        from pathlib import Path
         ledger = Path(ledger_path)
-        if ledger.is_file():
+        if admission.hard:
+            # A new run needs a fresh budget; don't silently reset it mid-ledger
+            # or let two runners both claim the same cap after an interruption.
+            os.close(os.open(ledger, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        elif ledger.is_file():
             try:
                 prior_detail = json.loads(ledger.read_text(encoding="utf-8")).get("detail") or {}
             except (OSError, json.JSONDecodeError):
@@ -325,8 +417,10 @@ def run_pack(
 
         rows: list[TaskRow] = []
         signal_obs: list[dict] = []
-        arm_spent = 0.0
-        arm_stopped = False
+        arm_stopped = None
+        codex = _is_codex(spec, backend)
+        price = getattr(backend, "price", None)
+        price_source = price.get("source", "") if isinstance(price, dict) else ""
         for task in tasks:
             if task["id"] in resumed:
                 rows.append(resumed[task["id"]])
@@ -335,24 +429,41 @@ def run_pack(
                 rows.append(_skipped(task, "aborted"))
                 continue
             if arm_stopped:
-                rows.append(_skipped(task, "rate_limit"))
+                rows.append(_skipped(task, arm_stopped))
                 continue
-            if (max_usd is not None and spent >= max_usd) or (
-                    max_usd_per_arm is not None and arm_spent >= max_usd_per_arm):
-                partial = "spend_cap"
-                rows.append(TaskRow(
-                    task_id=task["id"], cls=class_of(task), distance=0.0, parse_ok=False,
-                    tokens_in=0, tokens_thought=0, tokens_out=0, latency_s=0.0,
-                    cost_usd=0.0, estimated=False, error="not_run: spend_cap",
-                    not_run="spend_cap",
-                ))
+            prepare = getattr(backend, "bounded_attempt", None)
+            attempt = prepare(spec.id, task["prompt"], system) if prepare else None
+            if attempt:
+                price_source = DEEPSEEK_PEAK_SOURCE
+            if admission.hard and not (attempt or codex):
+                partial = arm_stopped = "uncapped_backend"
+                rows.append(_skipped(task, arm_stopped))
                 continue
-            result = _dispatch(backend, spec.id, task["prompt"], system)
-            rate_hits = 0
-            while result.error == "rate_limit" and rate_hits < 2:
-                sleep(60 if rate_hits == 0 else 300)
-                rate_hits += 1
-                result = _dispatch(backend, spec.id, task["prompt"], system)
+            refusal = None
+            receipt = None
+            for retry in range(1 if codex else 3):
+                if attempt or codex:
+                    refusal, receipt = admission.reserve(spec.label, task["id"], attempt, codex)
+                    if refusal:
+                        break
+                if retry:
+                    sleep(60 if retry == 1 else 300)
+                result = (attempt.send() if attempt else _dispatch(
+                    backend, spec.id, task["prompt"], system))
+                if receipt:
+                    receipt["status"] = ("rate_limit" if result.error == "rate_limit"
+                                         else "error" if result.error else "ok")
+                if attempt:
+                    refusal = admission.reconcile(receipt, attempt, result)
+                    if refusal:
+                        run_aborted = True
+                        break
+                if result.error != "rate_limit":
+                    break
+            if refusal:
+                partial = refusal
+                rows.append(_skipped(task, refusal))
+                continue
             if result.error:
                 result.error = _redact(result.error, secrets)
             if result.error and str(result.error).startswith("billing:"):
@@ -370,7 +481,7 @@ def run_pack(
                 continue
             if result.error == "rate_limit":
                 partial = "rate_limit"
-                arm_stopped = True
+                arm_stopped = "rate_limit"
                 rows.append(_skipped(task, "rate_limit"))
                 continue
             if result.error:
@@ -381,11 +492,15 @@ def run_pack(
                 ))
                 continue
             sc = score(task, result.text)
-            usd, _source, unknown = _call_cost(spec, backend, result)
-            if unknown:
-                usd = cost_usd(spec.id, result.tokens_in, result.tokens_thought, result.tokens_out)
-            spent += usd
-            arm_spent += usd
+            if codex:
+                usd, unknown = 0.0, False
+            elif attempt:
+                usd = receipt["accounted_usd"] if result.usage_verified else 0.0
+                unknown = not result.usage_verified
+            else:
+                usd, _source, unknown = _call_cost(spec, backend, result)
+                if unknown:
+                    usd = cost_usd(spec.id, result.tokens_in, result.tokens_thought, result.tokens_out)
             rows.append(TaskRow(
                 task_id=task["id"], cls=class_of(task), distance=sc["distance"],
                 parse_ok=sc["parse_ok"], tokens_in=result.tokens_in,
@@ -437,11 +552,8 @@ def run_pack(
             estimated=any(r.estimated for r in done),
             per_class=per_class,
             errors=sum(1 for r in rows if r.error and not r.not_run),
-            partial=("aborted" if any(r.not_run == "aborted" for r in rows)
-                     else "rate_limit" if any(r.not_run == "rate_limit" for r in rows)
-                     else "spend_cap" if any(r.not_run for r in rows) else None),
-            price_source=(getattr(backend, "price", None) or {}).get("source", "")
-            if isinstance(getattr(backend, "price", None), dict) else "",
+            partial=next((r.not_run for r in rows if r.not_run), None),
+            price_source=price_source,
             egress=_arm_egress(spec, backend),
             base_url=getattr(backend, "base_url", ""),
             path=getattr(backend, "path", ""),
@@ -454,7 +566,7 @@ def run_pack(
         "theme": pack.get("theme"),
         "tasks_total": len(tasks),
         "partial": partial,
-        "aborted": partial == "aborted",
+        "aborted": run_aborted,
         "exit_code": 1 if partial else 0,
         "egress_overrides": overrides,
         "board": [
@@ -463,8 +575,14 @@ def run_pack(
         ],
         "detail": {label: [vars(r) for r in rows] for label, rows in detail.items()},
     }
+    if admission.hard or admission.entries:
+        payload["admission"] = admission.report()
+        if any(_is_codex(spec, _bound(spec, backends)) for spec in specs):
+            payload["admission"]["subscription_note"] = (
+                "Codex: subscription, not metered, no token ceiling; "
+                f"at most {max_codex_calls} CLI launches across arms, 300s per launch."
+            )
     text = _redact(json.dumps(payload), secrets)
     if ledger_path:
-        from pathlib import Path
         Path(ledger_path).write_text(text, encoding="utf-8")
     return json.loads(text)

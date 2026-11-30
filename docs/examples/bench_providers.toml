@@ -23,3 +23,35 @@ path = "/v1/decisions"
 egress = "external"
 auth = { env = "OPENAI_API_KEY", header = "Authorization", scheme = "Bearer" }
 price = { in_per_mtok = 0.10, out_per_mtok = 0, source = "https://developers.openai.com/api/docs/guides/decisions; base rate; regional and long-context premiums not modelled" }
+
+# Native DeepSeek is the cap-aware metered backend. Use an exact model and an
+# explicit generated-token ceiling (answer + reasoning), not a proxy alias.
+# The gate uses the provider's published PEAK cache-miss rates, regardless of
+# any TOML price override. The value below is an env-var name, not a key.
+
+[flash]
+kind = "semantic"
+base_url = "https://api.deepseek.com"
+path = "/chat/completions"
+model = "deepseek-flash"
+max_output_tokens = 512
+thinking = false
+auth = { env = "DEEPSEEK_API_KEY", header = "Authorization", scheme = "Bearer" }
+
+[flash_reasoning]
+kind = "semantic"
+base_url = "https://api.deepseek.com"
+path = "/chat/completions"
+model = "deepseek-flash"
+max_output_tokens = 2048
+thinking = true
+auth = { env = "DEEPSEEK_API_KEY", header = "Authorization", scheme = "Bearer" }
+
+[pro]
+kind = "semantic"
+base_url = "https://api.deepseek.com"
+path = "/chat/completions"
+model = "deepseek-v4-pro"
+max_output_tokens = 512
+thinking = false
+auth = { env = "DEEPSEEK_API_KEY", header = "Authorization", scheme = "Bearer" }
