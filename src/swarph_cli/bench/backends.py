@@ -28,6 +28,7 @@ Ships these backends:
 """
 from __future__ import annotations
 
+import http.client
 import importlib
 import inspect
 import json
@@ -62,6 +63,7 @@ class BackendResult:
     estimated: bool
     error: Optional[str] = None
     usage_verified: bool = False
+    transport_error: bool = False
 
     @property
     def total_tokens(self) -> int:
@@ -750,10 +752,12 @@ class HttpBackend:
             tout = _dig(payload, out_path)
             text = _redact(text, secrets)
         except Exception as exc:
+            transport_error = deepseek and isinstance(exc, (OSError, http.client.HTTPException))
             return BackendResult(
                 text="", tokens_in=0, tokens_thought=0, tokens_out=0,
                 latency_s=round(time.perf_counter() - t0, 6),
-                estimated=False, error=_redact(str(exc), secrets))
+                estimated=False, error=_redact(str(exc), secrets) or ("transport_error" if transport_error else ""),
+                transport_error=transport_error)
         return BackendResult(
             text=text,
             tokens_in=int(tin or 0),

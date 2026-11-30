@@ -1,6 +1,7 @@
 """Exercise the public Dreaming command with a synthetic corpus and HTTP double."""
 import json
 from io import BytesIO
+from urllib.error import HTTPError
 
 import pytest
 
@@ -69,7 +70,8 @@ def test_opt_in_propose_keeps_draft_private_and_routes_to_origins(setup, tmp_pat
     assert _propose(setup, out, "--allow-deepseek-egress") == 0
     request, = requests
     assert request["model"] == "deepseek-flash"
-    assert request["thinking"] == {"type": "disabled"}
+    assert request["thinking"] == {"type": "enabled"}
+    assert request["max_tokens"] == 4096
     prompt = request["messages"][1]["content"]
     assert prompt.count("PERSON_1") == 2
     assert "Morgan" not in prompt and "example.invalid" not in prompt
@@ -110,8 +112,17 @@ def test_any_bad_reply_discards_earlier_drafts_and_keeps_rules(setup, tmp_path, 
     assert _propose(setup, out, "--allow-deepseek-egress") == 0
     assert len(requests) == 2
     proposal = _read(out)
-    assert proposal["judge"]["status"] == "fallback"
-    assert "reviews" not in proposal["judge"]
+    if isinstance(reply, TimeoutError):
+        assert proposal["judge"]["status"] == "fallback"
+        assert "reviews" not in proposal["judge"]
+    else:
+        good, bad = proposal["new"]
+        assert (good["files"], bad["files"]) == (["a.md", "b.md"], ["c.md", "d.md"])
+        assert proposal["judge"]["status"] == "partial"
+        assert proposal["judge"]["reviews"] == {
+            good["id"]: {"decision": "confirm", "draft": "Draft cannot survive a failed batch."}
+        }
+        assert all(pair["status"] == "proposed" for pair in proposal["awaiting_decision"])
     assert len(proposal["new"]) == len(proposal["awaiting_decision"]) == 2
     assert _read(out, "edits.json") == []
 
@@ -214,3 +225,64 @@ def test_conflicting_origin_fields_do_not_route_to_either_cell(setup, tmp_path):
     pair, = _read(out)["awaiting_decision"]
     assert pair["origins"]["a.md"] == "unknown"
     assert set(_read(out)["routes"]) == {"fixture-origin"}
+
+
+@pytest.mark.parametrize("draft", [
+    "é" * 401,
+    "Morgan Rivers uses account@example.invalid.",
+    "Line one\nLine two",
+    "\ud800",
+], ids=["oversized-utf8", "contact-information", "multiline", "surrogate"])
+def test_unusable_draft_does_not_invalidate_confirmation(setup, tmp_path, draft):
+    _, _, _, responses = setup
+    responses.append(json.dumps({"decision": "confirm", "draft": draft}))
+    out = tmp_path / "draft"
+    assert _propose(setup, out, "--allow-deepseek-egress") == 0
+    proposal = _read(out)
+    pair, = proposal["awaiting_decision"]
+    assert proposal["judge"]["reviews"][pair["id"]] == {"decision": "confirm"}
+    assert pair["status"] == "proposed"
+
+
+@pytest.mark.parametrize("reply", [
+    "",
+    None,
+    '{"draft":"wrong order","decision":"confirm"}',
+    "[" * 2000 + "]" * 2000,
+    ["not a text reply"],
+    HTTPError("https://example.invalid", 503, "fixture unavailable", None, BytesIO(b"private provider body")),
+], ids=["empty", "null", "decision-not-first", "excessive-nesting", "non-text", "provider-http-error"])
+def test_failed_pair_keeps_other_reviews_private_and_stays_undecided(setup, tmp_path, capsys, reply):
+    corpus, _, requests, responses = setup
+    for name in ("c.md", "d.md"):
+        (corpus / name).write_text("Use the other checklist for repairs.\n")
+    for name in ("e.md", "f.md"):
+        (corpus / name).write_text("Use the third checklist for archives.\n")
+    draft = "é" * 400  # Exactly 800 UTF-8 bytes.
+    responses.extend([json.dumps({"decision": "confirm", "draft": draft}), reply,
+                      '{"decision":"confirm"}'])
+    first, second = tmp_path / "first", tmp_path / "second"
+    assert _propose(setup, first, "--allow-deepseek-egress") == 0
+    proposal = _read(first)
+    review_ids = {tuple(p["files"]): p["id"] for p in proposal["new"]}
+    assert proposal["judge"]["status"] == "partial"
+    assert proposal["judge"]["fallback_pairs"] == 1
+    assert proposal["judge"]["reviews"] == {
+        review_ids[("a.md", "b.md")]: {"decision": "confirm", "draft": draft},
+        review_ids[("e.md", "f.md")]: {"decision": "confirm"},
+    }
+    assert "private provider body" not in (first / "pairs.json").read_text()
+    assert "reviews" not in _read(first, "report.json")["judge"]
+    assert draft not in capsys.readouterr().out
+    assert _propose(setup, second, "--allow-deepseek-egress") == 0
+    assert len(requests) == 3
+    backlog = {p["id"]: p["status"] for p in _read(second)["awaiting_decision"]}
+    assert backlog[review_ids[("c.md", "d.md")]] == "proposed"
+
+
+def test_generation_cap_reserves_reasoning_and_reply_before_dispatch(setup, tmp_path):
+    _, _, requests, _ = setup
+    out = tmp_path / "cap"
+    assert _propose(setup, out, "--allow-deepseek-egress", "--token-cap", "4096") == 0
+    assert requests == []
+    assert _read(out)["judge"]["reason"] == "token_cap"

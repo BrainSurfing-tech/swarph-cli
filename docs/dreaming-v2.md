@@ -165,16 +165,22 @@ The scrubber also removes common email, phone, and query-URL forms and
 uses swarph's secret scrubber; an opt-out refuses egress. This is not a
 general anonymous-text guarantee.
 
-DeepSeek uses thinking off and the shared bench pre-dispatch gate: $1
-maximum per invocation, at most the policy's `max_calls` (1–150, retry
-attempts included), and a hard metered `--token-cap` (default 32,000).
+DeepSeek uses thinking on with a 4,096-token generation ceiling covering
+reasoning and reply. The shared bench pre-dispatch gate reserves that ceiling
+plus input before each attempt: $1 maximum per invocation, at most the policy's
+`max_calls` (1–150, retry attempts included), and a hard metered `--token-cap`
+(default 32,000).
 The existing `DEEPSEEK_API_KEY` environment variable is only a name here;
-never place a credential in the policy. Malformed, incomplete, timed out,
-or refused judging discards **all** recommendations from the invocation;
-the rule proposals and undecided backlog survive. Only counts and
-accounted usage leave the private proposal via the existing report. Failure
-to deliver the optional report does not reset the recorded pair history.
-No current timer template is changed or armed by this adapter.
+never place a credential in the policy. The judge confirms only the same
+durable claim or instruction with compatible scope. It replies with the JSON
+decision first and may omit the draft. An unsafe draft or one exceeding 800
+UTF-8 bytes is discarded without losing a valid decision. A malformed, empty,
+or completed provider-error reply falls back for that pair alone; successful
+advice on other pairs remains private. An admission stop or transport failure
+discards the batch's advice. The rule proposals and undecided backlog survive
+both cases. Only counts and accounted usage leave the private proposal via
+the existing report. Failure to deliver it does not reset the recorded pair
+history. No current timer template is changed or armed by this adapter.
 
 ## Operator-only nightly templates
 
