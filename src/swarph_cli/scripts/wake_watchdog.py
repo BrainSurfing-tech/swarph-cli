@@ -364,7 +364,7 @@ def _watching(inbox: str, cmdlines: Iterable[str], *,
     a channel server whose heartbeat is fresh and whose parent is the cell's
     claude session, a one-shot `swarph mesh wait` for this cell (running, or
     delivered within WAIT_REARM_GRACE), or the cell's own monitor running with
-    a tmux sink.
+    a `tmux:`, `muse:`, or `codex:` push sink.
 
     A process that merely mentions the path (a prompt, a log line) is not a reader.
     """
@@ -403,17 +403,27 @@ def _swarph_subcommand(parts: list[str]) -> list[str]:
     return []
 
 
-def _monitor_sink_pushes(parts: list[str], cell: str) -> bool:
-    """A running `swarph monitor`, started with `--as <cell>` and a tmux sink,
-    is a wake path.
+_PUSH_SINK_PREFIXES = ("tmux:", "muse:", "codex:")
 
-    The monitor's tmux sink injects the wake into the cell's pane; card #961
-    measured that a cell cannot wake its own session, so this sink is the only
-    path that actually STARTS a turn. It names the cell, not the inbox path, so
-    it is checked before the inbox-path gate. Observation only: the watchdog
-    never starts a monitor. A process that merely quotes the command (a prompt,
-    a log line) is not the monitor -- it must BE swarph running the monitor for
-    this cell with a tmux deliver sink.
+
+def _is_push_sink(value: str) -> bool:
+    return any(
+        value.startswith(prefix) and len(value) > len(prefix)
+        for prefix in _PUSH_SINK_PREFIXES
+    )
+
+
+def _monitor_sink_pushes(parts: list[str], cell: str) -> bool:
+    """A running `swarph monitor`, started with `--as <cell>` and a `tmux:`,
+    `muse:`, or `codex:` push sink, is a wake path.
+
+    The monitor's push sink injects the wake into the cell's pane or session;
+    card #961 measured that a cell cannot wake its own session, so this sink is
+    the only path that actually STARTS a turn. It names the cell, not the inbox
+    path, so it is checked before the inbox-path gate. Observation only: the
+    watchdog never starts a monitor. A process that merely quotes the command (a
+    prompt, a log line) is not the monitor -- it must BE swarph running the
+    monitor for this cell with a `tmux:`, `muse:`, or `codex:` deliver sink.
     """
     args = _swarph_subcommand(parts)
     if args[:2] != ["monitor", "start"]:
@@ -421,13 +431,17 @@ def _monitor_sink_pushes(parts: list[str], cell: str) -> bool:
     rest = args[2:]
     named = f"--as={cell}" in rest or any(
         a == "--as" and b == cell for a, b in zip(rest, rest[1:]))
-    # Any tmux: pane counts, in either form (`--deliver tmux:<pane>` or
-    # `--deliver=tmux:<pane>`) -- the sink is the cell's wake, whatever pane
-    # it names, so the two spellings must agree.
-    has_tmux = any(p.startswith("--deliver=tmux:") for p in rest) or any(
-        a == "--deliver" and b.startswith("tmux:")
-        for a, b in zip(rest, rest[1:]))
-    return named and has_tmux
+    # Any non-empty tmux:, muse:, or codex: target counts, in either form
+    # (`--deliver <sink>` or `--deliver=<sink>`) -- the sink is the cell's
+    # wake, whatever target it names, so the two spellings must agree.
+    has_push_sink = any(
+        _is_push_sink(p[len("--deliver="):])
+        for p in rest if p.startswith("--deliver=")
+    ) or any(
+        a == "--deliver" and _is_push_sink(b)
+        for a, b in zip(rest, rest[1:])
+    )
+    return named and has_push_sink
 
 
 def _waits_on(parts: list[str], cell: str) -> bool:
