@@ -24,7 +24,7 @@ import sys
 
 
 def _add_consolidation_parsers(sub):
-    p = sub.add_parser("propose", help="propose consolidation with an isolated subscription harness")
+    p = sub.add_parser("propose", help="propose consolidation without writing the corpus")
     reporting = [p]
     p.add_argument("--corpus", required=True)
     p.add_argument("--out", help="empty private proposal directory; default: a new run under per-cell state")
@@ -33,6 +33,10 @@ def _add_consolidation_parsers(sub):
     p.add_argument("--harness", required=True)
     p.add_argument("--model", required=True)
     p.add_argument("--token-cap", type=int, default=32000)
+    p.add_argument("--hipposeek-policy", help="private JSON policy for the DeepSeek proposal harness")
+    p.add_argument("--pair-decisions", help="private JSON map of prior pair IDs to accepted/rejected")
+    p.add_argument("--allow-deepseek-egress", action="store_true",
+                   help="allow only policy-approved, scrubbed pair text to leave this box")
     p.add_argument("--questions", help="optional frozen pilot question set, pinned before first propose")
     for action in ("apply", "restore"):
         p = sub.add_parser(action, help=action + " with whole-corpus backup and a corpus lock")

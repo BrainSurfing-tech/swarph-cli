@@ -14,8 +14,8 @@ swarph dreaming restore --cell CELL --corpus MEMORY --backup BACKUP.tar.gz
 
 `claude` and `codex` reuse the bench transports exactly, including their isolated
 argv, channel/billing environment scrub and billing guards. Codex requires
-ChatGPT auth; Claude refuses a non-subscription result. Muse/opencode and all
-other harnesses are refused **before spawning**. No real harness call was used
+ChatGPT auth; Claude refuses a non-subscription result. Except for the explicit
+HippoSeek adapter below, other harnesses are refused **before spawning**. No real harness call was used
 to validate this build; fake executables record the actual argv/environment.
 The transport's model-generated text is data, never a command or file-tool call.
 
@@ -76,7 +76,7 @@ only successful included batches advance. A capped retry does not reprocess
 already covered unchanged files. Oversized notes remain due; increase the
 budget or split a note deliberately rather than silently truncate it.
 
-`--token-cap=32000` is a **soft estimated per-run budget**, input estimate
+For subscription harnesses `--token-cap=32000` is a **soft estimated per-run budget**, input estimate
 `ceil(UTF-8 bytes/4)` including the purpose prompt. Each batch is checked before
 spawn; reported input+output
 usage also debits the remaining budget. The last generated response and CLI
@@ -118,6 +118,63 @@ The offline scorer refuses changed/unpinned/late sets, fewer than 30 questions,
 different model/set tags or missing answers; outputs before/after correct counts
 and their paired difference. Declared model tags are not served-model telemetry.
 Synthetic instrument tests are not evidence of improved real recall.
+
+## HippoSeek pair proposals
+
+The optional DeepSeek path is a proposal-only adapter, not a replacement for
+the normal Dreaming apply/restore commands or a scheduled job. Use the existing
+`propose` command with `--harness deepseek --model deepseek-flash` and a private
+`--hipposeek-policy` JSON file. Example with fixture values:
+
+```json
+{
+  "corpus": "/operator/approved/corpus",
+  "owner": "fixture-owner",
+  "session_cells": {"session-id": "fixture-peer"},
+  "people": [["Example Person", "Example"]],
+  "egress_approved": false,
+  "max_calls": 10
+}
+```
+
+The first eligible run pins one owner and state path to the canonical corpus,
+under the existing corpus lock, in a private marker beside (not in) that
+corpus. Later Dreaming commands, including explicit apply/restore, respect
+that pin. The operator is responsible for selecting the owner and keeping
+the parent directory and policy private. This is an application ownership
+rule, not an operating-system boundary between sessions sharing a UID.
+
+The private `pairs.json` proposes exact normalized duplicates and near-identical
+claims with a conflicting amount. It includes an oldest-first
+`awaiting_decision` list and private review routes keyed by known originating
+cell. An absent or conflicting origin is `unknown`, never inferred from the
+owner. Route entries are addressed local work for human review; the adapter
+does not send the notes or automated mesh DMs. Insert decisions through a
+private `--pair-decisions` file mapping already proposed IDs to `"accepted"`
+or `"rejected"`. An undecided pair remains visible, even if it is stale. A
+changed note hash gives a rediscovered pair a new decision identity. AI
+confirm/reject is advice, not a ledger decision or an automatic edit.
+
+Leaving egress unset preserves the deterministic proposals with no provider
+call. After separate operator authorization, an explicit
+`--allow-deepseek-egress` plus `egress_approved: true` permits **only**
+the two note bodies per new pair, with no filenames or frontmatter. The
+supplied aliases map consistently to person placeholders; the operator
+must review the aliases and approved source scope before enabling egress.
+The scrubber also removes common email, phone, and query-URL forms and
+uses swarph's secret scrubber; an opt-out refuses egress. This is not a
+general anonymous-text guarantee.
+
+DeepSeek uses thinking off and the shared bench pre-dispatch gate: $1
+maximum per invocation, at most the policy's `max_calls` (1–150, retry
+attempts included), and a hard metered `--token-cap` (default 32,000).
+The existing `DEEPSEEK_API_KEY` environment variable is only a name here;
+never place a credential in the policy. Malformed, incomplete, timed out,
+or refused judging discards **all** recommendations from the invocation;
+the rule proposals and undecided backlog survive. Only counts and
+accounted usage leave the private proposal via the existing report. Failure
+to deliver the optional report does not reset the recorded pair history.
+No current timer template is changed or armed by this adapter.
 
 ## Operator-only nightly templates
 
