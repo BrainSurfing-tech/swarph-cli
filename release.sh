@@ -56,7 +56,7 @@ release ${VERSION} would:
 3. commit and push branch release/${VERSION}
 4. open the release PR and stop
 5. resume only when a review is APPROVED at that PR head; otherwise refuse to merge
-6. merge as orchestrators-hue
+6. merge as orchestrators-hue if open; otherwise verify the already-merged PR
 7. tag v${VERSION} as an annotated tag on the merge commit and push the tag
 8. wait for PyPI to serve ${VERSION}, retrying
 9. pip install --no-cache-dir --user --break-system-packages swarph-cli==${VERSION}, retrying until it succeeds
@@ -72,23 +72,88 @@ if [ "$DRY" -eq 1 ]; then
 fi
 
 refuse_without_approval() {
-  local number head reviews
-  number=$(gh pr list --repo "$REPO" --head "release/${VERSION}" --state open --json number --jq '.[0].number')
+  local number head reviews merged merge_oid=""
+  number=$(gh pr list --repo "$REPO" --head "release/${VERSION}" --state open --json number --jq '.[0].number') || return
   if [ -z "$number" ] || [ "$number" = "null" ]; then
-    echo "refusing to merge ${VERSION}: no open release PR for release/${VERSION}" >&2
-    exit 2
+    merged=$(gh pr list --repo "$REPO" --head "release/${VERSION}" --base main --state all \
+      --json number,state,headRefOid,mergeCommit,isCrossRepository |
+      python3 -c '
+import json, sys
+
+prs = [pr for pr in json.load(sys.stdin) if pr["isCrossRepository"] is False]
+merged = [pr for pr in prs if pr["state"] == "MERGED"]
+if any(pr["state"] == "OPEN" for pr in prs):
+    print("opened")
+elif len(merged) > 1:
+    print("ambiguous")
+elif merged:
+    pr = merged[0]
+    print(pr["number"], pr["headRefOid"], (pr["mergeCommit"] or {}).get("oid"))
+else:
+    print("closed" if any(pr["state"] == "CLOSED" for pr in prs) else "missing")
+') || return
+    read -r number head merge_oid <<< "$merged"
+    case "$number" in
+      closed) echo "refusing release ${VERSION}: release PR was closed without merging" >&2; exit 2 ;;
+      ambiguous) echo "refusing release ${VERSION}: multiple merged release PRs" >&2; exit 2 ;;
+      opened) echo "refusing release ${VERSION}: release PR is now open; rerun --resume" >&2; exit 2 ;;
+      missing) echo "refusing to merge ${VERSION}: no open or merged release PR for release/${VERSION}" >&2; exit 2 ;;
+    esac
+    if ! [[ "$number" =~ ^[0-9]+$ && "$head" =~ ^[0-9a-f]{40}$ && "$merge_oid" =~ ^[0-9a-f]{40}$ ]]; then
+      echo "refusing release ${VERSION}: merged PR has incomplete commit metadata" >&2
+      exit 2
+    fi
+  else
+    head=$(gh pr view "$number" --repo "$REPO" --json headRefOid --jq .headRefOid) || return
   fi
-  head=$(gh pr view "$number" --repo "$REPO" --json headRefOid --jq .headRefOid)
   if [ -n "$EXPECTED_HEAD" ] && [ "$head" != "$EXPECTED_HEAD" ]; then
     echo "refusing to merge ${VERSION}: PR head differs from --expected-head" >&2
     exit 2
   fi
-  reviews=$(gh api "repos/${REPO}/pulls/${number}/reviews")
+  if [ -n "$merge_oid" ]; then
+    reviews=$(gh api --paginate --slurp "repos/${REPO}/pulls/${number}/reviews" |
+      python3 -c 'import json, sys; json.dump([r for page in json.load(sys.stdin) for r in page], sys.stdout)') || return
+  else
+    reviews=$(gh api "repos/${REPO}/pulls/${number}/reviews") || return
+  fi
   if ! printf '%s' "$reviews" | python3 "$LIB" approval-at-head --head "$head"; then
     echo "refusing to merge ${VERSION}: no APPROVED review at head ${head}" >&2
     exit 2
   fi
-  echo "$number" "$head"
+  if [ -n "$merge_oid" ]; then
+    GIT_NO_REPLACE_OBJECTS=1 verify_merged_release "$head" "$merge_oid" >&2 || return
+  fi
+  echo "$number $head${merge_oid:+ $merge_oid}"
+}
+
+release_version_at() {
+  git show "$1:pyproject.toml" | sed -n 's/^version = "\([^"]*\)".*/\1/p'
+}
+
+verify_merged_release() {
+  local head="$1" merge_oid="$2"
+  local head_tree merge_tree release_base previous parent_version head_version
+  if ! git fetch --no-tags origin "$head" "$merge_oid" ||
+     ! head_tree=$(git rev-parse --verify "${head}^{commit}^{tree}") ||
+     ! merge_tree=$(git rev-parse --verify "${merge_oid}^{commit}^{tree}"); then
+    echo "refusing release ${VERSION}: could not read the approved head and merge trees" >&2
+    return 2
+  fi
+  if [ "$head_tree" != "$merge_tree" ]; then
+    echo "refusing release ${VERSION}: merged tree differs from the approved head" >&2
+    return 2
+  fi
+  # Compare against the base of the approved change, not HEAD or a version guessed from the tag.
+  if ! release_base=$(git merge-base --all "$head" "${merge_oid}^1") ||
+     ! [[ "$release_base" =~ ^[0-9a-f]{40}$ ]] ||
+     ! previous=$(release_version_at "$release_base") ||
+     ! parent_version=$(release_version_at "${merge_oid}^1") ||
+     ! head_version=$(release_version_at "$head") ||
+     ! [[ "$previous" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ &&
+          "$previous" != "$VERSION" && "$parent_version" == "$previous" && "$head_version" == "$VERSION" ]]; then
+    echo "refusing release ${VERSION}: merge first parent does not hold the previous version of the approved release" >&2
+    return 2
+  fi
 }
 
 merge_as_orchestrators_hue() {
@@ -118,12 +183,17 @@ check_old_version() {
 tag_merged_release() {
   local number="$1"
   local merge_oid existing old_version
-  merge_oid=$(gh pr view "$number" --repo "$REPO" --json mergeCommit --jq .mergeCommit.oid)
+  merge_oid=${2:-}
+  if [ -z "$merge_oid" ]; then
+    merge_oid=$(gh pr view "$number" --repo "$REPO" --json mergeCommit --jq .mergeCommit.oid)
+  fi
   if [ -z "$merge_oid" ] || [ "$merge_oid" = "null" ]; then
     echo "release: PR ${number} has no merge commit to tag" >&2
     exit 1
   fi
-  git fetch origin "$merge_oid"
+  if [ "$#" -eq 1 ]; then
+    git fetch origin "$merge_oid"
+  fi
   old_version=$(git show "${merge_oid}^1:pyproject.toml" | sed -n 's/^version = "\([^"]*\)".*/\1/p')
   check_old_version . "$old_version" "$merge_oid"
   # Check the stored merge tree, not a repaired or unrelated working tree.
@@ -271,10 +341,15 @@ fi
 
 if [ "$RESUME" -eq 1 ]; then
   meta=$(refuse_without_approval)
-  read -r number head <<< "$meta"
-  echo "approval present at head ${head}; merging as orchestrators-hue"
-  merge_as_orchestrators_hue "$number" "$head"
-  tag_merged_release "$number"
+  read -r number head merge_oid <<< "$meta"
+  if [ -n "$merge_oid" ]; then
+    echo "approval present at head ${head}; resuming from verified merge ${merge_oid}"
+    GIT_NO_REPLACE_OBJECTS=1 tag_merged_release "$number" "$merge_oid"
+  else
+    echo "approval present at head ${head}; merging as orchestrators-hue"
+    merge_as_orchestrators_hue "$number" "$head"
+    tag_merged_release "$number"
+  fi
   wait_for_pypi
   install_release
   install_epoch="${RELEASE_INSTALL_EPOCH:-$(python3 "$LIB" record-mtime --version "$VERSION")}"
