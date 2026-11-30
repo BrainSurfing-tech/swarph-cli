@@ -276,12 +276,21 @@ def test_non_wake_monitor_allows_outage(tmp_path, cell, argv):
     assert scan(cells, listing, state, now=120) == [cell]
 
 
+import contextlib  # noqa: E402
+import io  # noqa: E402
+
+from swarph_cli.commands import monitor as monitor_cmd  # noqa: E402
 from swarph_cli.commands.monitor import _build_parser  # noqa: E402
 from swarph_cli.scripts import wake_watchdog  # noqa: E402
 from swarph_cli.scripts.wake_watchdog import (  # noqa: E402
+    _NO_PROC_DIAGNOSTIC,
+    _FlattenedCmdline,
+    _is_push_sink,
     _monitor_sink_pushes,
     _process_cmdlines,
     _read_proc_argv,
+    _swarph_subcommand,
+    _watching,
 )
 
 
@@ -347,8 +356,13 @@ def test_duplicate_as_last_wins_across_sinks_and_spellings(
     assert state[winner]["missing_since"] is None
     assert state[winner].get("outage") is not True
 
+    quoted_state = {}
+    quoted_listing = [shlex.join(argv)]
+    assert scan(cells, quoted_listing, quoted_state, now=0) == []
+    assert scan(cells, quoted_listing, quoted_state, now=120) == [loser]
+
     flat_state = {}
-    flat_listing = [shlex.join(argv)]
+    flat_listing = [_FlattenedCmdline(" ".join(argv))]
     assert scan(cells, flat_listing, flat_state, now=0) == []
     assert set(scan(cells, flat_listing, flat_state, now=120)) == {loser, winner}
 
@@ -382,8 +396,13 @@ def test_duplicate_as_position_variations(tmp_path, sink, build_tail, winner, lo
     assert state[winner]["missing_since"] is None
     assert state[winner].get("outage") is not True
 
+    quoted_state = {}
+    quoted_listing = [shlex.join(argv)]
+    assert scan(cells, quoted_listing, quoted_state, now=0) == []
+    assert scan(cells, quoted_listing, quoted_state, now=120) == [loser]
+
     flat_state = {}
-    flat_listing = [shlex.join(argv)]
+    flat_listing = [_FlattenedCmdline(" ".join(argv))]
     assert scan(cells, flat_listing, flat_state, now=0) == []
     assert set(scan(cells, flat_listing, flat_state, now=120)) == {loser, winner}
 
@@ -612,20 +631,362 @@ def test_proc_nul_argv_state_dir_with_fake_as_preserves_identity(
     assert out == ["beta"]
 
 
-def test_non_linux_flattened_ps_fallback_refuses_ambiguous_identity(tmp_path, monkeypatch):
+def test_non_linux_flattened_ps_fallback_credits_no_monitor_and_logs_once(tmp_path, monkeypatch, capsys):
     missing_proc = tmp_path / "no-such-proc"
     flat_line = "swarph monitor start --as alpha --state-dir /scratch/path --as beta --deliver muse:x"
     monkeypatch.setattr(wake_watchdog, "_listing", lambda _argv: flat_line + "\n")
 
+    build_calls = 0
+    parse_calls = 0
+    real_build = monitor_cmd._build_parser
+    real_parse = wake_watchdog._parse_monitor_start
+
+    def spy_build():
+        nonlocal build_calls
+        build_calls += 1
+        return real_build()
+
+    def spy_parse(rest, *, parser=None):
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_parse(rest, parser=parser)
+
+    monkeypatch.setattr(monitor_cmd, "_build_parser", spy_build)
+    monkeypatch.setattr(wake_watchdog, "_parse_monitor_start", spy_parse)
+
     cmdlines = _process_cmdlines(missing_proc)
-    assert cmdlines == [flat_line]
-    assert _monitor_sink_pushes(flat_line.split(), "alpha", flattened=True) is False
-    assert _monitor_sink_pushes(flat_line.split(), "beta", flattened=True) is False
+    assert cmdlines == [_FlattenedCmdline(flat_line)]
+
+    cells = _two_cell_inboxes(tmp_path, "alpha", "beta")
+    assert _watching(cells["alpha"], cmdlines, cell="alpha", proc_root=missing_proc) is False
+    assert _watching(cells["beta"], cmdlines, cell="beta", proc_root=missing_proc) is False
+
+    state = {}
+    assert scan(cells, cmdlines, state, now=0, proc_root=missing_proc) == []
+    assert scan(cells, cmdlines, state, now=120, proc_root=missing_proc) == ["alpha", "beta"]
+    assert build_calls == 0
+    assert parse_calls == 0
+
+    state_root = _setup_state_inboxes(tmp_path, "alpha", "beta")
+    monkeypatch.setenv("WAKE_WATCHDOG_PROC", str(missing_proc))
+    monkeypatch.setenv("SWARPH_STATE_ROOT", str(state_root))
+    monkeypatch.setenv("WAKE_WATCHDOG_STATE", str(tmp_path / "watchdog.json"))
+    monkeypatch.setenv("MESH_GATEWAY_URL", "")
+    monkeypatch.setenv("WAKE_WATCHDOG_ESCALATE", "other-peer")
+    monkeypatch.setattr(wake_watchdog, "_timer_lines", lambda: [])
+    monkeypatch.setattr(wake_watchdog, "_crontab", lambda: "")
+
+    assert wake_watchdog.main(["--dry-run"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.splitlines() == ["alpha", "beta"]
+    diag_lines = [line for line in captured.err.splitlines() if line.strip()]
+    assert diag_lines == [_NO_PROC_DIAGNOSTIC]
+    assert build_calls == 0
+    assert parse_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("sink_kind", "sink"),
+    [
+        ("tmux", TMUX_SINK),
+        ("muse", MUSE_SINK),
+        ("codex", CODEX_SINK),
+    ],
+)
+@pytest.mark.parametrize("explicit_as", [False, True], ids=["no-explicit-as", "explicit-as-alpha"])
+def test_7215_single_flag_counterexample_no_proc_vs_genuine_proc(
+    tmp_path, monkeypatch, capsys, sink_kind, sink, explicit_as,
+):
+    as_prefix = ["--as", "alpha"] if explicit_as else []
+    argv = [
+        "/usr/bin/python3",
+        "-m",
+        "swarph_cli",
+        "monitor",
+        "start",
+        *as_prefix,
+        "--state-dir",
+        "/scratch/path --as beta",
+        f"--deliver={sink}",
+    ]
+    missing_proc = tmp_path / "no-such-proc"
+    flat_line = " ".join(argv)
+    monkeypatch.setattr(wake_watchdog, "_listing", lambda _argv: flat_line + "\n")
+
+    flat_cmdlines = _process_cmdlines(missing_proc)
+    assert flat_cmdlines == [_FlattenedCmdline(flat_line)], sink_kind
+    cells = _two_cell_inboxes(tmp_path, "alpha", "beta")
+    assert _watching(cells["alpha"], flat_cmdlines, cell="alpha", proc_root=missing_proc) is False
+    assert _watching(cells["beta"], flat_cmdlines, cell="beta", proc_root=missing_proc) is False
+
+    flat_state = {}
+    assert scan(cells, flat_cmdlines, flat_state, now=0, proc_root=missing_proc) == []
+    assert scan(cells, flat_cmdlines, flat_state, now=120, proc_root=missing_proc) == ["alpha", "beta"]
+
+    state_root = _setup_state_inboxes(tmp_path, "alpha", "beta")
+    monkeypatch.setenv("WAKE_WATCHDOG_PROC", str(missing_proc))
+    monkeypatch.setenv("SWARPH_STATE_ROOT", str(state_root))
+    monkeypatch.setenv("WAKE_WATCHDOG_STATE", str(tmp_path / "watchdog-flat.json"))
+    monkeypatch.setenv("MESH_GATEWAY_URL", "")
+    monkeypatch.setenv("WAKE_WATCHDOG_ESCALATE", "other-peer")
+    monkeypatch.setattr(wake_watchdog, "_timer_lines", lambda: [])
+    monkeypatch.setattr(wake_watchdog, "_crontab", lambda: "")
+
+    assert wake_watchdog.main(["--dry-run"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.splitlines() == ["alpha", "beta"]
+    assert captured.err.splitlines() == [_NO_PROC_DIAGNOSTIC]
+
+    proc_root = tmp_path / "proc"
+    _write_proc_cmdline(proc_root, 5001, argv)
+    proc_cmdlines = _process_cmdlines(proc_root)
+    assert proc_cmdlines == [argv]
+    proc_state = {}
+    expected_outage = ["beta"] if explicit_as else ["alpha", "beta"]
+    assert scan(cells, proc_cmdlines, proc_state, now=0, proc_root=proc_root) == []
+    assert scan(cells, proc_cmdlines, proc_state, now=120, proc_root=proc_root) == expected_outage
+
+
+def test_no_proc_flattened_waiter_still_counts_and_bad_shlex_fails_closed(tmp_path, monkeypatch):
+    missing_proc = tmp_path / "no-such-proc"
+    waiter_line = "swarph mesh wait --once --as alpha"
+    monitor_line = "swarph monitor start --as beta --deliver=muse:x"
+    monkeypatch.setattr(wake_watchdog, "_listing", lambda _argv: f"{waiter_line}\n{monitor_line}\n")
+
+    cmdlines = _process_cmdlines(missing_proc)
+    assert cmdlines == [_FlattenedCmdline(waiter_line), _FlattenedCmdline(monitor_line)]
 
     cells = _two_cell_inboxes(tmp_path, "alpha", "beta")
     state = {}
     assert scan(cells, cmdlines, state, now=0, proc_root=missing_proc) == []
-    assert scan(cells, cmdlines, state, now=120, proc_root=missing_proc) == ["alpha", "beta"]
+    assert scan(cells, cmdlines, state, now=120, proc_root=missing_proc) == ["beta"]
+    assert state["alpha"]["missing_since"] is None
+
+    malformed_quoted = 'swarph monitor start --as alpha --deliver="muse:unclosed'
+    malformed_state = {}
+    assert scan(cells, [malformed_quoted], malformed_state, now=0) == []
+    assert scan(cells, [malformed_quoted], malformed_state, now=120) == ["alpha", "beta"]
+
+
+def _build_parse_count_workload(tmp_path):
+    cells = {
+        f"cell-{i:02d}": str(tmp_path / "state" / f"cell-{i:02d}" / "mesh-sidecar" / "inbox.log")
+        for i in range(16)
+    }
+    non_monitors = [
+        ["/usr/bin/python3", "-m", "http.server", str(8000 + i)]
+        for i in range(500)
+    ]
+    monitors = [
+        [
+            "/usr/bin/python3",
+            "-m",
+            "swarph_cli",
+            "monitor",
+            "start",
+            "--as",
+            f"cell-{i:02d}",
+            "--deliver",
+            f"muse:session-{i:02d}",
+            "--deliver",
+            "pull",
+        ]
+        for i in range(12)
+    ]
+    return cells, non_monitors, monitors
+
+
+def test_parse_count_once_per_monitor_candidate_across_scan_and_main(tmp_path, monkeypatch, capsys):
+    cells, non_monitors, monitors = _build_parse_count_workload(tmp_path)
+    all_argvs = non_monitors + monitors
+
+    build_calls = 0
+    parse_calls = 0
+    real_build = monitor_cmd._build_parser
+    real_parse = wake_watchdog._parse_monitor_start
+
+    def spy_build():
+        nonlocal build_calls
+        build_calls += 1
+        return real_build()
+
+    def spy_parse(rest, *, parser=None):
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_parse(rest, parser=parser)
+
+    monkeypatch.setattr(monitor_cmd, "_build_parser", spy_build)
+    monkeypatch.setattr(wake_watchdog, "_parse_monitor_start", spy_parse)
+
+    # 1. Direct scan() over single-pass generator of 500 non-monitors + 12 monitors x 16 cells.
+    state = {}
+    gen = (argv for argv in all_argvs)
+    assert scan(cells, gen, state, now=0) == []
+    assert scan(cells, all_argvs, state, now=120) == [f"cell-{i:02d}" for i in range(12, 16)]
+    assert build_calls == 2
+    assert parse_calls == 24
+
+    # Single scan() call: exactly 1 parser build and 12 monitor parses (not 16 * 12 = 192).
+    build_calls = 0
+    parse_calls = 0
+    assert scan(cells, (argv for argv in all_argvs), {}, now=0) == []
+    assert build_calls == 1
+    assert parse_calls == 12
+
+    # 2. main(["--dry-run"]) executes BOTH scan() and the dry-run _watching() loop.
+    proc_root = tmp_path / "proc"
+    for pid, argv in enumerate(all_argvs, start=1000):
+        _write_proc_cmdline(proc_root, pid, argv)
+    state_root = _setup_state_inboxes(tmp_path, *cells.keys())
+    monkeypatch.setenv("WAKE_WATCHDOG_PROC", str(proc_root))
+    monkeypatch.setenv("SWARPH_STATE_ROOT", str(state_root))
+    monkeypatch.setenv("WAKE_WATCHDOG_STATE", str(tmp_path / "watchdog-dry.json"))
+    monkeypatch.setenv("MESH_GATEWAY_URL", "")
+    monkeypatch.setenv("WAKE_WATCHDOG_ESCALATE", "other-peer")
+    monkeypatch.setattr(wake_watchdog, "_timer_lines", lambda: [])
+    monkeypatch.setattr(wake_watchdog, "_crontab", lambda: "")
+
+    build_calls = 0
+    parse_calls = 0
+    assert wake_watchdog.main(["--dry-run"]) == 0
+    assert capsys.readouterr().out.splitlines() == [f"cell-{i:02d}" for i in range(12, 16)]
+    assert build_calls == 1
+    assert parse_calls == 12
+
+    # 3. Live main(["--as", "cell-00", "--escalate", "other-peer"]) executes scan() + self-recovery lookup.
+    monkeypatch.setenv("WAKE_WATCHDOG_STATE", str(tmp_path / "watchdog-live.json"))
+    monkeypatch.setattr(wake_watchdog, "_swarph_bin", lambda: "/bin/true")
+    monkeypatch.setattr(wake_watchdog, "enforce_writers", lambda *_a, **_kw: [])
+    monkeypatch.setattr(wake_watchdog, "_list_open_dead_wake_rows", lambda *_a, **_kw: [])
+
+    build_calls = 0
+    parse_calls = 0
+    assert wake_watchdog.main(["--as", "cell-00", "--escalate", "other-peer"]) == 0
+    assert build_calls == 1
+    assert parse_calls == 12
+
+    # 4. Zero monitor candidates (500 non-monitors only) -> 0 builds, 0 parses.
+    proc_no_mon = tmp_path / "proc_no_mon"
+    for pid, argv in enumerate(non_monitors, start=3000):
+        _write_proc_cmdline(proc_no_mon, pid, argv)
+    monkeypatch.setenv("WAKE_WATCHDOG_PROC", str(proc_no_mon))
+    monkeypatch.setenv("WAKE_WATCHDOG_STATE", str(tmp_path / "watchdog-nomon.json"))
+    build_calls = 0
+    parse_calls = 0
+    assert wake_watchdog.main(["--dry-run"]) == 0
+    assert len(capsys.readouterr().out.splitlines()) == 16
+    assert build_calls == 0
+    assert parse_calls == 0
+
+    # 5. No /proc (_FlattenedCmdline with 12 monitor-looking lines) -> 0 builds, 0 parses.
+    missing_proc = tmp_path / "no-such-proc"
+    monkeypatch.setenv("WAKE_WATCHDOG_PROC", str(missing_proc))
+    monkeypatch.setenv("WAKE_WATCHDOG_STATE", str(tmp_path / "watchdog-flat.json"))
+    monkeypatch.setattr(
+        wake_watchdog,
+        "_listing",
+        lambda _argv: "\n".join(" ".join(argv) for argv in all_argvs) + "\n",
+    )
+    build_calls = 0
+    parse_calls = 0
+    assert wake_watchdog.main(["--dry-run"]) == 0
+    captured = capsys.readouterr()
+    assert len(captured.out.splitlines()) == 16
+    assert captured.err.splitlines() == [_NO_PROC_DIAGNOSTIC]
+    assert build_calls == 0
+    assert parse_calls == 0
+
+
+def _reference_oracle_pushes(argv: list[str], cell: str) -> bool:
+    args = _swarph_subcommand(argv)
+    if args[:2] != ["monitor", "start"]:
+        return False
+    parser = _build_parser()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            ns = parser.parse_args(["start", *args[2:]])
+    except SystemExit:
+        return False
+    return bool(ns.self_name) and ns.self_name == cell and any(
+        _is_push_sink(s) for s in (ns.deliver or ())
+    )
+
+
+def _differential_vectors() -> list[list[str]]:
+    vectors: list[list[str]] = []
+    # 1. Full duplicate --as matrix across sinks x deliver spellings x prefixes (24 vectors).
+    for prefix in (SWARPH_BIN, PYTHON_MODULE):
+        for sink in (TMUX_SINK, MUSE_SINK, CODEX_SINK):
+            for deliver in (["--deliver", sink], [f"--deliver={sink}"]):
+                for as_args in (["--as", "alpha", "--as=beta"], ["--as=beta", "--as", "alpha"]):
+                    vectors.append([*prefix, "monitor", "start", *as_args, *deliver])
+
+    # 2. Abbreviations (8 vectors).
+    for prefix in (SWARPH_BIN, PYTHON_MODULE):
+        vectors.extend([
+            [*prefix, "monitor", "start", "--as", "alpha", "--a", "beta", "--deliver", MUSE_SINK],
+            [*prefix, "monitor", "start", "--as", "alpha", "--a=beta", f"--deliver={CODEX_SINK}"],
+            [*prefix, "monitor", "start", "--a", "alpha", "--del", TMUX_SINK],
+            [*prefix, "monitor", "start", "--a=alpha", "--deli", MUSE_SINK],
+        ])
+
+    # 3. Triple --as, empty --as, bare/malformed flags, -- terminators (15 vectors).
+    vectors.extend([
+        [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--as", "beta", "--as", "alpha", "--deliver", MUSE_SINK],
+        [*PYTHON_MODULE, "monitor", "start", "--as=beta", "--as=alpha", "--as=beta", f"--deliver={CODEX_SINK}"],
+        [*SWARPH_BIN, "monitor", "start", "--", "--as", "alpha", "--deliver=muse:x"],
+        [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--deliver=muse:x", "--", "--as", "beta"],
+        [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--deliver=muse:x", "--"],
+        [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--as=", "--deliver=muse:x"],
+        [*PYTHON_MODULE, "monitor", "start", "--as", "alpha", "--as", "", "--deliver", "muse:x"],
+        [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--deliver=muse:x", "--as"],
+        [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--as", "--deliver=muse:x"],
+        [*SWARPH_BIN, "monitor", "start", "--deliver", "--as", "alpha"],
+        [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--deliver=muse:x", "--deliver"],
+        [*SWARPH_BIN, "monitor", "start", "--help"],
+        [*SWARPH_BIN, "monitor", "start", "-h"],
+        [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--deliver=muse:x", "--poll-s", "notanint"],
+        [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--deliver=muse:x", "--unknown-flag"],
+    ])
+
+    # 4. Positionals, state-dir with fake --as, empty/non-push sinks, wrong binaries/commands (18 vectors).
+    vectors.extend([
+        [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--deliver=muse:x", "positional"],
+        [*PYTHON_MODULE, "monitor", "start", "--as", "alpha", "--state-dir", "/scratch/path --as beta", "--deliver", MUSE_SINK],
+        [*PYTHON_MODULE, "monitor", "start", "--state-dir", "/scratch/path --as beta", "--deliver", MUSE_SINK],
+        [*PYTHON_MODULE, "monitor", "start", "--as", "alpha", "--state-dir", "", "--deliver", "muse:x"],
+        [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--deliver", "tmux:"],
+        [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--deliver=muse:"],
+        [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--deliver", "codex:"],
+        [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--deliver", "pull"],
+        [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--deliver=stdout"],
+        [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--deliver=none"],
+        [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--deliver", "inbox"],
+        [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--deliver", "tmux-notify:alpha:0"],
+        [*SWARPH_BIN, "monitor", "start", "--as", "beta", "--deliver", "pull", "--deliver", TMUX_SINK],
+        ["/usr/bin/python3", "-m", "swarph_cli.other", "monitor", "start", "--as", "alpha", "--deliver", MUSE_SINK],
+        ["/usr/local/bin/other", "monitor", "start", "--as", "alpha", "--deliver", MUSE_SINK],
+        ["logger", shlex.join([*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--deliver", MUSE_SINK])],
+        ["bash", "-c", shlex.join([*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--deliver", MUSE_SINK])],
+        [*SWARPH_BIN, "monitor", "status", "--as", "alpha"],
+    ])
+    return vectors
+
+
+def test_differential_corpus_agrees_with_monitor_parser_oracle(capsys):
+    vectors = _differential_vectors()
+    assert len(vectors) >= 63
+    disagreements = []
+    for idx, argv in enumerate(vectors):
+        for cell in ("alpha", "beta"):
+            got = _monitor_sink_pushes(argv, cell)
+            expected = _reference_oracle_pushes(argv, cell)
+            if got != expected:
+                disagreements.append((idx, cell, argv, got, expected))
+    assert disagreements == []
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
 
 
 def test_parser_system_exit_and_empty_nul_arg_edge_cases(tmp_path, capsys):
