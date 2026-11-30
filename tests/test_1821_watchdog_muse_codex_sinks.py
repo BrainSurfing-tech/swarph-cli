@@ -285,8 +285,6 @@ from swarph_cli.commands.monitor import _build_parser  # noqa: E402
 from swarph_cli.scripts import wake_watchdog  # noqa: E402
 from swarph_cli.scripts.wake_watchdog import (  # noqa: E402
     _FlattenedCmdline,
-    _format_no_proc_diagnostic,
-    _is_flattened_push_monitor_candidate,
     _is_push_sink,
     _monitor_sink_pushes,
     _process_cmdlines,
@@ -633,7 +631,7 @@ def test_proc_nul_argv_state_dir_with_fake_as_preserves_identity(
     assert out == ["beta"]
 
 
-def test_non_linux_flattened_ps_fallback_credits_no_monitor_and_logs_once(tmp_path, monkeypatch, capsys):
+def test_non_linux_flattened_ps_fallback_credits_no_monitor_silently(tmp_path, monkeypatch, capsys):
     missing_proc = tmp_path / "no-such-proc"
     flat_line = "swarph monitor start --as alpha --state-dir /scratch/path --as beta --deliver muse:x"
     monkeypatch.setattr(wake_watchdog, "_listing", lambda _argv: flat_line + "\n")
@@ -681,8 +679,7 @@ def test_non_linux_flattened_ps_fallback_credits_no_monitor_and_logs_once(tmp_pa
     assert wake_watchdog.main(["--dry-run"]) == 0
     captured = capsys.readouterr()
     assert captured.out.splitlines() == ["alpha", "beta"]
-    diag_lines = [line for line in captured.err.splitlines() if line.strip()]
-    assert diag_lines == [_format_no_proc_diagnostic(1)]
+    assert captured.err == ""
     assert build_calls == 0
     assert parse_calls == 0
 
@@ -737,7 +734,7 @@ def test_7215_single_flag_counterexample_no_proc_vs_genuine_proc(
     assert wake_watchdog.main(["--dry-run"]) == 0
     captured = capsys.readouterr()
     assert captured.out.splitlines() == ["alpha", "beta"]
-    assert captured.err.splitlines() == [_format_no_proc_diagnostic(1)]
+    assert captured.err == ""
 
     proc_root = tmp_path / "proc"
     _write_proc_cmdline(proc_root, 5001, argv)
@@ -894,7 +891,7 @@ def test_parse_count_once_per_monitor_candidate_across_scan_and_main(tmp_path, m
     assert wake_watchdog.main(["--dry-run"]) == 0
     captured = capsys.readouterr()
     assert len(captured.out.splitlines()) == 16
-    assert captured.err.splitlines() == [_format_no_proc_diagnostic(12)]
+    assert captured.err == ""
     assert build_calls == 0
     assert parse_calls == 0
 
@@ -1098,9 +1095,27 @@ def _configure_no_proc_main_env(tmp_path, monkeypatch, state_root, *, state_name
     return missing_proc
 
 
-def test_no_proc_without_push_monitor_candidates_prints_no_diagnostic(
+def test_no_proc_silent_with_zero_monitor_processes(
     tmp_path, monkeypatch, capsys,
 ):
+    counts = _spy_monitor_parser(monkeypatch)
+    state_root = _setup_state_inboxes(tmp_path, "alpha", "beta")
+    _configure_no_proc_main_env(tmp_path, monkeypatch, state_root, state_name="watchdog-empty.json")
+    monkeypatch.setenv("WAKE_WATCHDOG_ESCALATE", "other-peer")
+    monkeypatch.setattr(wake_watchdog, "_listing", lambda _argv: "")
+
+    assert wake_watchdog.main(["--dry-run"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert captured.out.splitlines() == ["alpha", "beta"]
+    assert counts == {"builds": 0, "parses": 0}
+
+    monkeypatch.setenv("WAKE_WATCHDOG_STATE", str(tmp_path / "watchdog-empty-live.json"))
+    assert wake_watchdog.main(["--as", "watcher", "--escalate", "other-peer"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert counts == {"builds": 0, "parses": 0}
+
     ps_lines = [
         "COMMAND",
         "/usr/bin/python3 -m http.server 8000",
@@ -1109,22 +1124,11 @@ def test_no_proc_without_push_monitor_candidates_prints_no_diagnostic(
         "swarph monitor status --as alpha",
         "swarph monitor start --as alpha --deliver pull",
         "swarph monitor start --as beta --deliver=stdout",
-        "swarph monitor start --as beta --deliver=tmux:",
-        "swarph monitor start --as beta --deliver muse:",
-        "swarph monitor start --as beta --deliver codex:",
-        "swarph monitor start --as beta -- --deliver muse:x",
-        "swarph monitor start --as beta --deliver",
         "bash -c swarph monitor start --as beta --deliver muse:x",
         "logger swarph monitor start --as beta --deliver tmux:a:0",
     ]
-    for line in ps_lines:
-        assert _is_flattened_push_monitor_candidate(line.split()) is False, line
-
-    counts = _spy_monitor_parser(monkeypatch)
-    state_root = _setup_state_inboxes(tmp_path, "alpha", "beta")
-    _configure_no_proc_main_env(tmp_path, monkeypatch, state_root, state_name="watchdog-dry.json")
-    monkeypatch.setenv("WAKE_WATCHDOG_ESCALATE", "other-peer")
     monkeypatch.setattr(wake_watchdog, "_listing", lambda _argv: "\n".join(ps_lines) + "\n")
+    monkeypatch.setenv("WAKE_WATCHDOG_STATE", str(tmp_path / "watchdog-dry.json"))
 
     assert wake_watchdog.main(["--dry-run"]) == 0
     captured = capsys.readouterr()
@@ -1149,17 +1153,8 @@ def test_no_proc_without_push_monitor_candidates_prints_no_diagnostic(
     assert "no escalation peer configured" in err_lines[0]
     assert counts == {"builds": 0, "parses": 0}
 
-    monkeypatch.setenv("WAKE_WATCHDOG_ESCALATE", "other-peer")
-    monkeypatch.setattr(wake_watchdog, "_listing", lambda _argv: "")
-    monkeypatch.setenv("WAKE_WATCHDOG_STATE", str(tmp_path / "watchdog-empty-ps.json"))
-    assert wake_watchdog.main(["--dry-run"]) == 0
-    captured = capsys.readouterr()
-    assert captured.err == ""
-    assert captured.out.splitlines() == ["alpha", "beta"]
-    assert counts == {"builds": 0, "parses": 0}
 
-
-def test_no_proc_with_one_or_two_push_monitor_candidates_prints_once_with_count(
+def test_no_proc_silent_with_one_monitor_process(
     tmp_path, monkeypatch, capsys,
 ):
     counts = _spy_monitor_parser(monkeypatch)
@@ -1167,22 +1162,37 @@ def test_no_proc_with_one_or_two_push_monitor_candidates_prints_once_with_count(
     _configure_no_proc_main_env(tmp_path, monkeypatch, state_root)
     monkeypatch.setenv("WAKE_WATCHDOG_ESCALATE", "other-peer")
 
-    one_candidate_lines = [
+    one_monitor_lines = [
         f"swarph monitor start --as alpha --deliver {TMUX_SINK}",
         f"swarph monitor start --as alpha --deliver={MUSE_SINK}",
         f"/usr/bin/python3 -m swarph_cli monitor start --as alpha --del {CODEX_SINK}",
         "swarph monitor start --as alpha --deliver tmux:a:0 --deliver muse:s1",
+        "swarph monitor start --as alpha --deliver -- --deliver=muse:fixture",
     ]
-    for idx, monitor_line in enumerate(one_candidate_lines):
-        assert _is_flattened_push_monitor_candidate(monitor_line.split()) is True, monitor_line
-        monkeypatch.setenv("WAKE_WATCHDOG_STATE", str(tmp_path / f"watchdog-one-{idx}.json"))
+    for idx, monitor_line in enumerate(one_monitor_lines):
         monkeypatch.setattr(wake_watchdog, "_listing", lambda _argv, line=monitor_line: line + "\n")
 
+        monkeypatch.setenv("WAKE_WATCHDOG_STATE", str(tmp_path / f"watchdog-one-dry-{idx}.json"))
         assert wake_watchdog.main(["--dry-run"]) == 0
         captured = capsys.readouterr()
-        assert captured.err.splitlines() == [_format_no_proc_diagnostic(1)]
+        assert captured.err == ""
         assert set(captured.out.splitlines()) == {"alpha", "beta", "waiter-cell"}
         assert counts == {"builds": 0, "parses": 0}
+
+        monkeypatch.setenv("WAKE_WATCHDOG_STATE", str(tmp_path / f"watchdog-one-live-{idx}.json"))
+        assert wake_watchdog.main(["--as", "watcher", "--escalate", "other-peer"]) == 0
+        captured = capsys.readouterr()
+        assert captured.err == ""
+        assert counts == {"builds": 0, "parses": 0}
+
+
+def test_no_proc_silent_with_two_monitor_processes(
+    tmp_path, monkeypatch, capsys,
+):
+    counts = _spy_monitor_parser(monkeypatch)
+    state_root = _setup_state_inboxes(tmp_path, "alpha", "beta", "waiter-cell")
+    _configure_no_proc_main_env(tmp_path, monkeypatch, state_root)
+    monkeypatch.setenv("WAKE_WATCHDOG_ESCALATE", "other-peer")
 
     ps_lines = [
         "COMMAND",
@@ -1193,17 +1203,28 @@ def test_no_proc_with_one_or_two_push_monitor_candidates_prints_once_with_count(
         "swarph mesh wait --once --as waiter-cell",
         f"bash -c swarph monitor start --as other --deliver {MUSE_SINK}",
     ]
-    monkeypatch.setenv("WAKE_WATCHDOG_STATE", str(tmp_path / "watchdog-two-dry.json"))
     monkeypatch.setattr(wake_watchdog, "_listing", lambda _argv: "\n".join(ps_lines) + "\n")
 
+    monkeypatch.setenv("WAKE_WATCHDOG_STATE", str(tmp_path / "watchdog-two-dry.json"))
     assert wake_watchdog.main(["--dry-run"]) == 0
     captured = capsys.readouterr()
-    assert captured.err.splitlines() == [_format_no_proc_diagnostic(2)]
+    assert captured.err == ""
     assert captured.out.splitlines() == ["alpha", "beta"]
     assert counts == {"builds": 0, "parses": 0}
 
-    monkeypatch.setenv("WAKE_WATCHDOG_STATE", str(tmp_path / "watchdog-two-live.json"))
+    monkeypatch.setenv("WAKE_WATCHDOG_STATE", str(tmp_path / "watchdog-two-live-esc.json"))
     assert wake_watchdog.main(["--as", "watcher", "--escalate", "other-peer"]) == 0
     captured = capsys.readouterr()
-    assert captured.err.splitlines() == [_format_no_proc_diagnostic(2)]
+    assert captured.err == ""
+    assert counts == {"builds": 0, "parses": 0}
+
+    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
+    monkeypatch.delenv("WAKE_WATCHDOG_ESCALATE", raising=False)
+    monkeypatch.delenv("SWARPH_ESCALATION_ALTERNATE", raising=False)
+    monkeypatch.setattr(escalation, "_SAID", set())
+    monkeypatch.setenv("WAKE_WATCHDOG_STATE", str(tmp_path / "watchdog-two-live-noesc.json"))
+    assert wake_watchdog.main(["--as", "watcher"]) == 0
+    err_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert len(err_lines) == 1
+    assert "no escalation peer configured" in err_lines[0]
     assert counts == {"builds": 0, "parses": 0}
