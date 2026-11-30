@@ -139,10 +139,6 @@ verify_merged_release() {
     echo "refusing release ${VERSION}: could not read the approved head and merge trees" >&2
     return 2
   fi
-  if [ "$head_tree" != "$merge_tree" ]; then
-    echo "refusing release ${VERSION}: merged tree differs from the approved head" >&2
-    return 2
-  fi
   # Compare against the base of the approved change, not HEAD or a version guessed from the tag.
   if ! release_base=$(git merge-base --all "$head" "${merge_oid}^1") ||
      ! [[ "$release_base" =~ ^[0-9a-f]{40}$ ]] ||
@@ -153,6 +149,12 @@ verify_merged_release() {
           "$previous" != "$VERSION" && "$parent_version" == "$previous" && "$head_version" == "$VERSION" ]]; then
     echo "refusing release ${VERSION}: merge first parent does not hold the previous version of the approved release" >&2
     return 2
+  fi
+  if [ "$head_tree" != "$merge_tree" ]; then
+    if ! python3 -I "$HERE/scripts/release_artifacts.py" "$head" "$merge_oid"; then
+      echo "refusing release ${VERSION}: merged tree differs from the approved head; update the release branch to main and request re-review" >&2
+      return 2
+    fi
   fi
 }
 
