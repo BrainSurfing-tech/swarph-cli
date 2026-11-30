@@ -70,6 +70,7 @@ def release_fixture(tmp_path, scenario):
     units.write_text("swarph-monitor@fixture.service\n")
     env.update(PATH=f"{bindir}:{os.environ['PATH']}", RELEASE_INSTALL_EPOCH="1",
                RELEASE_UNITS_FILE=str(units), RELEASE_VERIFY_CMD="true", RELEASE_PYPI_SLEEP="0",
+               RELEASE_HELPER=str(tmp_path / "absent-release-helper"),
                RELEASE_PIP_SLEEP="0", LOG=str(log), BARE=str(bare), HEAD=head, MERGE=merge,
                SCENARIO=scenario)
     metadata = {"number": 7, "state": "MERGED", "headRefOid": head,
