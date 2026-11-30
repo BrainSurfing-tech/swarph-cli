@@ -267,7 +267,11 @@ install_release() {
 restart_importers() {
   local install_epoch="$1"
   local unit pid
-  local helper=/usr/local/sbin/swarph-release
+  local helper="${RELEASE_HELPER:-/usr/local/sbin/swarph-release}"
+  if [[ "$helper" != /* ]]; then
+    echo "release: RELEASE_HELPER must be an absolute path" >&2
+    return 2
+  fi
   local units=()
   # bash 3.2 (macOS) has no mapfile. One name per line, one restart per name.
   if [ -n "${RELEASE_UNITS_FILE:-}" ]; then

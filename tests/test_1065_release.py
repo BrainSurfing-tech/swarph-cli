@@ -51,6 +51,7 @@ def local_release_environment(tmp_path, monkeypatch):
         monkeypatch.setenv(f"GIT_{role}_EMAIL", "release-fixture@example.invalid")
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     monkeypatch.setenv("RELEASE_REMOTE", (tmp_path / "unused.git").as_uri())
+    monkeypatch.setenv("RELEASE_HELPER", str(tmp_path / "absent-release-helper"))
 
 
 def test_release_fixtures_are_local_and_have_explicit_git_identity():

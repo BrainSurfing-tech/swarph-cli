@@ -82,6 +82,7 @@ def test_release_sh_removes_scratch_on_error_under_set_e(tmp_path: Path) -> None
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_ALLOW_PROTOCOL"] = "file"
     env["RELEASE_REMOTE"] = (tmp_path / "nonexistent-bare-repo.git").as_uri()
+    env["RELEASE_HELPER"] = str(tmp_path / "absent-release-helper")
 
     res = subprocess.run(
         ["bash", str(RELEASE_SH), "9.9.9"],

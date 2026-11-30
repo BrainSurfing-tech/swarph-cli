@@ -209,13 +209,9 @@ def test_launcher_uses_only_fixed_root_copy_in_isolated_python(monkeypatch, caps
 
 @pytest.mark.parametrize("installed", [False, True])
 def test_release_helper_selection_only_uses_legacy_when_absent(tmp_path, installed):
-    here = tmp_path / "checkout"
-    here.mkdir()
-    launcher = here / "release.sh"
     helper = tmp_path / "frozen-helper"
     if installed:
         helper.touch()
-    launcher.write_text((ROOT / "release.sh").read_text().replace("/usr/local/sbin/swarph-release", str(helper)))
     binds = tmp_path / "bin"
     binds.mkdir()
     log = tmp_path / "sudo.log"
@@ -228,9 +224,9 @@ def test_release_helper_selection_only_uses_legacy_when_absent(tmp_path, install
     unit_file = tmp_path / "units"
     unit_file.write_text(f"{UNIT}\n")
     result = subprocess.run(
-        ["bash", str(launcher), "--restart-only", FIXTURE_VERSION], capture_output=True, text=True,
+        ["bash", str(ROOT / "release.sh"), "--restart-only", FIXTURE_VERSION], capture_output=True, text=True,
         env={"PATH": f"{binds}:/usr/bin:/bin", "RELEASE_INSTALL_EPOCH": "123.456",
-             "RELEASE_UNITS_FILE": str(unit_file)},
+             "RELEASE_UNITS_FILE": str(unit_file), "RELEASE_HELPER": str(helper)},
     )
     assert result.returncode == 0, result.stderr
     if installed:
@@ -238,5 +234,16 @@ def test_release_helper_selection_only_uses_legacy_when_absent(tmp_path, install
                                                  f"-n {helper} verify {UNIT} {FIXTURE_VERSION} 123.456"]
     else:
         assert log.read_text().splitlines() == [f"-n systemctl restart {UNIT}",
-                                                 f"-n python3 {here}/scripts/release_check.py verify --pid 52 "
+                                                 f"-n python3 {ROOT}/scripts/release_check.py verify --pid 52 "
                                                  f"--expected {FIXTURE_VERSION} --install-epoch 123.456"]
+
+
+def test_release_rejects_a_relative_helper_before_restarting(tmp_path):
+    result = subprocess.run(
+        ["bash", str(ROOT / "release.sh"), "--restart-only", FIXTURE_VERSION],
+        env={"PATH": "/usr/bin:/bin", "RELEASE_INSTALL_EPOCH": "123.456",
+             "RELEASE_UNITS_FILE": str(tmp_path / "absent-units"), "RELEASE_HELPER": "relative-helper"},
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 2
+    assert "RELEASE_HELPER must be an absolute path" in result.stderr
