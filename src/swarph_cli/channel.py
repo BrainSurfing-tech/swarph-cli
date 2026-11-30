@@ -236,9 +236,9 @@ def format_channel_health(row: dict) -> str:
 
 
 def _load_cursor(path: Path) -> dict | None:
-    if not path.is_file():
-        return None
     try:
+        if not path.is_file():
+            return None
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None

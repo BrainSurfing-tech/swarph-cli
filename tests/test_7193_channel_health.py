@@ -181,6 +181,28 @@ def test_watchdog_does_not_treat_deaf_process_as_working(tmp_path, capsys):
     assert not wd.scan({"test": str(inbox)}, [], rec, now, proc_root=tmp_path / "no-proc")
 
 
+def test_unreadable_health_file_does_not_abort_watchdog_or_status(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    from swarph_cli.main import main
+    from swarph_cli.scripts import wake_watchdog as wd
+
+    inbox = tmp_path / "test" / "mesh-sidecar" / "inbox.log"
+    is_file = Path.is_file
+
+    def denied(path):
+        if path.name == "channel_heartbeat.json":
+            raise PermissionError("fixture permission denied")
+        return is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", denied)
+    state = {}
+    assert wd.scan({"test": str(inbox)}, [], state, now=10) == []
+    assert state["test"]["missing_since"] == 10
+    main(["monitor", "status", "--as", "test", "--state-dir", str(inbox.parent)])
+    assert "WARN — no fresh channel heartbeat" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("first_result", [200, 429, 0])
 def test_sidecar_owns_deaf_alert_and_dedupes_across_restarts(tmp_path, monkeypatch,
                                                           capsys, first_result):

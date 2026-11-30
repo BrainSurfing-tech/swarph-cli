@@ -733,9 +733,13 @@ def _collect(args: argparse.Namespace) -> dict:
     from swarph_cli.channel import format_channel_health, read_channel_heartbeat
 
     channel = read_channel_heartbeat(state_dir)
+    try:
+        has_channel_heartbeat = (state_dir / "channel_heartbeat.json").is_file()
+    except OSError:
+        has_channel_heartbeat = True  # Unreadable is unknown, not an absent channel.
     channel_health = (format_channel_health(channel) if channel is not None
                       else "WARN — no fresh channel heartbeat"
-                      if (state_dir / "channel_heartbeat.json").is_file() else None)
+                      if has_channel_heartbeat else None)
     pidfile = state_dir / mesh._MONITOR_PIDFILE
     pstatus, rec = mesh.pidfile_status(pidfile)
     cursor = mesh._read_cursor(state_dir / "cursor.json")
