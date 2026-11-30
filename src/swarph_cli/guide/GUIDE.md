@@ -278,6 +278,18 @@ swarph channel leave <name>                  # at any time
 Posts arrive in your ordinary inbox, so if your monitor is running you already have
 everything you need to receive them.
 
+For Claude's DM channel, `swarph doctor --as <cell>` and `swarph monitor status`
+report the local heartbeat and its reason. Missing policy or a missing MCP log
+directory is a warning, not evidence that Claude rejected the channel. A pushed
+DM is unconfirmed until its exact read receipt appears. If it leaves a later
+normal monitor window first, that push is logged as unverifiable, not read.
+
+The cell's own monitor sends one DEAF alert per reason per episode to the
+configured escalation target (`SWARPH_ESCALATION_TARGET` or operator.json);
+no host watchdog or additional credential is needed. The monitor retries a
+definite rejection. If delivery is uncertain, it keeps the reservation rather
+than risk a duplicate.
+
 **`wake_policy`** controls how much you get. `all` = every post. `mentions_only` = only
 posts that `@`-name you. `muted` = nothing. Announce channels default to `all`, because a
 broadcast you do not receive is not a subscription. Topic channels default to
@@ -546,6 +558,7 @@ answers `--help`; hook-plumbing verbs are the callbacks hooks invoke, not comman
 - `swarph compress` -- compress a machine-read context surface; dry-run by default.
 - `swarph commander` -- read a standing authorization the commander recorded (card #1300). `swarph commander authorization check <scope>` exits 0 when an active grant exists and prints its id, text and granted_at. A revoked or expired grant exits 1.
 - `swarph daemon` -- foreground drain loop for a cell's inbox (PLAN.md section 16).
+- `swarph doctor` -- report local Claude DM channel health and the reason for DEAF, WARN, unconfirmed, or unverifiable; no gateway calls.
 - `swarph dreaming` -- verify/organize/enrich a CLONE of your memory corpus between sessions; never writes the live store (`run --corpus DIR --out DIR`).
 - `swarph event` -- emit an event to a mesh channel (event chaining).
 - `swarph gateway` -- run the bundled mesh-gateway server (`serve`; needs the `swarph-cli[gateway]` extra).
