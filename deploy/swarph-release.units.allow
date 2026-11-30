@@ -1,0 +1,6 @@
+# Review the exact system unit and numeric runtime UID on this host before installing.
+swarph-monitor.service 1000
+swarph-monitor-gemini-researcher.service 1000
+swarph-monitor@gpt-ops.service 1000
+swarph-monitor@opencode.service 1000
+swarph-proxy@opencode.service 1000
