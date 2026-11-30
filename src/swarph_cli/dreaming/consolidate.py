@@ -90,11 +90,19 @@ def state_path(args, corpus):
 
 def execute(args):
     try:
-        if args.action == "propose" and args.harness not in {"claude", "codex"}:
-            raise Refused("only isolated claude/codex transports are supported; muse/opencode deferred")
+        from swarph_cli.dreaming import hipposeek
+        is_hippo = args.action == "propose" and args.harness == "deepseek"
+        if args.action == "propose" and args.harness not in {"claude", "codex", "deepseek"}:
+            raise Refused("only isolated claude/codex or policy-bound DeepSeek transports are supported")
+        if args.action == "propose" and not is_hippo and any((
+                args.hipposeek_policy, args.pair_decisions, args.allow_deepseek_egress)):
+            raise Refused("HippoSeek options require the DeepSeek proposal harness")
         corpus = Path(args.corpus).resolve()
-        state = state_path(args, corpus)
         with store.corpus_lock(corpus):
+            policy = hipposeek.load_policy(args, corpus) if is_hippo else None
+            owner_record = hipposeek.check_owner(args.cell, corpus, policy)
+            state = state_path(args, corpus)
+            hipposeek.bind_state(args.cell, corpus, state, owner_record, policy)
             if args.action == "recall-score":
                 print(json.dumps(measure.score(args, state)))
                 return 0
@@ -121,6 +129,8 @@ def execute(args):
                 notify(args, report)
                 print(json.dumps(report))
                 return 0
+            if is_hippo:
+                return hipposeek.propose(args, corpus, out, state, policy, notify)
             return propose(args, corpus, out, state)
     except Refused as exc:
         print(f"dreaming: refused: {exc}", file=sys.stderr)
