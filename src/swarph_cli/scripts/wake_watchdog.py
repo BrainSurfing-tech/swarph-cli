@@ -425,7 +425,7 @@ def _monitor_sink_pushes(parts: list[str], cell: str) -> bool:
     prompt, a log line) is not the monitor -- it must BE swarph running the
     monitor for this cell with a `tmux:`, `muse:`, or `codex:` deliver sink.
 
-    `swarph monitor start` uses standard argparse `store` semantics for `--as`,
+    The `monitor` CLI uses standard argparse `store` semantics for `--as`,
     so the last `--as` occurrence before `--` is the effective cell identity.
     """
     args = _swarph_subcommand(parts)
