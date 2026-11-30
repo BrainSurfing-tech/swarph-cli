@@ -55,40 +55,71 @@ def _registry_settings(machine: bool) -> str | None:
     return value
 
 
-def managed_channel_warning(platform: str, path: Path | None = None) -> str | None:
-    """Check the named local policy sources, not remote/MDM policy.
+def _managed_channel_health(platform: str, path: Path | None = None) -> tuple[str, str] | None:
+    """Check local policy only; merge the two channel keys in file order.
 
-    https://code.claude.com/docs/en/managed-settings#where-each-mechanism-stores-the-policy
+    https://code.claude.com/docs/en/managed-settings#split-a-file-based-policy-across-teams
     """
     if platform not in _MANAGED_PATHS:
-        return "managed Claude Code policy location unknown"
+        return "WARN", "managed Claude Code policy location unknown"
     path = path or Path(_MANAGED_PATHS[platform])
     try:
         raw = _registry_settings(machine=True) if platform == "win32" else None
-        if raw is None:
-            if path.is_symlink() or (path.exists() and not path.is_file()):
-                return "managed Claude Code settings is not a regular file"
+        documents = []
+        if raw is not None:
+            documents.append(raw)  # HKLM outranks the file-based source.
+        else:
+            dropins = path.with_name("managed-settings.d")
+            if path.is_symlink() or dropins.is_symlink() or (path.exists() and not path.is_file()):
+                raise ValueError("not a regular settings source")
             try:
-                raw = path.read_text(encoding="utf-8-sig")
+                documents.append(path.read_text(encoding="utf-8-sig"))
             except FileNotFoundError:
-                if platform == "win32" and not path.with_name("managed-settings.d").exists():
-                    raw = _registry_settings(machine=False)
-        if raw is None:
-            return "managed Claude Code settings missing; channel allowlist not confirmed"
-        policy = json.loads(raw)
-        if not isinstance(policy, dict):
-            raise ValueError("settings must be an object")
+                pass
+            try:
+                files = sorted(dropins.iterdir())
+            except FileNotFoundError:
+                files = []
+            for entry in files:
+                if entry.name.startswith(".") or entry.suffix != ".json":
+                    continue
+                if entry.is_symlink():
+                    raise ValueError("not a regular settings source")
+                if entry.is_file():
+                    documents.append(entry.read_text(encoding="utf-8-sig"))
+            if not documents and platform == "win32":
+                raw = _registry_settings(machine=False)
+                if raw is not None:
+                    documents.append(raw)
+        if not documents:
+            return "WARN", "managed Claude Code settings missing; channel allowlist not confirmed"
+        policy = {}
+        for document in documents:
+            fragment = json.loads(document)
+            if not isinstance(fragment, dict):
+                raise ValueError("settings must be an object")
+            if "channelsEnabled" in fragment:
+                policy["channelsEnabled"] = fragment["channelsEnabled"]
+            if "allowedChannelPlugins" in fragment:
+                old = policy.get("allowedChannelPlugins")
+                new = fragment["allowedChannelPlugins"]
+                policy["allowedChannelPlugins"] = old + new if isinstance(old, list) and isinstance(new, list) else new
     except (OSError, ValueError):
-        return "managed Claude Code settings unreadable or malformed"
+        return "WARN", "managed Claude Code settings unreadable or malformed"
     if policy.get("channelsEnabled") is not True:
-        return "managed Claude Code channelsEnabled is not true"
+        return "DEAF", "managed Claude Code channelsEnabled is not true"
     plugins = policy.get("allowedChannelPlugins")
     if not isinstance(plugins, list) or not any(
         isinstance(p, dict) and p.get("plugin") == p.get("marketplace") == "swarph"
         for p in plugins
     ):
-        return "managed Claude Code allowedChannelPlugins is missing swarph@swarph"
+        return "DEAF", "managed Claude Code allowedChannelPlugins is missing swarph@swarph"
     return None
+
+
+def managed_channel_warning(platform: str, path: Path | None = None) -> str | None:
+    diagnosis = _managed_channel_health(platform, path)
+    return diagnosis[1] if diagnosis else None
 
 
 def _claude_log_dir(project: Path) -> Path:
@@ -124,10 +155,14 @@ def _local_health_check():
     log_dir = _claude_log_dir(Path.cwd())
     started = time.time()
 
-    def probe() -> str | None:
+    def probe() -> tuple[str, str] | None:
         if claude_channel_skipped(log_dir, since=started - 5):
-            return "Claude Code skipped swarph@swarph: not on the approved channels allowlist"
-        return managed_channel_warning(sys.platform)
+            return "DEAF", "Claude Code skipped swarph@swarph: not on the approved channels allowlist"
+        policy = _managed_channel_health(sys.platform)
+        if not log_dir.is_dir():
+            return (policy[0], f"{policy[1]}; Claude MCP log not found") if policy else (
+                "WARN", "Claude MCP log not found")
+        return policy
 
     return probe
 
@@ -172,12 +207,40 @@ def sidecar_of(cell: str) -> Path:
     return state_root() / cell / "mesh-sidecar"
 
 
+def read_channel_heartbeat(side: Path, now: float | None = None) -> dict | None:
+    row = _load_cursor(side / "channel_heartbeat.json")
+    try:
+        age = (time.time() if now is None else now) - float((row or {}).get("ts"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return row if 0 <= age < 3 * HEARTBEAT_S else None
+
+
+def channel_reason(value, default: str) -> str:
+    if not isinstance(value, str):
+        return default
+    return "".join(ch for ch in value[:512] if ch.isprintable()).strip() or default
+
+
+def format_channel_health(row: dict) -> str:
+    status = row.get("status")
+    if status not in ("DEAF", "WARN", "unconfirmed", "unverifiable", "confirmed", "STALLED"):
+        return "WARN — channel heartbeat has no health assessment"
+    result = f"{status} — {channel_reason(row.get('reason'), 'no reason recorded')}"
+    if status == "confirmed":
+        return "confirmed"
+    delivery = row.get("delivery_status")
+    if delivery in ("unconfirmed", "unverifiable"):
+        result += f"; {delivery} — {channel_reason(row.get('delivery_reason'), 'read receipt not observed')}"
+    return result
+
+
 def _load_cursor(path: Path) -> dict | None:
     if not path.is_file():
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -383,25 +446,66 @@ class Channel:
         self.cursor_path.parent.mkdir(parents=True, exist_ok=True)
         self.cursor_path.write_text(json.dumps(self.cursor), encoding="utf-8")
 
-    def _heartbeat(self, now: float, newest) -> None:
-        pending = (self.cursor or {}).get("pending_read_ids")
+    def _delivery_health(self, now: float) -> tuple[str, str | None]:
+        cursor = self.cursor or {}
+        pending = cursor.get("pending_read_ids")
+        lost = cursor.get("unverifiable_read_id")
         if isinstance(pending, list) and pending:
             drain = _load_cursor(self.inbox.with_name("drain_heartbeat.json")) or {}
             read = drain.get("read_dm_ids")
-            if isinstance(read, list):
-                read_ids = {i for i in read if type(i) is int}
-                unread = [i for i in pending if type(i) is not int or i not in read_ids]
-                if unread != pending:
-                    self.cursor["pending_read_ids"] = pending = unread
-                    self._save()
-        status = "confirmed" if pending == [] else "unconfirmed"
+            read_ids = {i for i in read if type(i) is int} if isinstance(read, list) else set()
+            window, window_at = drain.get("dm_window_ids"), drain.get("dm_window_at")
+            window_ids = ({i for i in window if type(i) is int}
+                          if isinstance(window, list) and all(type(i) is int for i in window)
+                          and type(window_at) in (int, float) and window_at <= now else None)
+            old_since = cursor.get("pending_read_since")
+            old_since = old_since if isinstance(old_since, dict) else {}
+            since, unread, expired, acked = {}, [], [], []
+            for msg_id in pending:
+                if type(msg_id) is not int:
+                    continue
+                if msg_id in read_ids:
+                    acked.append(msg_id)
+                    continue
+                pushed_at = old_since.get(str(msg_id), now)
+                if type(pushed_at) not in (int, float):
+                    pushed_at = now
+                # The normal snapshot must have been observed AFTER this push.
+                if window_ids is not None and window_at > pushed_at and msg_id not in window_ids:
+                    expired.append(msg_id)
+                else:
+                    unread.append(msg_id)
+                    since[str(msg_id)] = pushed_at
+            if expired:
+                lost = max(expired + ([lost] if type(lost) is int else []))
+                cursor["unverifiable_read_id"] = lost
+                for msg_id in expired:
+                    print(f"swarph channel unverifiable: DM #{msg_id} left the drain window without a read receipt",
+                          file=sys.stderr)
+            elif type(lost) is int and any(msg_id > lost for msg_id in acked):
+                cursor.pop("unverifiable_read_id")
+                lost = None
+            if unread != pending or since != old_since:
+                cursor.update(pending_read_ids=unread, pending_read_since=since)
+                self._save()
+                pending = unread
+        if pending != []:
+            return "unconfirmed", "waiting for matching DM read receipts"
+        if type(lost) is int:
+            return "unverifiable", f"DM #{lost} left the drain window without a read receipt"
+        return "confirmed", None
+
+    def _heartbeat(self, now: float, newest) -> None:
+        status, reason = self._delivery_health(now)
         due = now - self.last_heartbeat >= HEARTBEAT_S or not self.heartbeat_path.is_file()
         if not due and status == self.last_delivery_status:
             return
         if due and self.health:
             warning = self.health()
+            if isinstance(warning, str):
+                warning = ("DEAF", warning)
             if warning and warning != self.health_warning:
-                print(f"swarph channel DEAF: {warning}", file=sys.stderr)
+                print(f"swarph channel {warning[0]}: {warning[1]}", file=sys.stderr)
             self.health_warning = warning
         payload = {
             "pid": os.getpid(),
@@ -410,10 +514,14 @@ class Channel:
             "inbox_newest_id": newest,
             "status": status,
         }
+        if reason:
+            payload["reason"] = reason
         if self.stall_since is not None and now - self.stall_since > STALL_S:
             payload["status"] = "STALLED"
         if self.health_warning:
-            payload.update(status="DEAF", reason=self.health_warning)
+            payload.update(status=self.health_warning[0], reason=self.health_warning[1])
+            if reason:
+                payload.update(delivery_status=status, delivery_reason=reason)
         self.heartbeat_path.parent.mkdir(parents=True, exist_ok=True)
         self.heartbeat_path.write_text(json.dumps(payload), encoding="utf-8")
         self.last_delivery_status = status

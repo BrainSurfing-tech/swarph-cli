@@ -174,6 +174,13 @@ def _channel_alive(inbox: str, now: float | None = None, *,
         return False
     if (time.time() if now is None else now) - ts >= 180:
         return False
+    if payload.get("status") == "DEAF":
+        from swarph_cli.channel import channel_reason
+
+        who = cell or Path(inbox).parent.parent.name
+        reason = channel_reason(payload.get("reason"), "channel refused")
+        print(f"wake_watchdog: {who} channel DEAF — {reason}", file=sys.stderr)
+        return False
     root = _resolve_proc_root(proc_root)
     if not _parent_readable(root):
         return _pid_alive_host(pid)
@@ -824,8 +831,14 @@ def scan(cells: dict[str, str],
     alert = []
     timers = list(timers)
     snapshot = cmdlines if isinstance(cmdlines, _ProcessSnapshot) else _snapshot_cmdlines(cmdlines)
+    from swarph_cli.channel import read_channel_heartbeat
+
     for name, inbox in cells.items():
         rec = _cell_rec(state, name)
+        # The cell's monitor owns DEAF alerts, including off-host cells.
+        # A client policy rejection must not open the generic outage workflow.
+        if (read_channel_heartbeat(Path(inbox).parent, now) or {}).get("status") == "DEAF":
+            continue
         if (_watching(inbox, snapshot, cell=name, proc_root=proc_root)
                 or _timer_watched(name, timers)
                 or _cron_watched(name, crontab)):

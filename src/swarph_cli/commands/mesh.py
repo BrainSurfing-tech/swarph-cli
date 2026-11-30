@@ -4271,6 +4271,58 @@ def _send_delivery_failure_alert(
     return False
 
 
+def _alert_channel_deaf(state: MonitorState) -> None:
+    """Alert from the monitor that already polls as this cell, even off-host."""
+    from swarph_cli.channel import channel_reason, read_channel_heartbeat
+    from swarph_cli import escalation
+
+    health = read_channel_heartbeat(state.state_dir)
+    if not health or not health.get("status"):
+        return  # A missing, stale or torn heartbeat isn't recovery.
+    path = state.state_dir / "channel_deaf_alert.json"
+    if health["status"] != "DEAF":
+        path.unlink(missing_ok=True)
+        return
+    target = escalation.target()
+    if not target:
+        escalation.say_none("swarph-monitor", "channel DEAF alert target")
+        return
+    if target == state.self_name:
+        target = escalation.alternate()
+        if not target or target == state.self_name:
+            escalation.say_none("swarph-monitor", "channel DEAF alert alternate",
+                                escalation.ENV_ALTERNATE, escalation.KEY_ALTERNATE)
+            return
+    reason = channel_reason(health.get("reason"), "channel rejected")
+    try:
+        alerts = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        alerts = {}
+    if not isinstance(alerts, dict):
+        raise ValueError("invalid channel DEAF alert state")
+    if reason in alerts:
+        return
+    # Reserve before POST: a lost response must not send a second DM.
+    alerts[reason] = True
+    _write_cursor_atomic(path, alerts)
+    try:
+        status, _ = _post_json(f"{state.gateway}/messages", {
+            "from_node": state.self_name, "to_node": target, "kind": "fyi",
+            "content": f"channel DEAF on {state.self_name}: {reason}",
+        }, state.token)
+    except (OSError, ValueError, RuntimeError):
+        status = 0
+    if 200 <= status < 300:
+        return
+    if status in (400, 401, 403, 404, 413, 422, 429):
+        alerts.pop(reason)
+        _write_cursor_atomic(path, alerts)
+        action = "rejected; will retry"
+    else:
+        action = "delivery uncertain; will not retry a possibly delivered alert"
+    print(f"{state.log_prefix} channel DEAF alert {action} (HTTP {status})", file=sys.stderr)
+
+
 def _record_delivery_success(led: dict, now: float) -> None:
     led["last_delivery_at"] = now
     led["consecutive_failures"] = 0
@@ -4831,6 +4883,7 @@ def _monitor_iteration(state: MonitorState, *, poll_channels: bool = True) -> No
     # Card #1635 (D2): no window this poll -- never feed [] to the
     # pull sink (its all-read branch jumps the ledger to the cursor).
     window = None if blocked_no_window else body.get("messages", [])
+    window_at = time.time()
     messages = [
         m
         for m in (window or [])
@@ -4909,14 +4962,23 @@ def _monitor_iteration(state: MonitorState, *, poll_channels: bool = True) -> No
     # separates "the writer hung" from "the writer never had this feature".
     # Both present as a frozen file, and during any rollout the second is the
     # COMMON case -- see _classify_drain_failure's `writer_lacks_heartbeat`.
+    own_dms = [m for m in (window or []) if m.get("to_node") == state.self_name
+               and not m.get("channel") and type(m.get("id")) is int]
     _write_cursor_atomic(state.heartbeat_path, {
         "ts": time.time(), "iterations": state.iterations, "pid": os.getpid(),
         # Exact receipts from this cell's bounded window; a high-water cursor
         # or a row missing from the window is not evidence of read.
-        "read_dm_ids": [m["id"] for m in (window or [])
-                        if m.get("to_node") == state.self_name and m.get("read_at")
-                        and not m.get("channel") and type(m.get("id")) is int],
+        "read_dm_ids": [m["id"] for m in own_dms if m.get("read_at")],
+        # A capped/unread-only window cannot prove a pushed DM left the normal window.
+        **({"dm_window_ids": [m["id"] for m in own_dms], "dm_window_at": window_at}
+           if status == 200 and isinstance(body.get("messages"), list)
+           and not (blocked_no_window or via_unread_probe or via_blocked_search) else {}),
     })
+    try:
+        _alert_channel_deaf(state)
+    except (OSError, ValueError) as exc:
+        print(f"{state.log_prefix} channel DEAF alert state unavailable: {type(exc).__name__}",
+              file=sys.stderr)
 
     # Card #513: detect a SECOND live session under this identity and raise ONE
     # alarm row. Per-cell, IN the monitor (not the send path). It NEVER kills

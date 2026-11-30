@@ -730,6 +730,12 @@ def _collect(args: argparse.Namespace) -> dict:
     path (and the network) is dead. `status` is at most one poll stale.
     """
     self_name, state_dir = _resolve(args)
+    from swarph_cli.channel import format_channel_health, read_channel_heartbeat
+
+    channel = read_channel_heartbeat(state_dir)
+    channel_health = (format_channel_health(channel) if channel is not None
+                      else "WARN — no fresh channel heartbeat"
+                      if (state_dir / "channel_heartbeat.json").is_file() else None)
     pidfile = state_dir / mesh._MONITOR_PIDFILE
     pstatus, rec = mesh.pidfile_status(pidfile)
     cursor = mesh._read_cursor(state_dir / "cursor.json")
@@ -772,6 +778,7 @@ def _collect(args: argparse.Namespace) -> dict:
     return {
         "self": self_name,
         "state_dir": str(state_dir),
+        **({"channel_health": channel_health} if channel_health else {}),
         "running": pstatus == "live_ours",
         "pidfile_status": pstatus,
         "pid": (rec or {}).get("pid"),
@@ -826,8 +833,12 @@ def _cmd_status(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(info, indent=2, sort_keys=True))
     elif args.brief:
+        if info.get("channel_health") not in (None, "confirmed"):
+            print(f"channel {info['self']}: {info['channel_health']}")
         _print_brief(info, pending)
     else:
+        if info.get("channel_health"):
+            print(f"channel {info['self']}: {info['channel_health']}")
         _print_status(info, pending)
 
     if not info["running"]:
@@ -835,6 +846,20 @@ def _cmd_status(args: argparse.Namespace) -> int:
     if not info["unread_reportable"]:
         return 0
     return 1 if pending else 0
+
+
+def run_doctor(argv: list[str]) -> int:
+    """Report local Claude DM channel health without a gateway call."""
+    from swarph_cli.channel import format_channel_health, read_channel_heartbeat
+
+    parser = argparse.ArgumentParser(prog="swarph doctor", description=run_doctor.__doc__)
+    parser.add_argument("--as", dest="self_name")
+    parser.add_argument("--state-dir")
+    cell, state_dir = _resolve(parser.parse_args(argv))
+    row = read_channel_heartbeat(state_dir)
+    result = format_channel_health(row) if row is not None else "WARN — no fresh channel heartbeat"
+    print(f"channel {cell}: {result}")
+    return 0 if result == "confirmed" else 1
 
 
 def _print_brief(info: dict, pending: int) -> None:
