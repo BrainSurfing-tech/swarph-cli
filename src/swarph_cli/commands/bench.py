@@ -19,6 +19,7 @@ import argparse
 import json
 import shutil
 import sys
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Optional
 
@@ -34,7 +35,7 @@ from swarph_cli.bench.backends import (
     HttpBackend,
 )
 from swarph_cli.bench.pack import PackError, load_pack, slugify_theme, validate_schema
-from swarph_cli.bench.providers import RegistryError, load_registry, registry_path
+from swarph_cli.bench.providers import load_registry, registry_path
 from swarph_cli.bench.runner import ModelSpec, parse_models, preflight, run_pack
 from swarph_cli.bench.validate import validate_pack
 from swarph_cli.commands._display import sanitize_terminal as _s
@@ -145,6 +146,12 @@ def _format_run_table(result: dict) -> str:
                     f"sep={p['separation']} "
                     f"ci=[{ci.get('lo')}, {ci.get('hi')}]"
                 )
+    if admission := result.get("admission"):
+        lines.append(f"Admission: {admission['attempts']} attempts; "
+                     f"{admission['accounted_metered_tokens']} metered tokens, "
+                     f"${admission['accounted_usd']:.8f} accounted (incl. retained reserves)")
+        if admission.get("subscription_note"):
+            lines.append(admission["subscription_note"])
     return "\n".join(lines)
 
 
@@ -169,6 +176,16 @@ def _format_prices(rows: dict[str, tuple[float, float]]) -> str:
 
 # ── parser ─────────────────────────────────────────────────────────────────
 
+def _usd(value: str) -> Decimal:
+    try:
+        amount = Decimal(value)
+    except InvalidOperation:
+        amount = Decimal("NaN")
+    if not amount.is_finite() or amount < 0:
+        raise argparse.ArgumentTypeError("expected a finite, non-negative dollar amount")
+    return amount
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="swarph bench", description="Deterministic LLM benchmark-pack runner.")
     sub = p.add_subparsers(dest="command", required=True)
@@ -178,12 +195,19 @@ def _build_parser() -> argparse.ArgumentParser:
     r.add_argument("--pack", required=True, help="path to a pack JSON file")
     r.add_argument("--report", choices=["json", "table"], default="table")
     r.add_argument("--providers", default=None, help="TOML provider registry (env-var names only)")
-    r.add_argument("--max-usd", type=float, default=None, help="stop dispatching at this run-wide spend")
-    r.add_argument("--max-usd-per-arm", type=float, default=None)
+    r.add_argument("--max-usd", type=_usd, default=None, help="hard run-wide metered spend ceiling")
+    r.add_argument("--max-usd-per-arm", type=_usd, default=None, help="hard metered ceiling per arm")
+    r.add_argument("--max-tokens", type=int, default=None, help="hard run-wide metered token ceiling")
+    r.add_argument("--max-calls", type=int, default=None,
+                   help="hard run-wide ceiling on wire attempts and subscription CLI launches")
+    r.add_argument("--max-codex-calls", type=int, default=56,
+                   help="Codex launches across subscription arms (default 56; no token ceiling)")
     r.add_argument("--allow-egress", action="append", default=[], help="provider allowed off-box")
-    r.add_argument("--allow-unpriced", action="append", default=[], help="provider allowed with no price under a cap")
+    r.add_argument("--allow-unpriced", action="append", default=[],
+                   help="legacy flag; cannot bypass hard limits")
     r.add_argument("--ledger", default=None,
-                   help="JSON path. A re-run skips tasks that already completed; "
+                   help="JSON path. Hard-limit runs require a new path. Without limits, "
+                        "a re-run skips tasks that already completed; "
                         "a usage limit stops the arm here and the next run resumes")
     r.add_argument("--strict", action="store_true",
                     help="abort (no dispatch) if ANY requested model lacks credentials, "
@@ -246,21 +270,17 @@ def _cmd_run(args) -> int:
     backends = _default_backends()
     try:
         registry = load_registry(registry_path(args.providers))
-    except (OSError, RegistryError) as exc:
-        print(f"swarph bench run: {exc}", file=sys.stderr)
+        for spec in specs:
+            if spec.backend == "provider" and (entry := registry.get(spec.provider)) is not None:
+                spec.arm = _provider_arm(spec.provider, entry, pack.get("noul_threshold"))
+    except (OSError, ValueError) as exc:
+        print(f"swarph bench run: {_s(exc)}", file=sys.stderr)
         return 2
-    for spec in specs:
-        if spec.backend != "provider":
-            continue
-        entry = registry.get(spec.provider)
-        if entry is None:
-            continue
-        spec.arm = _provider_arm(
-            spec.provider, entry, pack.get("noul_threshold"))
     allow_egress = set(args.allow_egress or [])
     runnable, warnings = preflight(
         specs, backends, pack=pack, allow_egress=allow_egress,
-        allow_unpriced=set(args.allow_unpriced or []), max_usd=args.max_usd)
+        max_usd=args.max_usd, max_usd_per_arm=args.max_usd_per_arm,
+        max_tokens=args.max_tokens, max_calls=args.max_calls)
     for w in warnings:
         print(f"swarph bench run: WARN {w}", file=sys.stderr)
     if warnings and args.strict:
@@ -271,10 +291,15 @@ def _cmd_run(args) -> int:
         print("swarph bench run: no runnable models (all lack credentials)", file=sys.stderr)
         return 1
 
-    result = run_pack(
-        runnable, pack, backends, max_usd=args.max_usd,
-        max_usd_per_arm=args.max_usd_per_arm, allow_egress=allow_egress,
-        ledger_path=args.ledger)
+    try:
+        result = run_pack(
+            runnable, pack, backends, max_usd=args.max_usd,
+            max_usd_per_arm=args.max_usd_per_arm, max_tokens=args.max_tokens,
+            max_calls=args.max_calls, max_codex_calls=args.max_codex_calls,
+            allow_egress=allow_egress, ledger_path=args.ledger)
+    except (OSError, ValueError) as exc:
+        print(f"swarph bench run: {_s(exc)}", file=sys.stderr)
+        return 2
     if args.report == "json":
         print(json.dumps(result, indent=2))
     else:

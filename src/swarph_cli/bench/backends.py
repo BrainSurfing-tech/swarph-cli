@@ -36,6 +36,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, Callable, Optional, Protocol
 
 from swarph_cli.redact import encode_outbound_json
@@ -60,10 +61,32 @@ class BackendResult:
     latency_s: float
     estimated: bool
     error: Optional[str] = None
+    usage_verified: bool = False
 
     @property
     def total_tokens(self) -> int:
         return self.tokens_in + (self.tokens_thought or 0) + self.tokens_out
+
+
+# Native text-only Chat Completions contract. The published peak cache-miss
+# prices are independent of the benchmark's mutable display-price cache.
+_DEEPSEEK_PEAK = {
+    "deepseek-flash": ("0.30", "1.20"),
+    "deepseek-v4-flash": ("0.30", "1.20"),
+    "deepseek-v4-pro": ("1.32", "3.96"),
+}
+DEEPSEEK_PEAK_SOURCE = "https://api-docs.deepseek.com/quick_start/pricing/ (peak cache miss)"
+
+
+@dataclass(frozen=True)
+class BoundedAttempt:
+    input_limit: int
+    output_limit: int  # Includes reasoning, not just the visible answer.
+    prices: tuple[Decimal, Decimal]
+    send: Callable[[], BackendResult]
+
+    def cost(self, tokens_in: int, generated: int) -> Decimal:
+        return (tokens_in * self.prices[0] + generated * self.prices[1]) / 1_000_000
 
 
 class Backend(Protocol):
@@ -586,7 +609,9 @@ class HttpBackend:
     def __init__(self, *, name: str, kind: str, base_url: str, path: str,
                  auth: Optional[dict] = None, usage: Optional[dict] = None,
                  price: Optional[dict] = None, egress: str = "external",
-                 noul_threshold: Optional[float] = None, transport=None):
+                 noul_threshold: Optional[float] = None, transport=None,
+                 model: Optional[str] = None, max_output_tokens: int = 512,
+                 thinking: bool = False):
         self.name = name
         self.KIND = kind
         self.base_url = base_url.rstrip("/")
@@ -598,6 +623,49 @@ class HttpBackend:
         self.noul_threshold = noul_threshold
         self.transport = transport
         self.calls = 0
+        self.model = model
+        if type(max_output_tokens) is not int or not 1 <= max_output_tokens <= 393216:
+            raise ValueError("max_output_tokens must be an integer from 1 to 393216")
+        if type(thinking) is not bool:
+            raise ValueError("thinking must be true or false")
+        self.max_output_tokens = max_output_tokens
+        self.thinking = thinking
+
+    def supports_bounded_attempt(self, model_id: str) -> bool:
+        return (
+            self.KIND == "semantic" and self.base_url == "https://api.deepseek.com"
+            and self.path in {"/chat/completions", "/v1/chat/completions"}
+            and (self.model or model_id) in _DEEPSEEK_PEAK
+        )
+
+    def _chat_body(self, model_id: str, prompt: str, system: str) -> dict:
+        body = {
+            "model": self.model or model_id or self.name,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+        }
+        if self.supports_bounded_attempt(model_id):
+            body.update(max_tokens=self.max_output_tokens,
+                        thinking={"type": "enabled" if self.thinking else "disabled"})
+        return body
+
+    def bounded_attempt(self, model_id: str, prompt: str, system: str) -> Optional[BoundedAttempt]:
+        if not self.supports_bounded_attempt(model_id):
+            return None
+        body = self._chat_body(model_id, prompt, system)
+        raw = encode_outbound_json(body, caller="bench.HttpBackend.generate")
+        wire = json.loads(raw)
+        if any(wire.get(k) != body[k] for k in ("model", "max_tokens", "thinking")):
+            raise ValueError("outbound scrub changed bounded generation controls")
+        # V4/V4.1 byte-level BPE only combines bytes. The shipped templates for
+        # two text messages add less than 256 bytes (roles, BOS, effort prefix).
+        # Count the *redacted* strings the server will actually tokenize.
+        size = 256 + sum(len(msg["content"].encode("utf-8")) for msg in wire["messages"])
+        prices = tuple(Decimal(p) for p in _DEEPSEEK_PEAK[body["model"]])
+        return BoundedAttempt(size, self.max_output_tokens, prices,
+                              lambda: self._send(body, raw, deepseek=True))
 
     def missing_creds(self) -> list[str]:
         if not self.auth:
@@ -617,20 +685,19 @@ class HttpBackend:
         return [(value, env, self.auth.get("scheme") or "")]
 
     def generate(self, model_id: str, prompt: str, system: str = "") -> BackendResult:
+        attempt = self.bounded_attempt(model_id, prompt, system)
+        if attempt is not None:
+            return attempt.send()
+        body = (_request_body(prompt, system) if self.KIND == "typed"
+                else self._chat_body(model_id, prompt, system))
+        return self._send(body)
+
+    def _send(self, body: dict, raw_body: Optional[bytes] = None, *,
+              deepseek: bool = False) -> BackendResult:
         t0 = time.perf_counter()
         secrets = self.secrets()
         try:
             endpoint = self.base_url + self.path
-            if self.KIND == "typed":
-                body = _request_body(prompt, system)
-            else:
-                body = {
-                    "model": model_id or self.name,
-                    "messages": [
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": prompt},
-                    ],
-                }
             headers = {"Content-Type": "application/json"}
             if self.auth:
                 env = self.auth["env"]
@@ -638,7 +705,8 @@ class HttpBackend:
                 scheme = self.auth.get("scheme") or ""
                 token = f"{scheme} {value}".strip() if scheme else value
                 headers[self.auth["header"]] = token
-            raw_body = encode_outbound_json(body, caller="bench.HttpBackend.generate")
+            if raw_body is None:
+                raw_body = encode_outbound_json(body, caller="bench.HttpBackend.generate")
             self.calls += 1
             if self.transport is not None:
                 status, reason, raw = self.transport(endpoint, headers, raw_body)
@@ -654,10 +722,14 @@ class HttpBackend:
                 return BackendResult(
                     text="", tokens_in=0, tokens_thought=0, tokens_out=0,
                     latency_s=round(time.perf_counter() - t0, 6),
-                    estimated=False, error=_redact(f"HTTP {status} {reason}", secrets))
-            payload = json.loads(raw.decode() or "{}")
+                    estimated=False, error=("rate_limit" if deepseek and status == 429 else
+                                            _redact(f"HTTP {status} {reason}", secrets)))
+            payload = (json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_invalid_json)
+                       if deepseek else json.loads(raw.decode() or "{}"))
             if not isinstance(payload, dict):
                 raise ValueError("response is not an object")
+            if deepseek:
+                return _deepseek_result(payload, secrets, round(time.perf_counter() - t0, 6))
             if self.KIND == "typed":
                 label, p_true = _typed_value(payload, body, self.noul_threshold)
                 rendered = {"answer": label}
@@ -690,6 +762,47 @@ class HttpBackend:
             latency_s=round(time.perf_counter() - t0, 6),
             estimated=tin is None or tout is None,
         )
+
+
+def _unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key in provider JSON")
+        result[key] = value
+    return result
+
+
+def _invalid_json(_):
+    raise ValueError("nonfinite constant in provider JSON")
+
+
+def _deepseek_result(payload: dict, secrets, latency: float) -> BackendResult:
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        raise ValueError("expected one provider choice")
+    message = choices[0].get("message")
+    if not isinstance(message, dict) or "content" not in message:
+        raise ValueError("provider choice has no message content")
+    content, reasoning = message["content"], message.get("reasoning_content")
+    if any(value is not None and not isinstance(value, str) for value in (content, reasoning)):
+        raise ValueError("non-text provider message")
+    text = _redact(content or "", secrets)
+    # Custom usage paths are not a trustworthy refund authority.
+    tin = _dig(payload, "usage.prompt_tokens")
+    generated = _dig(payload, "usage.completion_tokens")
+    total = _dig(payload, "usage.total_tokens")
+    usage = payload.get("usage")
+    details = usage.get("completion_tokens_details", {}) if isinstance(usage, dict) else None
+    thought = details.get("reasoning_tokens", 0) if isinstance(details, dict) else None
+    verified = (all(type(n) is int and n >= 0 for n in (tin, generated, total, thought))
+                and tin > 0 and thought <= generated and total == tin + generated
+                and (generated > 0 or not (content or reasoning)))
+    if not verified:
+        tin = generated = thought = 0
+    return BackendResult(text, tin, thought, generated - thought, latency, not verified,
+                         error=None if text else "semantic response has no content",
+                         usage_verified=verified)
 
 
 # The Decisions endpoint documents one model. ``provider:openai`` puts the
