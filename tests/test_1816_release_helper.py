@@ -18,7 +18,8 @@ check = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(check)
 UNIT = "swarph-monitor@example.service"
 GROUP = f"/system.slice/{UNIT}"
-MARKER = b"fixture-private-bytes" + b"swarph_cli-0.89.1.dist-info"
+FIXTURE_VERSION = "7.7.7"
+MARKER = b"fixture-private-bytes" + f"swarph_cli-{FIXTURE_VERSION}.dist-info".encode()
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="systemd and procfs contract")
 
 
@@ -68,7 +69,7 @@ def host(monkeypatch, tmp_path):
     return sample, settings
 
 
-def verify(unit=UNIT, version="0.89.1", epoch=None):
+def verify(unit=UNIT, version=FIXTURE_VERSION, epoch=None):
     return check.main(["root-release", "verify", unit, version, epoch or str(time.time() - 10)])
 
 
@@ -105,10 +106,10 @@ def test_verify_refuses_wrong_process_or_marker_without_leaking_data(host, monke
         config["pids"][-1] = "53"
     if change == "unrelated pid":
         config["pids"][0] = "123"
-    assert verify(version="9.9.9" if change == "wrong version" else "0.89.1", epoch=epoch) != 0
+    assert verify(version="9.9.9" if change == "wrong version" else FIXTURE_VERSION, epoch=epoch) != 0
     out = capsys.readouterr().out
     assert out.startswith("FAIL ") and out.count("\n") == 1
-    assert "fixture-private" not in out and "swarph_cli-" not in out and "0.89.1" not in out
+    assert "fixture-private" not in out and "swarph_cli-" not in out and FIXTURE_VERSION not in out
     if change in ("uid", "cgroup", "old start", "unrelated pid"):
         assert config["calls"] == ["show"]
         assert memory_opens == []
@@ -125,9 +126,9 @@ def test_allowlisted_but_unknown_unit_is_not_restarted(host, capsys):
 @pytest.mark.parametrize("argv", [
     ["restart", "swarph-monitor.service sshd.service"], ["restart", "--now"],
     ["restart", "../swarph-monitor.service"], ["restart", UNIT, UNIT],
-    ["restart", UNIT, "extra"], ["verify", "52", "0.89.1", "5"],
-    ["verify", UNIT, "0.89", "5"], ["verify", UNIT, "0.89.1", "NaN"],
-    ["verify", UNIT, "0.89.1", "-10"], ["anything", UNIT], [],
+    ["restart", UNIT, "extra"], ["verify", "52", FIXTURE_VERSION, "5"],
+    ["verify", UNIT, "0.89", "5"], ["verify", UNIT, FIXTURE_VERSION, "NaN"],
+    ["verify", UNIT, FIXTURE_VERSION, "-10"], ["anything", UNIT], [],
 ])
 def test_malformed_arguments_never_reach_systemd(argv, host, capsys):
     _, config = host
@@ -189,14 +190,14 @@ def test_launcher_uses_only_fixed_root_copy_in_isolated_python(monkeypatch, caps
     def launch(path, argv, env):
         assert path == "/usr/bin/python3" and env == {}
         assert argv == [path, "-I", "-S", "/usr/local/lib/swarph-release/release_check.py",
-                        "root-release", "verify", UNIT, "0.89.1", "123"]
+                        "root-release", "verify", UNIT, FIXTURE_VERSION, "123"]
         raise ExecAttempt
 
     monkeypatch.setattr(Path, "lstat", metadata)
     monkeypatch.setattr(launcher.os, "geteuid", lambda: 0)
     monkeypatch.setattr(launcher.os, "chdir", lambda path: path == "/")
     monkeypatch.setattr(launcher.os, "execve", launch)
-    monkeypatch.setattr(launcher.sys, "argv", ["swarph-release", "verify", UNIT, "0.89.1", "123"])
+    monkeypatch.setattr(launcher.sys, "argv", ["swarph-release", "verify", UNIT, FIXTURE_VERSION, "123"])
     monkeypatch.setenv("RELEASE_IMAGE", "/synthetic/not-used")
     if (file_type, uid, mode) == (stat.S_IFREG, 0, 0o644):
         with pytest.raises(ExecAttempt):
@@ -227,15 +228,15 @@ def test_release_helper_selection_only_uses_legacy_when_absent(tmp_path, install
     unit_file = tmp_path / "units"
     unit_file.write_text(f"{UNIT}\n")
     result = subprocess.run(
-        ["bash", str(launcher), "--restart-only", "0.89.1"], capture_output=True, text=True,
+        ["bash", str(launcher), "--restart-only", FIXTURE_VERSION], capture_output=True, text=True,
         env={"PATH": f"{binds}:/usr/bin:/bin", "RELEASE_INSTALL_EPOCH": "123.456",
              "RELEASE_UNITS_FILE": str(unit_file)},
     )
     assert result.returncode == 0, result.stderr
     if installed:
         assert log.read_text().splitlines() == [f"-n {helper} restart {UNIT}",
-                                                 f"-n {helper} verify {UNIT} 0.89.1 123.456"]
+                                                 f"-n {helper} verify {UNIT} {FIXTURE_VERSION} 123.456"]
     else:
         assert log.read_text().splitlines() == [f"-n systemctl restart {UNIT}",
                                                  f"-n python3 {here}/scripts/release_check.py verify --pid 52 "
-                                                 "--expected 0.89.1 --install-epoch 123.456"]
+                                                 f"--expected {FIXTURE_VERSION} --install-epoch 123.456"]
