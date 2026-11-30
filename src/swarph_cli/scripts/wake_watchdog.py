@@ -4,15 +4,30 @@ One alert per outage, then again every REALERT_SECONDS while it stays dead.
 A live watcher clears it, so the next gap can alert again.
 When the dead cell is this unit's own --as identity, the alert is one
 commander-held row, not a DM to the cell (card #1256).
+
+Process-inspection boundaries:
+- On Linux (`/proc`), `main()` reads genuine NUL-split argv vectors from
+  `<proc_root>/<pid>/cmdline`, parses each anchored `monitor` candidate once per
+  scan snapshot with `monitor._build_parser()`, and reuses the results across
+  every cell and follow-up lookup.
+- Where genuine argv is unavailable (no `/proc`), `_process_cmdlines()` returns
+  `_FlattenedCmdline` lines; `main()`, `scan()`, and `_watching()` silently
+  credit no monitor push sink for them (leaving stderr unchanged), and
+  `_waits_on` is unchanged.
+- Plain `str` entries passed directly to `scan()` or `_watching()` represent
+  `shlex`-quoted argv strings (recoverable token boundaries), never unquoted
+  `ps` output.
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
 import datetime
+import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -230,6 +245,71 @@ def _read_ppid(pid: int, proc_root: Path) -> int | None:
         return None
 
 
+def _read_proc_argv(path: Path) -> list[str]:
+    """Read NUL-separated argv from a proc cmdline file, preserving empty args."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return []
+    if not raw:
+        return []
+    if raw.endswith(b"\0"):
+        raw = raw[:-1]
+    return raw.decode("utf-8", "replace").split("\0")
+
+
+def _proc_cmdlines(proc_root: Path) -> list[list[str]]:
+    """Read genuine argv vectors from `<proc_root>/<pid>/cmdline`."""
+    cmdlines: list[list[str]] = []
+    try:
+        entries = sorted(proc_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        argv = _read_proc_argv(entry / "cmdline")
+        if argv:
+            cmdlines.append(argv)
+    return cmdlines
+
+
+class _FlattenedCmdline:
+    """Flattened `ps -eo args` line when `/proc` is unavailable.
+
+    Token boundaries are lost, so monitor push sinks are unverifiable and
+    never credited from this type.
+    """
+    __slots__ = ("text",)
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def __str__(self) -> str:
+        return self.text
+
+    def __repr__(self) -> str:
+        return f"_FlattenedCmdline({self.text!r})"
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _FlattenedCmdline):
+            return self.text == other.text
+        return NotImplemented
+
+
+def _process_cmdlines(proc_root: Path | None = None) -> list[list[str]] | list[_FlattenedCmdline]:
+    """Read genuine argv vectors on Linux `/proc`, else fall back to `ps`.
+
+    Non-Linux hosts (e.g. macOS) lack `/proc` and fall back to
+    `_FlattenedCmdline` wrapping `ps -eo args` lines, where whitespace inside
+    argument values cannot be distinguished from flag boundaries.
+    """
+    root = _resolve_proc_root(proc_root)
+    if _parent_readable(root):
+        return _proc_cmdlines(root)
+    return [_FlattenedCmdline(line) for line in _listing(["ps", "-eo", "args"]).splitlines()]
+
+
 def _read_cmdline(pid: int, proc_root: Path) -> list[str]:
     try:
         raw = (proc_root / str(pid) / "cmdline").read_bytes()
@@ -358,25 +438,29 @@ def _waiter_just_delivered(inbox: str, now: float | None = None) -> bool:
     return 0 <= age < WAIT_REARM_GRACE  # a future mtime is not a delivery
 
 
-def _watching(inbox: str, cmdlines: Iterable[str], *,
-              cell: str | None = None, proc_root: Path | None = None) -> bool:
+def _watching(
+    inbox: str,
+    cmdlines: Iterable[str | list[str] | tuple[str, ...] | _FlattenedCmdline] | _ProcessSnapshot,
+    *,
+    cell: str | None = None,
+    proc_root: Path | None = None,
+) -> bool:
     """A reader is tail or dm_notify_filter with the inbox path as its own argument,
     a channel server whose heartbeat is fresh and whose parent is the cell's
     claude session, a one-shot `swarph mesh wait` for this cell (running, or
     delivered within WAIT_REARM_GRACE), or the cell's own monitor running with
-    a tmux sink.
+    a `tmux:`, `muse:`, or `codex:` push sink.
 
     A process that merely mentions the path (a prompt, a log line) is not a reader.
     """
     who = cell or Path(inbox).parent.parent.name
     if _channel_alive(inbox, cell=who, proc_root=proc_root) or _waiter_just_delivered(inbox):
         return True
-    cell = Path(inbox).parent.parent.name
-    for cmd in cmdlines:
-        parts = cmd.split()
-        if _waits_on(parts, cell):
-            return True
-        if _monitor_sink_pushes(parts, cell):
+    snapshot = cmdlines if isinstance(cmdlines, _ProcessSnapshot) else _snapshot_cmdlines(cmdlines)
+    if snapshot.has_push_monitor(who):
+        return True
+    for parts in snapshot.word_entries:
+        if _waits_on(parts, who):
             return True
         if inbox not in parts:
             continue
@@ -403,31 +487,127 @@ def _swarph_subcommand(parts: list[str]) -> list[str]:
     return []
 
 
-def _monitor_sink_pushes(parts: list[str], cell: str) -> bool:
-    """A running `swarph monitor`, started with `--as <cell>` and a tmux sink,
-    is a wake path.
+_PUSH_SINK_PREFIXES = ("tmux:", "muse:", "codex:")
 
-    The monitor's tmux sink injects the wake into the cell's pane; card #961
-    measured that a cell cannot wake its own session, so this sink is the only
-    path that actually STARTS a turn. It names the cell, not the inbox path, so
-    it is checked before the inbox-path gate. Observation only: the watchdog
-    never starts a monitor. A process that merely quotes the command (a prompt,
-    a log line) is not the monitor -- it must BE swarph running the monitor for
-    this cell with a tmux deliver sink.
+
+def _is_push_sink(value: str) -> bool:
+    return any(
+        value.startswith(prefix) and len(value) > len(prefix)
+        for prefix in _PUSH_SINK_PREFIXES
+    )
+
+
+def _parse_monitor_start(
+    rest: list[str],
+    *,
+    parser: argparse.ArgumentParser | None = None,
+) -> tuple[str | None, list[str]] | None:
+    """Parse `swarph monitor` start flags via `monitor._build_parser()`."""
+    if parser is None:
+        from swarph_cli.commands import monitor
+
+        parser = monitor._build_parser()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            ns, extra = parser.parse_known_args(["start", *rest])
+    except SystemExit:
+        return None
+    if extra:
+        return None
+    if getattr(ns, "command", None) != "start":
+        return None
+    return (getattr(ns, "self_name", None), list(getattr(ns, "deliver", None) or ()))
+
+
+def _resolve_push_monitor_cells(candidates: tuple[list[str], ...]) -> frozenset[str]:
+    if not candidates:
+        return frozenset()
+    from swarph_cli.commands import monitor
+
+    parser = monitor._build_parser()
+    cells: set[str] = set()
+    for rest in candidates:
+        parsed = _parse_monitor_start(rest, parser=parser)
+        if parsed is None:
+            continue
+        effective_as, delivers = parsed
+        if effective_as and any(_is_push_sink(s) for s in delivers):
+            cells.add(effective_as)
+    return frozenset(cells)
+
+
+class _ProcessSnapshot:
+    """Materialized process snapshot with lazy once-per-snapshot monitor parsing."""
+
+    __slots__ = ("word_entries", "monitor_candidates", "_push_cells")
+
+    def __init__(
+        self,
+        word_entries: tuple[list[str], ...],
+        monitor_candidates: tuple[list[str], ...],
+    ) -> None:
+        self.word_entries = word_entries
+        self.monitor_candidates = monitor_candidates
+        self._push_cells: frozenset[str] | None = None
+
+    def has_push_monitor(self, cell: str) -> bool:
+        if not cell:
+            return False
+        if self._push_cells is None:
+            self._push_cells = _resolve_push_monitor_cells(self.monitor_candidates)
+        return cell in self._push_cells
+
+
+def _snapshot_cmdlines(
+    cmdlines: Iterable[str | list[str] | tuple[str, ...] | _FlattenedCmdline],
+) -> _ProcessSnapshot:
+    """Materialize process entries once for reuse across cells and follow-ups."""
+    word_entries: list[list[str]] = []
+    monitor_candidates: list[list[str]] = []
+    for cmd in cmdlines:
+        if isinstance(cmd, _FlattenedCmdline):
+            word_entries.append(cmd.text.split())
+            continue
+        if isinstance(cmd, str):
+            word_entries.append(cmd.split())
+            try:
+                argv = shlex.split(cmd)
+            except ValueError:
+                argv = []
+        else:
+            argv = list(cmd)
+            word_entries.append(argv)
+        args = _swarph_subcommand(argv)
+        if args[:2] == ["monitor", "start"]:
+            monitor_candidates.append(args[2:])
+    return _ProcessSnapshot(tuple(word_entries), tuple(monitor_candidates))
+
+
+def _monitor_sink_pushes(parts: list[str], cell: str) -> bool:
+    """A running `swarph monitor`, started with effective `--as <cell>` and a
+    `tmux:`, `muse:`, or `codex:` push sink, is a wake path.
+
+    The monitor's push sink injects the wake into the cell's pane or session;
+    card #961 measured that a cell cannot wake its own session, so this sink is
+    the only path that actually STARTS a turn. It names the cell, not the inbox
+    path, so it is checked before the inbox-path gate. Observation only: the
+    watchdog never starts a monitor. A process that merely quotes the command (a
+    prompt, a log line) is not the monitor -- it must BE swarph running the
+    monitor for this cell with a `tmux:`, `muse:`, or `codex:` deliver sink.
+
+    Arguments are parsed with `monitor._build_parser()` so `argparse`
+    abbreviations (such as `--a`), `--` handling, and error exits match the
+    real CLI. Callers must pass genuine tokenized argv vectors (never
+    flattened `ps` text).
     """
     args = _swarph_subcommand(parts)
     if args[:2] != ["monitor", "start"]:
         return False
-    rest = args[2:]
-    named = f"--as={cell}" in rest or any(
-        a == "--as" and b == cell for a, b in zip(rest, rest[1:]))
-    # Any tmux: pane counts, in either form (`--deliver tmux:<pane>` or
-    # `--deliver=tmux:<pane>`) -- the sink is the cell's wake, whatever pane
-    # it names, so the two spellings must agree.
-    has_tmux = any(p.startswith("--deliver=tmux:") for p in rest) or any(
-        a == "--deliver" and b.startswith("tmux:")
-        for a, b in zip(rest, rest[1:]))
-    return named and has_tmux
+    parsed = _parse_monitor_start(args[2:])
+    if parsed is None:
+        return False
+    effective_as, delivers = parsed
+    return bool(effective_as) and effective_as == cell and any(_is_push_sink(s) for s in delivers)
 
 
 def _waits_on(parts: list[str], cell: str) -> bool:
@@ -631,8 +811,9 @@ def _mint_lock(state_path: Path):
         fh.close()
 
 
-def scan(cells: dict[str, str], cmdlines: Iterable[str], state: dict,
-         now: float, *, gap: float = GAP_SECONDS,
+def scan(cells: dict[str, str],
+         cmdlines: Iterable[str | list[str] | tuple[str, ...] | _FlattenedCmdline] | _ProcessSnapshot,
+         state: dict, now: float, *, gap: float = GAP_SECONDS,
          timers: Iterable[str] = (), crontab: str = "",
          proc_root: Path | None = None) -> list[str]:
     """Return the cells that should be alerted on this pass.
@@ -642,9 +823,10 @@ def scan(cells: dict[str, str], cmdlines: Iterable[str], state: dict,
     """
     alert = []
     timers = list(timers)
+    snapshot = cmdlines if isinstance(cmdlines, _ProcessSnapshot) else _snapshot_cmdlines(cmdlines)
     for name, inbox in cells.items():
         rec = _cell_rec(state, name)
-        if (_watching(inbox, cmdlines, cell=name, proc_root=proc_root)
+        if (_watching(inbox, snapshot, cell=name, proc_root=proc_root)
                 or _timer_watched(name, timers)
                 or _cron_watched(name, crontab)):
             rec["missing_since"] = None
@@ -1395,7 +1577,8 @@ def main(argv: list[str] | None = None) -> int:
         "WAKE_WATCHDOG_STATE",
         os.path.expanduser("~/.local/state/wake-watchdog.json")))
     import time
-    cmdlines = _listing(["ps", "-eo", "args"]).splitlines()
+    proc_root = _resolve_proc_root(None)
+    snapshot = _snapshot_cmdlines(_process_cmdlines(proc_root))
     timers = _timer_lines()
     crontab = _crontab()
     cells = cells_under(root)
@@ -1407,7 +1590,7 @@ def main(argv: list[str] | None = None) -> int:
         os.environ.get("MESH_GATEWAY_URL", "").strip(),
         _bearer(token_file, sender))
     cells = retain_registered(cells, state, names)
-    alert = scan(cells, cmdlines, state, now, timers=timers, crontab=crontab)
+    alert = scan(cells, snapshot, state, now, timers=timers, crontab=crontab, proc_root=proc_root)
     sender = args.sender.strip()
     escalate = (args.escalate or "").strip()
     if not escalate:
@@ -1446,7 +1629,8 @@ def main(argv: list[str] | None = None) -> int:
             save_state(state_path, state)
     if args.dry_run:
         for name, inbox in cells.items():
-            if not (_watching(inbox, cmdlines) or _timer_watched(name, timers)
+            if not (_watching(inbox, snapshot, cell=name, proc_root=proc_root)
+                    or _timer_watched(name, timers)
                     or _cron_watched(name, crontab)):
                 print(name, flush=True)
         return 0
@@ -1457,7 +1641,7 @@ def main(argv: list[str] | None = None) -> int:
     swarph = _swarph_bin()
     rc = 0
     if (sender in cells
-            and _watching(cells[sender], cmdlines, cell=sender)):
+            and _watching(cells[sender], snapshot, cell=sender, proc_root=proc_root)):
         _release_recovered_commander_rows(
             swarph, sender, token_file, now, state, state_path)
     for name in alert:
