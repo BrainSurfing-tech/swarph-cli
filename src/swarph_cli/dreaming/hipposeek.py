@@ -13,6 +13,7 @@ import yaml
 
 from swarph_cli.bench.backends import HttpBackend, _invalid_json, _unique_pairs
 from swarph_cli.bench.runner import ModelSpec, preflight, run_pack
+from swarph_cli.identity import SELF_ONLY, declared
 from swarph_cli.redact import _OPT_OUT_CTX, redact_text
 from . import measure, store
 from .clone import clone_corpus
@@ -91,7 +92,8 @@ def check_owner(cell, corpus, policy):
             raise Refused("invalid HippoSeek owner record")
     if prior is not None or policy is not None:
         owner = prior["owner"] if prior is not None else policy["owner"]
-        if cell != owner or os.environ.get("SWARPH_SELF", cell) != owner:
+        ambient, _ = declared(env=SELF_ONLY)
+        if cell != owner or ambient not in (None, owner):
             raise Refused("this corpus belongs to another Dreaming owner")
         if policy is not None and policy["owner"] != owner:
             raise Refused("HippoSeek policy conflicts with the pinned corpus owner")

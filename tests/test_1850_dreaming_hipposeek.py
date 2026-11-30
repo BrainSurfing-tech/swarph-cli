@@ -181,6 +181,14 @@ def test_pinned_owner_cannot_be_replaced_by_another_caller(setup, tmp_path, monk
     assert requests == []
 
 
+def test_ambient_owner_is_normalized_but_cannot_be_overridden_by_cell_flag(setup, tmp_path, monkeypatch):
+    monkeypatch.setenv("SWARPH_SELF", " fixture-owner ")
+    assert _propose(setup, tmp_path / "owner") == 0
+    monkeypatch.setenv("SWARPH_SELF", "fixture-other")
+    assert _propose(setup, tmp_path / "other") == 2
+    assert not (tmp_path / "other").exists()
+
+
 def test_casefolded_alias_and_plain_contact_shapes_never_reach_provider(setup, tmp_path):
     corpus, policy, requests, responses = setup
     cfg = json.loads(policy.read_text())
