@@ -367,7 +367,8 @@ def run_pack(
     Returns ``{"theme", "tasks_total", "board": [...ranked...], "detail":
     {label: [TaskRow, ...]}}``. ``board`` is ranked by ``(mean_distance,
     cost_usd)`` but EVERY row carries ``per_class`` — the confusion view is
-    always present, never optional.
+    always present, never optional. The optional `transport_error` flag
+    means native HTTP I/O failed, not that the provider sent an invalid reply.
     """
     tasks = pack.get("tasks", [])
     if task_ids is not None:
@@ -386,6 +387,7 @@ def run_pack(
     overrides = []
     sleep = sleeper or time.sleep
     run_aborted = False
+    transport_error = False
     prior_detail: dict = {}
     if ledger_path:
         ledger = Path(ledger_path)
@@ -450,6 +452,7 @@ def run_pack(
                     sleep(60 if retry == 1 else 300)
                 result = (attempt.send() if attempt else _dispatch(
                     backend, spec.id, task["prompt"], system))
+                transport_error |= result.transport_error
                 if receipt:
                     receipt["status"] = ("rate_limit" if result.error == "rate_limit"
                                          else "error" if result.error else "ok")
@@ -575,6 +578,8 @@ def run_pack(
         ],
         "detail": {label: [vars(r) for r in rows] for label, rows in detail.items()},
     }
+    if transport_error:
+        payload["transport_error"] = True
     if admission.hard or admission.entries:
         payload["admission"] = admission.report()
         if any(_is_codex(spec, _bound(spec, backends)) for spec in specs):
