@@ -414,8 +414,8 @@ def _is_push_sink(value: str) -> bool:
 
 
 def _monitor_sink_pushes(parts: list[str], cell: str) -> bool:
-    """A running `swarph monitor`, started with `--as <cell>` and a `tmux:`,
-    `muse:`, or `codex:` push sink, is a wake path.
+    """A running `swarph monitor`, started with effective `--as <cell>` and a
+    `tmux:`, `muse:`, or `codex:` push sink, is a wake path.
 
     The monitor's push sink injects the wake into the cell's pane or session;
     card #961 measured that a cell cannot wake its own session, so this sink is
@@ -424,24 +424,42 @@ def _monitor_sink_pushes(parts: list[str], cell: str) -> bool:
     watchdog never starts a monitor. A process that merely quotes the command (a
     prompt, a log line) is not the monitor -- it must BE swarph running the
     monitor for this cell with a `tmux:`, `muse:`, or `codex:` deliver sink.
+
+    `swarph monitor start` uses standard argparse `store` semantics for `--as`,
+    so the last `--as` occurrence before `--` is the effective cell identity.
     """
     args = _swarph_subcommand(parts)
     if args[:2] != ["monitor", "start"]:
         return False
     rest = args[2:]
-    named = f"--as={cell}" in rest or any(
-        a == "--as" and b == cell for a, b in zip(rest, rest[1:]))
-    # Any non-empty tmux:, muse:, or codex: target counts, in either form
-    # (`--deliver <sink>` or `--deliver=<sink>`) -- the sink is the cell's
-    # wake, whatever target it names, so the two spellings must agree.
-    has_push_sink = any(
-        _is_push_sink(p[len("--deliver="):])
-        for p in rest if p.startswith("--deliver=")
-    ) or any(
-        a == "--deliver" and _is_push_sink(b)
-        for a, b in zip(rest, rest[1:])
-    )
-    return named and has_push_sink
+    effective_as: str | None = None
+    has_push_sink = False
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--":
+            break
+        if tok in ("--as", "--deliver"):
+            if i + 1 >= len(rest) or rest[i + 1].startswith("-"):
+                return False
+            val = rest[i + 1]
+            i += 2
+        elif tok.startswith("--as="):
+            val = tok[len("--as="):]
+            tok = "--as"
+            i += 1
+        elif tok.startswith("--deliver="):
+            val = tok[len("--deliver="):]
+            tok = "--deliver"
+            i += 1
+        else:
+            i += 1
+            continue
+        if tok == "--as":
+            effective_as = val
+        elif _is_push_sink(val):
+            has_push_sink = True
+    return bool(effective_as) and effective_as == cell and has_push_sink
 
 
 def _waits_on(parts: list[str], cell: str) -> bool:

@@ -274,3 +274,207 @@ def test_non_wake_monitor_allows_outage(tmp_path, cell, argv):
     state = {}
     assert scan(cells, listing, state, now=0) == []
     assert scan(cells, listing, state, now=120) == [cell]
+
+
+from swarph_cli.commands.monitor import _build_parser  # noqa: E402
+from swarph_cli.scripts.wake_watchdog import _monitor_sink_pushes  # noqa: E402
+
+
+def _two_cell_inboxes(tmp_path, first: str, second: str) -> dict[str, str]:
+    return {
+        first: str(tmp_path / first / "mesh-sidecar" / "inbox.log"),
+        second: str(tmp_path / second / "mesh-sidecar" / "inbox.log"),
+    }
+
+
+@pytest.mark.parametrize(
+    ("sink_kind", "sink"),
+    [
+        ("tmux", TMUX_SINK),
+        ("muse", MUSE_SINK),
+        ("codex", CODEX_SINK),
+    ],
+)
+@pytest.mark.parametrize("deliver_style", ["space", "equals"])
+@pytest.mark.parametrize(
+    ("as_args", "winner", "loser"),
+    [
+        (["--as", "alpha", "--as=beta"], "beta", "alpha"),
+        (["--as", "beta", "--as=alpha"], "alpha", "beta"),
+        (["--as=alpha", "--as", "beta"], "beta", "alpha"),
+        (["--as=beta", "--as", "alpha"], "alpha", "beta"),
+    ],
+    ids=["space-then-eq-beta", "space-then-eq-alpha", "eq-then-space-beta", "eq-then-space-alpha"],
+)
+def test_duplicate_as_last_wins_across_sinks_and_spellings(
+    tmp_path, sink_kind, sink, deliver_style, as_args, winner, loser,
+):
+    deliver_args = ["--deliver", sink] if deliver_style == "space" else [f"--deliver={sink}"]
+    argv = [*SWARPH_BIN, "monitor", "start", *as_args, *deliver_args]
+
+    assert _monitor_sink_pushes(argv, winner) is True, sink_kind
+    assert _monitor_sink_pushes(argv, loser) is False, sink_kind
+
+    parsed = _build_parser().parse_args(["start", *as_args, *deliver_args])
+    assert parsed.self_name == winner
+    assert parsed.self_name != loser
+
+    cells = _two_cell_inboxes(tmp_path, loser, winner)
+    listing = [shlex.join(argv)]
+    state = {}
+    assert scan(cells, listing, state, now=0) == []
+    assert scan(cells, listing, state, now=120) == [loser]
+    assert state[winner]["missing_since"] is None
+    assert state[winner].get("outage") is not True
+
+
+@pytest.mark.parametrize("sink", [TMUX_SINK, MUSE_SINK, CODEX_SINK], ids=["tmux", "muse", "codex"])
+@pytest.mark.parametrize(
+    ("build_tail", "winner", "loser"),
+    [
+        (lambda s: ["--deliver", s, "--as", "alpha", "--as", "beta"], "beta", "alpha"),
+        (lambda s: ["--as", "alpha", "--deliver", s, "--as", "beta"], "beta", "alpha"),
+        (lambda s: ["--deliver", s, "--as", "alpha", "--as=beta"], "beta", "alpha"),
+        (lambda s: ["--as", "alpha", "--as", "beta", "--as", "alpha", "--deliver", s], "alpha", "beta"),
+    ],
+    ids=["after-deliver", "straddle-deliver", "deliver-then-dup", "three-as-flags"],
+)
+def test_duplicate_as_position_variations(tmp_path, sink, build_tail, winner, loser):
+    tail = build_tail(sink)
+    argv = [*PYTHON_MODULE, "monitor", "start", *tail]
+
+    assert _monitor_sink_pushes(argv, winner) is True
+    assert _monitor_sink_pushes(argv, loser) is False
+
+    parsed = _build_parser().parse_args(["start", *tail])
+    assert parsed.self_name == winner
+    assert parsed.self_name != loser
+
+    cells = _two_cell_inboxes(tmp_path, loser, winner)
+    listing = [shlex.join(argv)]
+    state = {}
+    assert scan(cells, listing, state, now=0) == []
+    assert scan(cells, listing, state, now=120) == [loser]
+    assert state[winner]["missing_since"] is None
+    assert state[winner].get("outage") is not True
+
+
+@pytest.mark.parametrize(
+    ("tail", "expected_true", "expected_false"),
+    [
+        pytest.param(
+            ["--as", "alpha", "--as=", "--deliver=muse:x"],
+            (),
+            ("alpha", ""),
+            id="empty-as-equals-overrides",
+        ),
+        pytest.param(
+            ["--as", "alpha", "--as", "--deliver=muse:x"],
+            (),
+            ("alpha",),
+            id="malformed-bare-as-before-deliver",
+        ),
+        pytest.param(
+            ["--as", "alpha", "--deliver=muse:x", "--as"],
+            (),
+            ("alpha",),
+            id="trailing-bare-as",
+        ),
+        pytest.param(
+            ["--", "--as", "alpha", "--deliver=muse:x"],
+            (),
+            ("alpha",),
+            id="after-double-dash-terminator",
+        ),
+        pytest.param(
+            ["--as", "alpha", "--deliver=muse:x", "--", "--as", "beta"],
+            ("alpha",),
+            ("beta",),
+            id="trailing-as-after-double-dash",
+        ),
+        pytest.param(
+            ["--deliver", "--as", "alpha"],
+            (),
+            ("alpha",),
+            id="malformed-deliver-before-as",
+        ),
+        pytest.param(
+            ["--as", "alpha", "--deliver=muse:x", "--deliver"],
+            (),
+            ("alpha",),
+            id="trailing-bare-deliver",
+        ),
+    ],
+)
+def test_option_parsing_edge_cases(tail, expected_true, expected_false):
+    argv = [*SWARPH_BIN, "monitor", "start", *tail]
+    for cell in expected_true:
+        assert _monitor_sink_pushes(argv, cell) is True
+    for cell in expected_false:
+        assert _monitor_sink_pushes(argv, cell) is False
+
+
+def test_empty_as_equals_matches_argparse_self_name():
+    parsed = _build_parser().parse_args(["start", "--as", "alpha", "--as=", "--deliver=muse:x"])
+    assert parsed.self_name == ""
+
+
+@pytest.mark.parametrize(
+    ("cell", "argv"),
+    [
+        pytest.param(
+            MUSE_CELL,
+            ["vim", shlex.join([*SWARPH_BIN, "monitor", "start", "--as", MUSE_CELL, "--deliver", MUSE_SINK])],
+            id="editor-vim-cmdline",
+        ),
+        pytest.param(
+            MUSE_CELL,
+            ["bash", "-c", shlex.join([*SWARPH_BIN, "monitor", "start", "--as", MUSE_CELL, "--deliver", MUSE_SINK])],
+            id="bash-c-cmdline",
+        ),
+        pytest.param(
+            "alpha",
+            ["/usr/local/bin/other", "monitor", "start", "--as", "alpha", "--deliver", "muse:x"],
+            id="non-swarph-binary",
+        ),
+        pytest.param(
+            "alpha",
+            [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--deliver", "tmux-notify:alpha:0"],
+            id="tmux-notify-non-push",
+        ),
+        pytest.param(
+            "alpha",
+            [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--deliver", "pull", "--deliver", "stdout"],
+            id="pull-and-stdout-combined",
+        ),
+    ],
+)
+def test_additional_7196_attack_vectors_allow_outage(tmp_path, cell, argv):
+    assert _monitor_sink_pushes(argv, cell) is False
+    cells = _inbox(tmp_path, cell)
+    listing = [shlex.join(argv)]
+    state = {}
+    assert scan(cells, listing, state, now=0) == []
+    assert scan(cells, listing, state, now=120) == [cell]
+
+
+def test_as_after_deliver_positive_control_and_meta_muse_live_argv():
+    pos_argv = [*SWARPH_BIN, "monitor", "start", "--deliver", MUSE_SINK, "--as", "alpha"]
+    assert _monitor_sink_pushes(pos_argv, "alpha") is True
+    assert _monitor_sink_pushes(pos_argv, "beta") is False
+
+    live_argv = [
+        "/usr/bin/python3",
+        "-m",
+        "swarph_cli",
+        "monitor",
+        "start",
+        "--as",
+        "meta-muse",
+        "--deliver",
+        "muse:01a1f43f-b017-7152-b595-349c8ad82471",
+        "--deliver",
+        "pull",
+    ]
+    assert _monitor_sink_pushes(live_argv, MUSE_CELL) is True
+    assert _monitor_sink_pushes(live_argv, "other-cell") is False
