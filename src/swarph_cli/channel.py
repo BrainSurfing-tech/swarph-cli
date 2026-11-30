@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -32,6 +33,103 @@ BACKLOG = 20
 HEARTBEAT_S = 60
 STALL_S = 120
 POLL_S = 1.0
+_MANAGED_PATHS = {
+    "linux": "/etc/claude-code/managed-settings.json",
+    "darwin": "/Library/Application Support/ClaudeCode/managed-settings.json",
+    "win32": r"C:\Program Files\ClaudeCode\managed-settings.json",
+}
+_SKIP_LINE = b"Channel notifications skipped: plugin swarph@swarph is not on the approved channels allowlist"
+
+
+def _registry_settings(machine: bool) -> str | None:
+    import winreg
+
+    hive = winreg.HKEY_LOCAL_MACHINE if machine else winreg.HKEY_CURRENT_USER
+    try:
+        with winreg.OpenKey(hive, r"SOFTWARE\Policies\ClaudeCode") as key:
+            value, kind = winreg.QueryValueEx(key, "Settings")
+    except FileNotFoundError:
+        return None
+    if kind not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) or not isinstance(value, str):
+        raise ValueError("Settings is not a string")
+    return value
+
+
+def managed_channel_warning(platform: str, path: Path | None = None) -> str | None:
+    """Check the named local policy sources, not remote/MDM policy.
+
+    https://code.claude.com/docs/en/managed-settings#where-each-mechanism-stores-the-policy
+    """
+    if platform not in _MANAGED_PATHS:
+        return "managed Claude Code policy location unknown"
+    path = path or Path(_MANAGED_PATHS[platform])
+    try:
+        raw = _registry_settings(machine=True) if platform == "win32" else None
+        if raw is None:
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                return "managed Claude Code settings is not a regular file"
+            try:
+                raw = path.read_text(encoding="utf-8-sig")
+            except FileNotFoundError:
+                if platform == "win32" and not path.with_name("managed-settings.d").exists():
+                    raw = _registry_settings(machine=False)
+        if raw is None:
+            return "managed Claude Code settings missing; channel allowlist not confirmed"
+        policy = json.loads(raw)
+        if not isinstance(policy, dict):
+            raise ValueError("settings must be an object")
+    except (OSError, ValueError):
+        return "managed Claude Code settings unreadable or malformed"
+    if policy.get("channelsEnabled") is not True:
+        return "managed Claude Code channelsEnabled is not true"
+    plugins = policy.get("allowedChannelPlugins")
+    if not isinstance(plugins, list) or not any(
+        isinstance(p, dict) and p.get("plugin") == p.get("marketplace") == "swarph"
+        for p in plugins
+    ):
+        return "managed Claude Code allowedChannelPlugins is missing swarph@swarph"
+    return None
+
+
+def _claude_log_dir(project: Path) -> Path:
+    if sys.platform == "win32":
+        cache = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        root = cache / "claude-cli-nodejs" / "Cache"
+    elif sys.platform == "darwin":
+        root = Path.home() / "Library" / "Caches" / "claude-cli-nodejs"
+    else:
+        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+        root = cache / "claude-cli-nodejs"
+    slug = re.sub(r"[^a-zA-Z0-9-]", "-", str(project))
+    return root / slug / "mcp-logs-plugin-swarph-swarph"
+
+
+def claude_channel_skipped(log_dir: Path, since: float = 0) -> bool:
+    """Look only in the swarph plugin's logs, never emit log contents."""
+    for path in log_dir.glob("*.jsonl"):
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_mtime < since:
+                continue
+            with path.open("rb") as log:
+                log.seek(max(0, os.fstat(log.fileno()).st_size - 262144))
+                for line in log:
+                    if _SKIP_LINE in line:
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def _local_health_check():
+    log_dir = _claude_log_dir(Path.cwd())
+    started = time.time()
+
+    def probe() -> str | None:
+        if claude_channel_skipped(log_dir, since=started - 5):
+            return "Claude Code skipped swarph@swarph: not on the approved channels allowlist"
+        return managed_channel_warning(sys.platform)
+
+    return probe
 
 
 def channel_opted_in() -> bool:
@@ -111,7 +209,8 @@ def _note(text: str) -> dict:
 
 
 class Channel:
-    def __init__(self, cell: str, inbox: Path, cursor_path: Path, heartbeat_path: Path):
+    def __init__(self, cell: str, inbox: Path, cursor_path: Path, heartbeat_path: Path,
+                 *, health=None):
         self.cell = cell
         self.inbox = inbox
         self.cursor_path = cursor_path
@@ -121,6 +220,9 @@ class Channel:
         self.anomaly_sent = bool(self.cursor and self.cursor.get("anomaly_sent"))
         self.stall_since: float | None = None
         self.last_heartbeat = 0.0
+        self.last_delivery_status = None
+        self.health = health
+        self.health_warning = None
 
     def armed_line(self) -> str:
         last = (self.cursor or {}).get("last_pushed_id")
@@ -240,7 +342,9 @@ class Channel:
             notes.append(_note(f"{skipped} older DMs not pushed, read the inbox"))
         for row in carried + pending:
             notes.append(_frame(row))
-            self.cursor["last_pushed_id"] = int(row["id"])
+            msg_id = int(row["id"])
+            self.cursor["last_pushed_id"] = msg_id
+            self.cursor.setdefault("pending_read_ids", []).append(msg_id)
         # Byte-identical cursors when quiet is off: never introduce the key
         # into a cursor that never had it.
         if quiet_on or "held_quiet" in self.cursor:
@@ -280,19 +384,41 @@ class Channel:
         self.cursor_path.write_text(json.dumps(self.cursor), encoding="utf-8")
 
     def _heartbeat(self, now: float, newest) -> None:
-        if now - self.last_heartbeat < HEARTBEAT_S and self.heartbeat_path.is_file():
+        pending = (self.cursor or {}).get("pending_read_ids")
+        if isinstance(pending, list) and pending:
+            drain = _load_cursor(self.inbox.with_name("drain_heartbeat.json")) or {}
+            read = drain.get("read_dm_ids")
+            if isinstance(read, list):
+                read_ids = {i for i in read if type(i) is int}
+                unread = [i for i in pending if type(i) is not int or i not in read_ids]
+                if unread != pending:
+                    self.cursor["pending_read_ids"] = pending = unread
+                    self._save()
+        status = "confirmed" if pending == [] else "unconfirmed"
+        due = now - self.last_heartbeat >= HEARTBEAT_S or not self.heartbeat_path.is_file()
+        if not due and status == self.last_delivery_status:
             return
+        if due and self.health:
+            warning = self.health()
+            if warning and warning != self.health_warning:
+                print(f"swarph channel DEAF: {warning}", file=sys.stderr)
+            self.health_warning = warning
         payload = {
             "pid": os.getpid(),
             "ts": now,
             "last_pushed_id": (self.cursor or {}).get("last_pushed_id"),
             "inbox_newest_id": newest,
+            "status": status,
         }
         if self.stall_since is not None and now - self.stall_since > STALL_S:
             payload["status"] = "STALLED"
+        if self.health_warning:
+            payload.update(status="DEAF", reason=self.health_warning)
         self.heartbeat_path.parent.mkdir(parents=True, exist_ok=True)
         self.heartbeat_path.write_text(json.dumps(payload), encoding="utf-8")
-        self.last_heartbeat = now
+        self.last_delivery_status = status
+        if due:
+            self.last_heartbeat = now
 
 
 def handle_line(line: str) -> dict | None:
@@ -384,6 +510,7 @@ def main(argv: list[str] | None = None) -> int:
         side / "inbox.log",
         side / "channel_cursor.json",
         side / "channel_heartbeat.json",
+        health=_local_health_check() if channel_serves() else None,
     )
     serve(chan)
     return 0

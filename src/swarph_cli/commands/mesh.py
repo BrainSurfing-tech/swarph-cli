@@ -4910,7 +4910,13 @@ def _monitor_iteration(state: MonitorState, *, poll_channels: bool = True) -> No
     # Both present as a frozen file, and during any rollout the second is the
     # COMMON case -- see _classify_drain_failure's `writer_lacks_heartbeat`.
     _write_cursor_atomic(state.heartbeat_path, {
-        "ts": time.time(), "iterations": state.iterations, "pid": os.getpid()})
+        "ts": time.time(), "iterations": state.iterations, "pid": os.getpid(),
+        # Exact receipts from this cell's bounded window; a high-water cursor
+        # or a row missing from the window is not evidence of read.
+        "read_dm_ids": [m["id"] for m in (window or [])
+                        if m.get("to_node") == state.self_name and m.get("read_at")
+                        and not m.get("channel") and type(m.get("id")) is int],
+    })
 
     # Card #513: detect a SECOND live session under this identity and raise ONE
     # alarm row. Per-cell, IN the monitor (not the send path). It NEVER kills
