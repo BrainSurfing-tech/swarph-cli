@@ -55,6 +55,19 @@ def _claim_keys(body):
         yield (body[:start], body[stop:]), amount
 
 
+def pair_candidate(files, hashes, origins, kind):
+    pair_hashes = {name: hashes.get(name) for name in files}
+    pair_origins = {name: origins.get(name) or "unknown" for name in files}
+    return {
+        "id": digest(json.dumps(list(pair_hashes.items()), separators=(",", ":")).encode()),
+        "files": list(files),
+        "hashes": pair_hashes,
+        "kind": kind,
+        "origins": pair_origins,
+        "route_to": sorted(set(pair_origins.values()) - {"unknown"}),
+    }
+
+
 def discover(notes: dict[str, str], manifest: dict, origins: dict[str, str]) -> list[dict]:
     """Find matching pairs using clone-manifest byte hashes, never note-derived origins."""
     hashes = {}
@@ -79,19 +92,7 @@ def discover(notes: dict[str, str], manifest: dict, origins: dict[str, str]) -> 
             for first in left:
                 for second in right:
                     kinds.setdefault(tuple(sorted((first, second))), "contradiction")
-    candidates = []
-    for files, kind in sorted(kinds.items()):
-        pair_hashes = {name: hashes[name] for name in files}
-        pair_origins = {name: origins.get(name) or "unknown" for name in files}
-        candidates.append({
-            "id": digest(json.dumps(list(pair_hashes.items()), separators=(",", ":")).encode()),
-            "files": list(files),
-            "hashes": pair_hashes,
-            "kind": kind,
-            "origins": pair_origins,
-            "route_to": sorted(set(pair_origins.values()) - {"unknown"}),
-        })
-    return candidates
+    return [pair_candidate(files, hashes, origins, kind) for files, kind in sorted(kinds.items())]
 
 
 _DECISIONS = ("accepted", "rejected")

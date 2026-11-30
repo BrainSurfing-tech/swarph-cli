@@ -182,6 +182,41 @@ both cases. Only counts and accounted usage leave the private proposal via
 the existing report. Failure to deliver it does not reset the recorded pair
 history. No current timer template is changed or armed by this adapter.
 
+### Optional v1 candidate feed
+
+Pass `--v1-proposals DIR` to read v1's `merges[].files` from its dated
+`proposal.json` files (normally under
+`$HOME/swarph_state/memory-secretary/proposals`). This reads but does not
+change v1 files. It imports candidate names, not v1 notes, scores or proposed
+edits; the judge's text comes exclusively from Dreaming's sealed clone.
+Keep the v1 source, proposal output and state outside the corpus and keep
+all writes outside the v1 source.
+
+The first run seeds from all dated proposals, oldest first; later runs read
+only the latest proposal. A missing note or an old content hash makes that
+entry stale, so it is never sent. Previously attempted pairs are not sent
+again even if there is no usable provider reply. Human decisions still use
+the same three states, and a new pair of content hashes gets a new identity.
+Never-attempted, current pairs deferred by the cap are eligible oldest-first
+on the next night. An interrupted dispatch is held for human review rather
+than automatically replayed.
+
+For this feed, the default hard ceilings are 100 attempts (retries included),
+820,000 metered units and USD 0.40 per UTC night. A lower policy `max_calls`
+or explicit `--token-cap` narrows the cap. The planner fits the oldest prefix
+by the existing gate's worst-case reservation; it does not assume a provider
+refund, and retries share the same bounds. The judge and non-feed defaults
+are unchanged. Only counts, status and accounted usage leave private output
+via the optional card report.
+
+An existing v2 egress policy does not cover this feed. For live use the
+private policy must additionally have `v1_proposals` set to the canonical
+absolute source directory, along with the existing explicit egress approvals
+and reviewed `people` aliases. Use synthetic or sealed scratch copies and
+leave egress unset for offline checks. Installation and the first egress
+require separate commander approval and an offline scrub proof; this change
+does not modify or install either timer.
+
 ## Operator-only nightly templates
 
 `deploy/dreaming/swarph-dreaming@.service` and `.timer` are shipped, not installed.

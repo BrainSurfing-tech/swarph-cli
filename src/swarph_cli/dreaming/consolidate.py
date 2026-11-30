@@ -78,30 +78,43 @@ def notify(args, report):
         raise Refused("card report delivery failed")
 
 
-def state_path(args, corpus):
+def state_path(args, corpus, read_only_root=None):
     if not re.fullmatch(r"[\w.-]+", args.cell) or args.cell in {".", ".."}:
         raise Refused("invalid cell name")
     root = Path(args.state_root) if args.state_root else Path.home() / ".local/state/swarph/dreaming"
     path = root.resolve() / args.cell / store.digest(str(corpus).encode())[:24]
     if path == corpus or corpus in path.parents:
         raise Refused("state must be outside the corpus")
+    if read_only_root and (path == read_only_root or read_only_root in path.parents):
+        raise Refused("state must be outside the v1 proposal directory")
     return store.private_dir(path)
 
 
 def execute(args):
     try:
-        from swarph_cli.dreaming import hipposeek
+        from swarph_cli.dreaming import hipposeek, hipposeek_feed
         is_hippo = args.action == "propose" and args.harness == "deepseek"
+        feed = getattr(args, "v1_proposals", None)
         if args.action == "propose" and args.harness not in {"claude", "codex", "deepseek"}:
             raise Refused("only isolated claude/codex or policy-bound DeepSeek transports are supported")
         if args.action == "propose" and not is_hippo and any((
-                args.hipposeek_policy, args.pair_decisions, args.allow_deepseek_egress)):
+                args.hipposeek_policy, args.pair_decisions, args.allow_deepseek_egress, feed)):
             raise Refused("HippoSeek options require the DeepSeek proposal harness")
         corpus = Path(args.corpus).resolve()
+        if feed is not None:
+            feed = Path(feed).expanduser()
+            if feed.is_symlink() or not feed.is_dir():
+                raise Refused("v1 proposal root must be a real directory")
+            feed = feed.resolve()
+            if feed == corpus or feed in corpus.parents or corpus in feed.parents:
+                raise Refused("v1 proposal directory must be separate from the corpus")
+            args.v1_proposals = feed
+        if args.action == "propose" and args.token_cap is None:
+            args.token_cap = hipposeek_feed.TOKEN_CAP if feed else 32000
         with store.corpus_lock(corpus):
             policy = hipposeek.load_policy(args, corpus) if is_hippo else None
             owner_record = hipposeek.check_owner(args.cell, corpus, policy)
-            state = state_path(args, corpus)
+            state = state_path(args, corpus, feed)
             hipposeek.bind_state(args.cell, corpus, state, owner_record, policy)
             if args.action == "recall-score":
                 print(json.dumps(measure.score(args, state)))
@@ -116,6 +129,8 @@ def execute(args):
             out = Path(destination).resolve()
             if out == corpus or corpus in out.parents:
                 raise Refused("proposal must be outside the corpus")
+            if feed and (out == feed or feed in out.parents):
+                raise Refused("proposal output must be outside the v1 proposal directory")
             if args.action == "apply":
                 manifest = json.loads((out / "clone-manifest.json").read_text())
                 if manifest["source"] != str(corpus):
