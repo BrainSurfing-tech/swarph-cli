@@ -12,9 +12,10 @@ Process-inspection boundaries:
   every cell and follow-up lookup.
 - Where genuine argv is unavailable (no `/proc`), `_process_cmdlines()` returns
   `_FlattenedCmdline` lines; `main()`, `scan()`, and `_watching()` credit no
-  monitor push sink for them, `main()` prints one stderr diagnostic (`genuine
-  argv unavailable (no /proc); monitor push sinks are unverifiable and not
-  credited`), and `_waits_on` is unchanged.
+  monitor push sink for them, `main()` prints one stderr diagnostic stating
+  the count only when at least one flattened line is an anchored `swarph`
+  monitor candidate carrying a `tmux:`, `muse:`, or `codex:` deliver sink
+  (staying silent on stderr otherwise), and `_waits_on` is unchanged.
 - Plain `str` entries passed directly to `scan()` or `_watching()` represent
   `shlex`-quoted argv strings (recoverable token boundaries), never unquoted
   `ps` output.
@@ -298,10 +299,12 @@ class _FlattenedCmdline:
         return NotImplemented
 
 
-_NO_PROC_DIAGNOSTIC = (
-    "wake_watchdog: genuine argv unavailable (no /proc); "
-    "monitor push sinks are unverifiable and not credited"
-)
+def _format_no_proc_diagnostic(count: int) -> str:
+    noun = "monitor push-sink candidate" if count == 1 else "monitor push-sink candidates"
+    return (
+        f"wake_watchdog: genuine argv unavailable (no /proc); "
+        f"{count} {noun} unverifiable and not credited"
+    )
 
 
 def _process_cmdlines(proc_root: Path | None = None) -> list[list[str]] | list[_FlattenedCmdline]:
@@ -504,6 +507,35 @@ def _is_push_sink(value: str) -> bool:
     )
 
 
+def _is_deliver_flag(token: str) -> bool:
+    return len(token) >= 3 and "--deliver".startswith(token)
+
+
+def _is_flattened_push_monitor_candidate(parts: list[str]) -> bool:
+    """True when a flattened `ps` line is an anchored swarph monitor
+    candidate carrying a `tmux:`, `muse:`, or `codex:` deliver sink."""
+    args = _swarph_subcommand(parts)
+    if args[:2] != ["monitor", "start"]:
+        return False
+    rest = args[2:]
+    idx = 0
+    while idx < len(rest):
+        tok = rest[idx]
+        if tok == "--":
+            break
+        if _is_deliver_flag(tok):
+            if idx + 1 < len(rest) and _is_push_sink(rest[idx + 1]):
+                return True
+            idx += 2
+            continue
+        if "=" in tok:
+            flag, value = tok.split("=", 1)
+            if _is_deliver_flag(flag) and _is_push_sink(value):
+                return True
+        idx += 1
+    return False
+
+
 def _parse_monitor_start(
     rest: list[str],
     *,
@@ -546,15 +578,17 @@ def _resolve_push_monitor_cells(candidates: tuple[list[str], ...]) -> frozenset[
 class _ProcessSnapshot:
     """Materialized process snapshot with lazy once-per-snapshot monitor parsing."""
 
-    __slots__ = ("word_entries", "monitor_candidates", "_push_cells")
+    __slots__ = ("word_entries", "monitor_candidates", "unverified_push_monitors", "_push_cells")
 
     def __init__(
         self,
         word_entries: tuple[list[str], ...],
         monitor_candidates: tuple[list[str], ...],
+        unverified_push_monitors: int = 0,
     ) -> None:
         self.word_entries = word_entries
         self.monitor_candidates = monitor_candidates
+        self.unverified_push_monitors = unverified_push_monitors
         self._push_cells: frozenset[str] | None = None
 
     def has_push_monitor(self, cell: str) -> bool:
@@ -571,9 +605,13 @@ def _snapshot_cmdlines(
     """Materialize process entries once for reuse across cells and follow-ups."""
     word_entries: list[list[str]] = []
     monitor_candidates: list[list[str]] = []
+    unverified_push_monitors = 0
     for cmd in cmdlines:
         if isinstance(cmd, _FlattenedCmdline):
-            word_entries.append(cmd.text.split())
+            parts = cmd.text.split()
+            word_entries.append(parts)
+            if _is_flattened_push_monitor_candidate(parts):
+                unverified_push_monitors += 1
             continue
         if isinstance(cmd, str):
             word_entries.append(cmd.split())
@@ -587,7 +625,11 @@ def _snapshot_cmdlines(
         args = _swarph_subcommand(argv)
         if args[:2] == ["monitor", "start"]:
             monitor_candidates.append(args[2:])
-    return _ProcessSnapshot(tuple(word_entries), tuple(monitor_candidates))
+    return _ProcessSnapshot(
+        tuple(word_entries),
+        tuple(monitor_candidates),
+        unverified_push_monitors=unverified_push_monitors,
+    )
 
 
 def _monitor_sink_pushes(parts: list[str], cell: str) -> bool:
@@ -1585,9 +1627,13 @@ def main(argv: list[str] | None = None) -> int:
         os.path.expanduser("~/.local/state/wake-watchdog.json")))
     import time
     proc_root = _resolve_proc_root(None)
-    if not _parent_readable(proc_root):
-        print(_NO_PROC_DIAGNOSTIC, file=sys.stderr, flush=True)
     snapshot = _snapshot_cmdlines(_process_cmdlines(proc_root))
+    if snapshot.unverified_push_monitors:
+        print(
+            _format_no_proc_diagnostic(snapshot.unverified_push_monitors),
+            file=sys.stderr,
+            flush=True,
+        )
     timers = _timer_lines()
     crontab = _crontab()
     cells = cells_under(root)
