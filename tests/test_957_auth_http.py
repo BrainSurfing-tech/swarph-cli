@@ -130,34 +130,32 @@ def test_5_on_box_only_refuses_external_until_named(monkeypatch):
     assert runnable and not any("on_box_only" in w for w in warnings)
 
 
-def test_6_spend_cap_stops_before_the_fifth_dispatch(monkeypatch):
+def test_6_priced_typed_arm_refuses_before_any_capped_dispatch(monkeypatch):
     monkeypatch.setenv("JEV_API_KEY", TOKEN)
 
     def transport(url, headers, raw):
-        return 200, "OK", json.dumps({
-            "answers": {"answer": {"choice": "YES"}},
-            "usage": {"input_tokens": 1_000_000, "output_tokens": 0},
-        }).encode()
+        pytest.fail("unproven typed arm dispatched under a hard cap")
 
     arm = _arm(transport=transport, price={"in_per_mtok": 0.03, "out_per_mtok": 0, "source": "fake"})
     result = run_pack([_spec(arm)], _pack(n=6), {}, max_usd=0.10)
-    assert arm.calls == 4
+    assert arm.calls == 0
     rows = result["detail"]["jev"]
-    assert sum(1 for r in rows if r.get("not_run") == "spend_cap") == 2
-    assert result["partial"] == "spend_cap"
+    assert [r["not_run"] for r in rows] == ["uncapped_backend"] * 6
+    assert result["partial"] == "uncapped_backend"
     assert result["exit_code"] == 1
-    assert result["board"][0]["partial"] == "spend_cap"
+    assert result["board"][0]["partial"] == "uncapped_backend"
 
 
-def test_7_unpriced_arm_is_refused_under_a_cap(monkeypatch):
+def test_7_allow_unpriced_cannot_bypass_a_hard_cap(monkeypatch):
     monkeypatch.setenv("JEV_API_KEY", TOKEN)
     arm = _arm(price=None)
     runnable, warnings = preflight([_spec(arm)], {}, pack=_pack(), max_usd=0.10)
     assert runnable == []
-    assert any("unpriced" in w for w in warnings)
-    runnable, _ = preflight(
+    assert any("no proven single-attempt cost bound" in w for w in warnings)
+    runnable, override_warnings = preflight(
         [_spec(arm)], {}, pack=_pack(), max_usd=0.10, allow_unpriced={"jev"})
-    assert runnable
+    assert runnable == []
+    assert override_warnings == warnings
     assert arm.calls == 0
 
 
