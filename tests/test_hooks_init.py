@@ -67,7 +67,7 @@ def test_init_installs_recommended_set(tmp_path):
 
     # both bindings present in settings
     settings = _load_settings(settings_path)
-    assert len(_binding_command(settings, "StopFailure", "rate_limit")) == 1
+    assert len(_binding_command(settings, "StopFailure", "")) == 1
     assert len(_binding_command(settings, "Stop", "")) == 1
 
     # list_hooks confirms installed
@@ -112,7 +112,7 @@ def test_init_idempotent(tmp_path):
 
     settings = _load_settings(settings_path)
     # no duplicate actions — each binding's hooks[] length 1 after two runs
-    assert len(_binding_command(settings, "StopFailure", "rate_limit")) == 1
+    assert len(_binding_command(settings, "StopFailure", "")) == 1
     assert len(_binding_command(settings, "Stop", "")) == 1
     assert len(_binding_command(settings, "PreToolUse", "Bash")) == 1
 

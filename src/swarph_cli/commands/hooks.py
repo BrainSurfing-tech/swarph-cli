@@ -13,7 +13,7 @@ Claude Code's settings.json hook shape::
     {
       "hooks": {
         "StopFailure": [
-          { "matcher": "rate_limit",
+          { "matcher": "",
             "hooks": [ { "type": "command",
                          "command": "~/.swarph/hooks/cell-resilience.sh" } ] }
         ],
@@ -67,12 +67,12 @@ class HookBinding:
     """One event/matcher wiring for a hook script.
 
     A single script may be bound to MULTIPLE (event, matcher) pairs — e.g.
-    ``cell-resilience`` listens on both ``StopFailure``/``rate_limit`` and
-    ``Stop``/``""``. ``matcher == ""`` means match-all.
+    ``cell-resilience`` listens on both ``StopFailure`` and ``Stop`` with
+    ``matcher == ""`` (match-all).
     """
 
     event: str  # "StopFailure" | "Stop" | ...
-    matcher: str  # "rate_limit" | "" (= all)
+    matcher: str  # e.g. "Bash" or "" (= all)
 
 
 @dataclass(frozen=True)
@@ -100,8 +100,7 @@ class HookBundle:
 # The bundled cell-resilience script. POSIX sh. Observational only: it
 # records WHY a session went idle (failure vs normal completion) into the
 # watchdog's state home so a wake-on-throttle loop can read it. It MUST NOT
-# fail the session — every path exits 0, and jq is optional (a printf/sed
-# fallback handles the flat hook-stdin JSON when jq is absent).
+# fail the session — every path exits 0, and jq is optional.
 _CELL_RESILIENCE_SH = r"""#!/bin/sh
 # cell-resilience.sh — swarph bundled Claude Code hook (StopFailure/Stop).
 #
@@ -110,8 +109,8 @@ _CELL_RESILIENCE_SH = r"""#!/bin/sh
 # as {"session","reason","hook_event","ts"}, with "error" for recognized
 # Claude Code error identifiers. Rate limits keep the watchdog's "throttle"
 # reason; other recognized StopFailure errors keep their own identifier.
-# Observational: never blocks, always exits 0. jq used if present, else a
-# printf/sed fallback parses the flat hook-stdin JSON shape.
+# Observational: never blocks, always exits 0. Without jq, retain the validated
+# JSON string literals from the flat hook payload rather than unescaping them.
 
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/swarph"
 mkdir -p "$STATE_DIR" 2>/dev/null || true
@@ -119,46 +118,69 @@ mkdir -p "$STATE_DIR" 2>/dev/null || true
 PAYLOAD=$(cat 2>/dev/null)
 TS=$(date +%s 2>/dev/null || echo 0)
 
-SESSION=""
-EVENT=""
 if command -v jq >/dev/null 2>&1; then
-    SESSION=$(printf '%s' "$PAYLOAD" | jq -r '.session_id // ""' 2>/dev/null)
-    EVENT=$(printf '%s' "$PAYLOAD" | jq -r '.hook_event_name // ""' 2>/dev/null)
+    HAS_JQ=1
+    SESSION_JSON=$(printf '%s' "$PAYLOAD" | jq -c '.session_id | strings // ""' 2>/dev/null)
+    EVENT_JSON=$(printf '%s' "$PAYLOAD" | jq -c '.hook_event_name | strings // ""' 2>/dev/null)
     ERROR=$(printf '%s' "$PAYLOAD" | jq -r '[.error, .error_type] | map(strings | select(length > 0)) | first // ""' 2>/dev/null)
 else
-    # shortcut: only flat, unescaped fields, require a JSON parser for nested or escaped fields.
-    _extract() {
-        printf '%s' "$PAYLOAD" \
-            | tr ',' '\n' \
-            | sed -n 's/^[[:space:]{]*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"\\]*\)"[[:space:]}]*$/\1/p' \
-            | head -n 1
+    HAS_JQ=0
+    _JSON_STRING='"([^"\\[:cntrl:]]|\\(["\\/bfnrt]|u[0-9a-fA-F]{4}))*"'
+    _JSON_SCALAR="$_JSON_STRING|true|false|null|-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][-+]?[0-9]+)?"
+    _extract_literal() {
+        # shortcut: scan only top-level scalar fields; use jq for nested payloads.
+        printf '%s\n' "$PAYLOAD" | tr '\n' ' ' | LC_ALL=C sed -nE "
+:field
+s@^[[:space:]]*\{[[:space:]]*\"$1\"[[:space:]]*:[[:space:]]*($_JSON_STRING)[[:space:]]*[,}].*@\1@p
+t done
+s@^[[:space:]]*\{[[:space:]]*${_JSON_STRING}[[:space:]]*:[[:space:]]*($_JSON_SCALAR)[[:space:]]*,@{@
+t field
+:done
+"
     }
-    SESSION=$(_extract session_id)
-    EVENT=$(_extract hook_event_name)
-    ERROR=$(_extract error)
-    ERROR=${ERROR:-$(_extract error_type)}
+    SESSION_JSON=$(_extract_literal session_id)
+    EVENT_JSON=$(_extract_literal hook_event_name)
+    ERROR=$(_extract_literal error)
+    if [ -z "$ERROR" ] || [ "$ERROR" = '""' ]; then
+        ERROR=$(_extract_literal error_type)
+    fi
+    ERROR=${ERROR#\"}
+    ERROR=${ERROR%\"}
 fi
+SESSION_JSON=${SESSION_JSON:-'""'}
+EVENT_JSON=${EVENT_JSON:-'""'}
 
 REASON="normal"
-if [ "$EVENT" = "StopFailure" ] || [ "$ERROR" = "rate_limit" ]; then
+if [ "$EVENT_JSON" = '"StopFailure"' ] || [ "$ERROR" = "rate_limit" ]; then
     REASON="throttle"
 fi
 
 # Persist only documented identifiers, never arbitrary strings or error_details.
-ERROR_FIELD=""
+RECORDED_ERROR=""
 case "$ERROR" in
     rate_limit|authentication_failed|oauth_org_not_allowed|account_on_hold|billing_error|\
     invalid_request|model_not_found|server_error|max_output_tokens|cloud_credential_error|unknown)
-        ERROR_FIELD=",\"error\":\"$ERROR\""
-        if [ "$EVENT" = "StopFailure" ] && [ "$ERROR" != "rate_limit" ]; then
+        RECORDED_ERROR="$ERROR"
+        if [ "$EVENT_JSON" = '"StopFailure"' ] && [ "$ERROR" != "rate_limit" ]; then
             REASON="$ERROR"
         fi
         ;;
 esac
 
-printf '{"session":"%s","reason":"%s","hook_event":"%s","ts":%s%s}\n' \
-    "$SESSION" "$REASON" "$EVENT" "$TS" "$ERROR_FIELD" \
-    > "$STATE_DIR/idle_since.json" 2>/dev/null || true
+if [ "$HAS_JQ" = 1 ]; then
+    MARKER=$(jq -nc --arg reason "$REASON" --arg error "$RECORDED_ERROR" \
+        --argjson session "$SESSION_JSON" --argjson event "$EVENT_JSON" --argjson ts "$TS" \
+        '{session:$session, reason:$reason, hook_event:$event, ts:$ts} +
+         (if $error == "" then {} else {error:$error} end)' 2>/dev/null) || exit 0
+else
+    ERROR_FIELD=""
+    if [ -n "$RECORDED_ERROR" ]; then
+        ERROR_FIELD=",\"error\":\"$RECORDED_ERROR\""
+    fi
+    MARKER=$(printf '{"session":%s,"reason":"%s","hook_event":%s,"ts":%s%s}' \
+        "$SESSION_JSON" "$REASON" "$EVENT_JSON" "$TS" "$ERROR_FIELD")
+fi
+printf '%s\n' "$MARKER" 2>/dev/null > "$STATE_DIR/idle_since.json" || true
 
 exit 0
 """
@@ -259,7 +281,7 @@ BUILTIN_HOOKS: dict = {
         script_name="cell-resilience.sh",
         script_body=_CELL_RESILIENCE_SH,
         bindings=(
-            HookBinding("StopFailure", "rate_limit"),
+            HookBinding("StopFailure", ""),
             HookBinding("Stop", ""),
         ),
     ),
@@ -517,7 +539,7 @@ def _unmerge_hook(settings: dict, event: str, matcher: str, command: str) -> dic
 
 
 def _drop_command_outside_bindings(settings: dict, commands, bundle: HookBundle) -> dict:
-    """Remove this bundle's command strings from events it does not declare.
+    """Remove this bundle's command strings from undeclared event/matcher pairs.
 
     ``_merge_hook`` only adds. A binding deleted from the bundle would
     otherwise survive the next install, which is how the retired codegraph
@@ -792,7 +814,7 @@ def install_hook(
     settings = _load_settings(settings_path)
     for b in bundle.bindings:
         settings = _merge_hook(settings, b.event, b.matcher, command)
-    # Drop this command from every event the bundle no longer declares.
+    # Drop this command from every event/matcher pair the bundle no longer declares.
     # Otherwise a retired binding (codegraph UserPromptSubmit/Stop, #825)
     # stays forever, and the next add puts it back if it was removed by hand.
     settings = _drop_command_outside_bindings(

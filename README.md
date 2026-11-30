@@ -777,7 +777,9 @@ lookups, doubling the cost the hook exists to cut.
 
 **Trust model.** Three tiers: `builtin` (trusted, bundled with swarph-cli — installs without a prompt), `local` (a bundle dir you point at — shown then confirmed before any write), and `published`/`@cell/name` (**fails closed in v1** — never installs another cell's unreviewed code). Signed-publisher identity plus a publish-time security gate is the v2 model.
 
-**Bundled `cell-resilience`.** Binds `StopFailure`/`rate_limit` + `Stop`/`(all)` to a script that writes `$XDG_STATE_HOME/swarph/idle_since.json` (`{"session","reason","hook_event","ts"}`, plus `error` for recognized identifiers). A rate limit still yields `reason=throttle` for the watchdog's `--dm-wake`; if the script receives another recognized `StopFailure` error, it uses that identifier as the reason. A normal `Stop` yields `reason=normal`. Observational only: it never blocks the session and always exits 0 (jq if present, printf/sed fallback otherwise).
+**Bundled `cell-resilience`.** Listens to all `StopFailure` and `Stop` events and writes `$XDG_STATE_HOME/swarph/idle_since.json` (`{"session","reason","hook_event","ts"}`, plus `error` for recognized identifiers). A rate limit still yields `reason=throttle` for the watchdog's `--dm-wake`; another recognized `StopFailure` error uses its identifier as the reason. A normal `Stop` yields `reason=normal`. Observational only: it never blocks the session and always exits 0.
+
+After upgrading swarph-cli on an existing cell, reinstall with `swarph hooks add cell-resilience` (or `swarph hooks init`), then restart Claude Code. Reinstalling replaces the old `rate_limit`-only binding without removing other hooks.
 
 **Activation caveat.** A freshly-installed hook does not go live in the current session — Claude Code can't hot-load it. Reopen `/hooks` (or restart the session) once to activate.
 

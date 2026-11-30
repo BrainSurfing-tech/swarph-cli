@@ -67,7 +67,7 @@ def test_builtin_hook_installs(tmp_path):
     hooks = settings["hooks"]
 
     sf = hooks["StopFailure"]
-    assert sf[0]["matcher"] == "rate_limit"
+    assert sf[0]["matcher"] == ""
     _assert_command(sf[0]["hooks"][0]["command"])
 
     st = hooks["Stop"]
