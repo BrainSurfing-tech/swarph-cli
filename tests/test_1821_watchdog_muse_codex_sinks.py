@@ -277,7 +277,12 @@ def test_non_wake_monitor_allows_outage(tmp_path, cell, argv):
 
 
 from swarph_cli.commands.monitor import _build_parser  # noqa: E402
-from swarph_cli.scripts.wake_watchdog import _monitor_sink_pushes  # noqa: E402
+from swarph_cli.scripts import wake_watchdog  # noqa: E402
+from swarph_cli.scripts.wake_watchdog import (  # noqa: E402
+    _monitor_sink_pushes,
+    _process_cmdlines,
+    _read_proc_argv,
+)
 
 
 def _two_cell_inboxes(tmp_path, first: str, second: str) -> dict[str, str]:
@@ -285,6 +290,22 @@ def _two_cell_inboxes(tmp_path, first: str, second: str) -> dict[str, str]:
         first: str(tmp_path / first / "mesh-sidecar" / "inbox.log"),
         second: str(tmp_path / second / "mesh-sidecar" / "inbox.log"),
     }
+
+
+def _write_proc_cmdline(proc_root, pid: int, argv: list[str] | bytes) -> None:
+    proc_dir = proc_root / str(pid)
+    proc_dir.mkdir(parents=True, exist_ok=True)
+    raw = argv if isinstance(argv, bytes) else ("\0".join(argv) + "\0").encode("utf-8")
+    (proc_dir / "cmdline").write_bytes(raw)
+
+
+def _setup_state_inboxes(tmp_path, *cells: str):
+    root = tmp_path / "state_root"
+    for cell in cells:
+        inbox = root / cell / "mesh-sidecar" / "inbox.log"
+        inbox.parent.mkdir(parents=True, exist_ok=True)
+        inbox.write_text("", encoding="utf-8")
+    return root
 
 
 @pytest.mark.parametrize(
@@ -320,12 +341,16 @@ def test_duplicate_as_last_wins_across_sinks_and_spellings(
     assert parsed.self_name != loser
 
     cells = _two_cell_inboxes(tmp_path, loser, winner)
-    listing = [shlex.join(argv)]
     state = {}
-    assert scan(cells, listing, state, now=0) == []
-    assert scan(cells, listing, state, now=120) == [loser]
+    assert scan(cells, [argv], state, now=0) == []
+    assert scan(cells, [argv], state, now=120) == [loser]
     assert state[winner]["missing_since"] is None
     assert state[winner].get("outage") is not True
+
+    flat_state = {}
+    flat_listing = [shlex.join(argv)]
+    assert scan(cells, flat_listing, flat_state, now=0) == []
+    assert set(scan(cells, flat_listing, flat_state, now=120)) == {loser, winner}
 
 
 @pytest.mark.parametrize("sink", [TMUX_SINK, MUSE_SINK, CODEX_SINK], ids=["tmux", "muse", "codex"])
@@ -351,12 +376,16 @@ def test_duplicate_as_position_variations(tmp_path, sink, build_tail, winner, lo
     assert parsed.self_name != loser
 
     cells = _two_cell_inboxes(tmp_path, loser, winner)
-    listing = [shlex.join(argv)]
     state = {}
-    assert scan(cells, listing, state, now=0) == []
-    assert scan(cells, listing, state, now=120) == [loser]
+    assert scan(cells, [argv], state, now=0) == []
+    assert scan(cells, [argv], state, now=120) == [loser]
     assert state[winner]["missing_since"] is None
     assert state[winner].get("outage") is not True
+
+    flat_state = {}
+    flat_listing = [shlex.join(argv)]
+    assert scan(cells, flat_listing, flat_state, now=0) == []
+    assert set(scan(cells, flat_listing, flat_state, now=120)) == {loser, winner}
 
 
 @pytest.mark.parametrize(
@@ -388,9 +417,15 @@ def test_duplicate_as_position_variations(tmp_path, sink, build_tail, winner, lo
         ),
         pytest.param(
             ["--as", "alpha", "--deliver=muse:x", "--", "--as", "beta"],
-            ("alpha",),
-            ("beta",),
+            (),
+            ("alpha", "beta"),
             id="trailing-as-after-double-dash",
+        ),
+        pytest.param(
+            ["--as", "alpha", "--deliver=muse:x", "--"],
+            (),
+            ("alpha",),
+            id="bare-double-dash-terminator",
         ),
         pytest.param(
             ["--deliver", "--as", "alpha"],
@@ -478,3 +513,191 @@ def test_as_after_deliver_positive_control_and_meta_muse_live_argv():
     ]
     assert _monitor_sink_pushes(live_argv, MUSE_CELL) is True
     assert _monitor_sink_pushes(live_argv, "other-cell") is False
+
+
+@pytest.mark.parametrize(
+    ("sink_kind", "sink"),
+    [
+        ("tmux", TMUX_SINK),
+        ("muse", MUSE_SINK),
+        ("codex", CODEX_SINK),
+    ],
+)
+@pytest.mark.parametrize(
+    ("deliver_args_fn", "abbr_args"),
+    [
+        (lambda s: [f"--deliver={s}"], ["--a=beta"]),
+        (lambda s: ["--deliver", s], ["--a=beta"]),
+        (lambda s: [f"--deliver={s}"], ["--a", "beta"]),
+        (lambda s: ["--deliver", s], ["--a", "beta"]),
+    ],
+    ids=["eq-deliver-eq-a", "space-deliver-eq-a", "eq-deliver-space-a", "space-deliver-space-a"],
+)
+def test_7211_abbreviated_as_matches_real_parser_and_proc_scan(
+    tmp_path, sink_kind, sink, deliver_args_fn, abbr_args,
+):
+    tail = ["--as", "alpha", *deliver_args_fn(sink), *abbr_args]
+    argv = [*PYTHON_MODULE, "monitor", "start", *tail]
+
+    parsed = _build_parser().parse_args(["start", *tail])
+    assert parsed.self_name == "beta"
+    assert _monitor_sink_pushes(argv, "beta") is True, sink_kind
+    assert _monitor_sink_pushes(argv, "alpha") is False, sink_kind
+
+    proc_root = tmp_path / "proc"
+    _write_proc_cmdline(proc_root, 1001, argv)
+    cmdlines = _process_cmdlines(proc_root)
+    assert cmdlines == [argv]
+
+    cells = _two_cell_inboxes(tmp_path, "alpha", "beta")
+    state = {}
+    assert scan(cells, cmdlines, state, now=0, proc_root=proc_root) == []
+    assert scan(cells, cmdlines, state, now=120, proc_root=proc_root) == ["alpha"]
+    assert state["beta"]["missing_since"] is None
+    assert state["beta"].get("outage") is not True
+
+
+@pytest.mark.parametrize(
+    ("sink_kind", "sink"),
+    [
+        ("tmux", TMUX_SINK),
+        ("muse", MUSE_SINK),
+        ("codex", CODEX_SINK),
+    ],
+)
+def test_proc_nul_argv_state_dir_with_fake_as_preserves_identity(
+    tmp_path, monkeypatch, capsys, sink_kind, sink,
+):
+    argv = [
+        "/usr/bin/python3",
+        "-m",
+        "swarph_cli",
+        "monitor",
+        "start",
+        "--as",
+        "alpha",
+        "--state-dir",
+        "/scratch/path --as beta",
+        "--deliver",
+        sink,
+    ]
+    parsed = _build_parser().parse_args(["start", *argv[5:]])
+    assert parsed.self_name == "alpha"
+    assert parsed.state_dir == "/scratch/path --as beta"
+
+    proc_root = tmp_path / "proc"
+    _write_proc_cmdline(proc_root, 2001, argv)
+    cmdlines = _process_cmdlines(proc_root)
+    assert cmdlines == [argv], sink_kind
+
+    cells = _two_cell_inboxes(tmp_path, "alpha", "beta")
+    state = {}
+    assert scan(cells, cmdlines, state, now=0, proc_root=proc_root) == []
+    assert scan(cells, cmdlines, state, now=120, proc_root=proc_root) == ["beta"]
+    assert state["alpha"]["missing_since"] is None
+    assert state["alpha"].get("outage") is not True
+
+    state_root = _setup_state_inboxes(tmp_path, "alpha", "beta")
+    monkeypatch.setenv("WAKE_WATCHDOG_PROC", str(proc_root))
+    monkeypatch.setenv("SWARPH_STATE_ROOT", str(state_root))
+    monkeypatch.setenv("WAKE_WATCHDOG_STATE", str(tmp_path / "watchdog.json"))
+    monkeypatch.setenv("MESH_GATEWAY_URL", "")
+    monkeypatch.setenv("WAKE_WATCHDOG_ESCALATE", "other-peer")
+    monkeypatch.setattr(wake_watchdog, "_timer_lines", lambda: [])
+    monkeypatch.setattr(wake_watchdog, "_crontab", lambda: "")
+
+    rc = wake_watchdog.main(["--dry-run"])
+    assert rc == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out == ["beta"]
+
+
+def test_non_linux_flattened_ps_fallback_refuses_ambiguous_identity(tmp_path, monkeypatch):
+    missing_proc = tmp_path / "no-such-proc"
+    flat_line = "swarph monitor start --as alpha --state-dir /scratch/path --as beta --deliver muse:x"
+    monkeypatch.setattr(wake_watchdog, "_listing", lambda _argv: flat_line + "\n")
+
+    cmdlines = _process_cmdlines(missing_proc)
+    assert cmdlines == [flat_line]
+    assert _monitor_sink_pushes(flat_line.split(), "alpha", flattened=True) is False
+    assert _monitor_sink_pushes(flat_line.split(), "beta", flattened=True) is False
+
+    cells = _two_cell_inboxes(tmp_path, "alpha", "beta")
+    state = {}
+    assert scan(cells, cmdlines, state, now=0, proc_root=missing_proc) == []
+    assert scan(cells, cmdlines, state, now=120, proc_root=missing_proc) == ["alpha", "beta"]
+
+
+def test_parser_system_exit_and_empty_nul_arg_edge_cases(tmp_path, capsys):
+    for flag in ("--help", "-h"):
+        assert _monitor_sink_pushes([*SWARPH_BIN, "monitor", "start", flag], "alpha") is False
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+
+    assert _monitor_sink_pushes(
+        [*SWARPH_BIN, "monitor", "start", "--as", "alpha", "--deliver=muse:x", "--poll-s", "notanint"],
+        "alpha",
+    ) is False
+
+    proc_root = tmp_path / "proc"
+    empty_as_raw = b"/usr/bin/python3\0-m\0swarph_cli\0monitor\0start\0--as\0alpha\0--as\0\0--deliver\0muse:x\0"
+    _write_proc_cmdline(proc_root, 3001, empty_as_raw)
+    empty_as_argv = _read_proc_argv(proc_root / "3001" / "cmdline")
+    assert empty_as_argv == [
+        "/usr/bin/python3", "-m", "swarph_cli", "monitor", "start",
+        "--as", "alpha", "--as", "", "--deliver", "muse:x",
+    ]
+    assert _monitor_sink_pushes(empty_as_argv, "alpha") is False
+    assert _monitor_sink_pushes(empty_as_argv, "") is False
+
+    empty_state_dir_raw = (
+        b"/usr/bin/python3\0-m\0swarph_cli\0monitor\0start\0--as\0alpha\0--state-dir\0\0--deliver\0muse:x\0"
+    )
+    _write_proc_cmdline(proc_root, 3002, empty_state_dir_raw)
+    empty_state_dir_argv = _read_proc_argv(proc_root / "3002" / "cmdline")
+    assert empty_state_dir_argv == [
+        "/usr/bin/python3", "-m", "swarph_cli", "monitor", "start",
+        "--as", "alpha", "--state-dir", "", "--deliver", "muse:x",
+    ]
+    assert _monitor_sink_pushes(empty_state_dir_argv, "alpha") is True
+
+
+def test_meta_muse_live_proc_cmdline_scan_and_dry_run_main(tmp_path, monkeypatch, capsys):
+    live_argv = [
+        "/usr/bin/python3",
+        "-m",
+        "swarph_cli",
+        "monitor",
+        "start",
+        "--as",
+        MUSE_CELL,
+        "--deliver",
+        MUSE_SINK,
+        "--deliver",
+        "pull",
+    ]
+    proc_root = tmp_path / "proc"
+    _write_proc_cmdline(proc_root, 4093063, live_argv)
+
+    cmdlines = _process_cmdlines(proc_root)
+    assert cmdlines == [live_argv]
+
+    cells = _two_cell_inboxes(tmp_path, MUSE_CELL, "other-cell")
+    state = {}
+    assert scan(cells, cmdlines, state, now=0, proc_root=proc_root) == []
+    assert scan(cells, cmdlines, state, now=120, proc_root=proc_root) == ["other-cell"]
+    assert state[MUSE_CELL]["missing_since"] is None
+    assert state[MUSE_CELL].get("outage") is not True
+
+    state_root = _setup_state_inboxes(tmp_path, MUSE_CELL, "other-cell")
+    monkeypatch.setenv("WAKE_WATCHDOG_PROC", str(proc_root))
+    monkeypatch.setenv("SWARPH_STATE_ROOT", str(state_root))
+    monkeypatch.setenv("WAKE_WATCHDOG_STATE", str(tmp_path / "watchdog.json"))
+    monkeypatch.setenv("MESH_GATEWAY_URL", "")
+    monkeypatch.setenv("WAKE_WATCHDOG_ESCALATE", "other-peer")
+    monkeypatch.setattr(wake_watchdog, "_timer_lines", lambda: [])
+    monkeypatch.setattr(wake_watchdog, "_crontab", lambda: "")
+
+    assert wake_watchdog.main(["--dry-run"]) == 0
+    assert capsys.readouterr().out.splitlines() == ["other-cell"]

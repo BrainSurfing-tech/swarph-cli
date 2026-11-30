@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import io
 import json
 import os
 import re
@@ -230,6 +231,48 @@ def _read_ppid(pid: int, proc_root: Path) -> int | None:
         return None
 
 
+def _read_proc_argv(path: Path) -> list[str]:
+    """Read NUL-separated argv from a proc cmdline file, preserving empty args."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return []
+    if not raw:
+        return []
+    if raw.endswith(b"\0"):
+        raw = raw[:-1]
+    return raw.decode("utf-8", "replace").split("\0")
+
+
+def _proc_cmdlines(proc_root: Path) -> list[list[str]]:
+    """Read genuine argv vectors from `<proc_root>/<pid>/cmdline`."""
+    cmdlines: list[list[str]] = []
+    try:
+        entries = sorted(proc_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        argv = _read_proc_argv(entry / "cmdline")
+        if argv:
+            cmdlines.append(argv)
+    return cmdlines
+
+
+def _process_cmdlines(proc_root: Path | None = None) -> list[list[str]] | list[str]:
+    """Read genuine argv vectors on Linux `/proc`, else fall back to `ps`.
+
+    Non-Linux hosts (e.g. macOS) lack `/proc` and fall back to flattened
+    `ps -eo args` lines, where whitespace inside argument values cannot be
+    distinguished from flag boundaries.
+    """
+    root = _resolve_proc_root(proc_root)
+    if _parent_readable(root):
+        return _proc_cmdlines(root)
+    return _listing(["ps", "-eo", "args"]).splitlines()
+
+
 def _read_cmdline(pid: int, proc_root: Path) -> list[str]:
     try:
         raw = (proc_root / str(pid) / "cmdline").read_bytes()
@@ -358,7 +401,7 @@ def _waiter_just_delivered(inbox: str, now: float | None = None) -> bool:
     return 0 <= age < WAIT_REARM_GRACE  # a future mtime is not a delivery
 
 
-def _watching(inbox: str, cmdlines: Iterable[str], *,
+def _watching(inbox: str, cmdlines: Iterable[str | list[str] | tuple[str, ...]], *,
               cell: str | None = None, proc_root: Path | None = None) -> bool:
     """A reader is tail or dm_notify_filter with the inbox path as its own argument,
     a channel server whose heartbeat is fresh and whose parent is the cell's
@@ -373,10 +416,15 @@ def _watching(inbox: str, cmdlines: Iterable[str], *,
         return True
     cell = Path(inbox).parent.parent.name
     for cmd in cmdlines:
-        parts = cmd.split()
+        if isinstance(cmd, str):
+            parts = cmd.split()
+            flattened = True
+        else:
+            parts = list(cmd)
+            flattened = False
         if _waits_on(parts, cell):
             return True
-        if _monitor_sink_pushes(parts, cell):
+        if _monitor_sink_pushes(parts, cell, flattened=flattened):
             return True
         if inbox not in parts:
             continue
@@ -413,7 +461,52 @@ def _is_push_sink(value: str) -> bool:
     )
 
 
-def _monitor_sink_pushes(parts: list[str], cell: str) -> bool:
+def _has_ambiguous_flattened_identity(rest: list[str]) -> bool:
+    """True when flattened `ps` tokens have multiple or invalid `--as` values."""
+    identities: set[str] = set()
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--":
+            break
+        if tok in ("--as", "--a"):
+            if i + 1 >= len(rest) or not rest[i + 1] or rest[i + 1].startswith("-"):
+                return True
+            identities.add(rest[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--as="):
+            val = tok[len("--as="):]
+            if not val or val.startswith("-"):
+                return True
+            identities.add(val)
+        elif tok.startswith("--a="):
+            val = tok[len("--a="):]
+            if not val or val.startswith("-"):
+                return True
+            identities.add(val)
+        i += 1
+    return len(identities) > 1
+
+
+def _parse_monitor_start(rest: list[str]) -> tuple[str | None, list[str]] | None:
+    """Parse `swarph monitor` start flags via `monitor._build_parser()`."""
+    from swarph_cli.commands import monitor
+
+    parser = monitor._build_parser()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            ns, extra = parser.parse_known_args(["start", *rest])
+    except SystemExit:
+        return None
+    if extra:
+        return None
+    if getattr(ns, "command", None) != "start":
+        return None
+    return (getattr(ns, "self_name", None), list(getattr(ns, "deliver", None) or ()))
+
+
+def _monitor_sink_pushes(parts: list[str], cell: str, *, flattened: bool = False) -> bool:
     """A running `swarph monitor`, started with effective `--as <cell>` and a
     `tmux:`, `muse:`, or `codex:` push sink, is a wake path.
 
@@ -425,41 +518,24 @@ def _monitor_sink_pushes(parts: list[str], cell: str) -> bool:
     prompt, a log line) is not the monitor -- it must BE swarph running the
     monitor for this cell with a `tmux:`, `muse:`, or `codex:` deliver sink.
 
-    The `monitor` CLI uses standard argparse `store` semantics for `--as`,
-    so the last `--as` occurrence before `--` is the effective cell identity.
+    Arguments are parsed with `monitor._build_parser()` so `argparse`
+    abbreviations (such as `--a`), `--` handling, and error exits match the
+    real CLI. When `flattened=True` (non-Linux `ps -eo args` text fallback,
+    where whitespace inside flag values cannot be distinguished from flag
+    boundaries), any line with multiple distinct or malformed `--as` / `--a`
+    identities before `--` is refused rather than guessing.
     """
     args = _swarph_subcommand(parts)
     if args[:2] != ["monitor", "start"]:
         return False
     rest = args[2:]
-    effective_as: str | None = None
-    has_push_sink = False
-    i = 0
-    while i < len(rest):
-        tok = rest[i]
-        if tok == "--":
-            break
-        if tok in ("--as", "--deliver"):
-            if i + 1 >= len(rest) or rest[i + 1].startswith("-"):
-                return False
-            val = rest[i + 1]
-            i += 2
-        elif tok.startswith("--as="):
-            val = tok[len("--as="):]
-            tok = "--as"
-            i += 1
-        elif tok.startswith("--deliver="):
-            val = tok[len("--deliver="):]
-            tok = "--deliver"
-            i += 1
-        else:
-            i += 1
-            continue
-        if tok == "--as":
-            effective_as = val
-        elif _is_push_sink(val):
-            has_push_sink = True
-    return bool(effective_as) and effective_as == cell and has_push_sink
+    if flattened and _has_ambiguous_flattened_identity(rest):
+        return False
+    parsed = _parse_monitor_start(rest)
+    if parsed is None:
+        return False
+    effective_as, delivers = parsed
+    return bool(effective_as) and effective_as == cell and any(_is_push_sink(s) for s in delivers)
 
 
 def _waits_on(parts: list[str], cell: str) -> bool:
@@ -663,8 +739,8 @@ def _mint_lock(state_path: Path):
         fh.close()
 
 
-def scan(cells: dict[str, str], cmdlines: Iterable[str], state: dict,
-         now: float, *, gap: float = GAP_SECONDS,
+def scan(cells: dict[str, str], cmdlines: Iterable[str | list[str] | tuple[str, ...]],
+         state: dict, now: float, *, gap: float = GAP_SECONDS,
          timers: Iterable[str] = (), crontab: str = "",
          proc_root: Path | None = None) -> list[str]:
     """Return the cells that should be alerted on this pass.
@@ -1427,7 +1503,7 @@ def main(argv: list[str] | None = None) -> int:
         "WAKE_WATCHDOG_STATE",
         os.path.expanduser("~/.local/state/wake-watchdog.json")))
     import time
-    cmdlines = _listing(["ps", "-eo", "args"]).splitlines()
+    cmdlines = _process_cmdlines()
     timers = _timer_lines()
     crontab = _crontab()
     cells = cells_under(root)
