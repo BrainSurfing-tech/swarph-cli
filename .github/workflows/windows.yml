@@ -95,6 +95,14 @@ jobs:
           print(f"tests={tests} ran={ran} skipped={skips} failures+errors={bad}")
           assert bad == 0, f"{bad} failures/errors in junit"
           assert ran >= 600, f"collect-suspect: only {ran} tests ran (floor 600)"
+          # A missing real jq (or Git Bash/coreutils) must not silently skip
+          # the Windows hook regression. The fixture checks which parser ran.
+          hook_cases = {case.get("name") for suite in suites for case in suite.findall("testcase")
+                        if case.get("classname", "").endswith("test_hooks_stop_failure_payload")
+                        and case.find("skipped") is None}
+          for mode in ("jq", "no-jq"):
+              assert f"test_records_current_rate_limit_error[{mode}]" in hook_cases, \
+                  f"required Windows StopFailure hook parser did not run: {mode}"
           PY
 
       # §5.3c required-node-id floor: these win32-only paths CANNOT be exercised
