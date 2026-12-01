@@ -32,8 +32,9 @@ def _add_consolidation_parsers(sub):
     p.add_argument("--state-root", default=None)
     p.add_argument("--harness", required=True)
     p.add_argument("--model", required=True)
-    p.add_argument("--token-cap", type=int, default=32000)
+    p.add_argument("--token-cap", type=int, help="hard metered unit cap (default 32000; v1 feed up to 820000)")
     p.add_argument("--hipposeek-policy", help="private JSON policy for the DeepSeek proposal harness")
+    p.add_argument("--v1-proposals", help="read-only memory-secretary proposal directory for HippoSeek")
     p.add_argument("--pair-decisions", help="private JSON map of prior pair IDs to accepted/rejected")
     p.add_argument("--allow-deepseek-egress", action="store_true",
                    help="allow only policy-approved, scrubbed pair text to leave this box")
