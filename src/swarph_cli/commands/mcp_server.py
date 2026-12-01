@@ -16,7 +16,7 @@ A host mounts it with a stdio server entry, e.g. in ``.mcp.json`` /
     Alternatively, ``SWARPH_PROXY_SOCKET`` selects credential-free local proxy
     mode: no gateway URL is needed and the proxy supplies the peer identity.
 
-Ten tools are exposed, each backed by a plain, unit-testable helper so the
+Each tool is backed by a plain, unit-testable helper so the
 tool LOGIC is tested without spinning up the stdio transport:
 
 * ``swarph_search(query)``           → :func:`_search` — metaedge.surf semantic search.
@@ -28,7 +28,7 @@ tool LOGIC is tested without spinning up the stdio transport:
   OKF memory navigation (get/list/links) over gbrain.
 * ``swarph_timeline_navigate(op, ...)`` → :func:`_timeline_navigate` — deterministic
   OKF temporal navigation (range/around/since) over the git-backed timeline.
-* ``swarph_dm_unread/reply/thread`` — scoped DM reads, reply and acknowledgement.
+* ``swarph_dm_unread/reply/ack/thread`` — scoped DM reads, reply and acknowledgement.
 * ``swarph_ask_commander(question, options, card)`` → :func:`_ask_commander` — propose
   a decision (type=decision only) to the commander queue (card #1481, phase 1).
 
@@ -278,16 +278,15 @@ def _timeline_navigate(op: str, start: str = "", end: str = "", date: str = "",
 
 
 # --------------------------------------------------------------------------- #
-# DM tools — card #735: a CHEAP COMPLETE read. Batch-shaped; no cursor; no ack verb.
+# DM tools — card #735: a cheap, complete peek, with one-DM ack in #1858.
 # --------------------------------------------------------------------------- #
 #
 # The affordable CLI form (`mesh inbox --peek`) truncates bodies at 160 chars and
 # the complete one (`--peek --json`) is ~23% envelope, so a cell rationally reads
 # the lossy one and does not know what it did not see. These helpers return ALL
 # unread with FULL bodies in ONE call, in a lean schema (null-noise keys dropped,
-# content never shortened). Deliberately absent, by spec: `next`/`previous`/
-# `close` (a cursor is hidden cross-turn state) and a separate `ack` (replying IS
-# the ack; anything unanswered keeps appearing in dm_unread). Errors are returned
+# content never shortened). A reply can ack, but push-only senders need the
+# separate ack verb. Errors are returned
 # as an `error` field, never disguised as an empty inbox.
 
 DM_FIELDS = ("id", "from_node", "to_node", "kind", "created_at", "thread_id", "content")
@@ -419,10 +418,17 @@ def _proxy_reply(message_id, text, kind, self_name):
     recipient = original.get("from_node")
     if not recipient:
         raise RuntimeError("proxy mode: message has no sender")
-    sent = _proxy_request("mesh.send", {
-        "to_node": recipient, "reply_to": message_id, "kind": kind,
-        "content": redact_text(text, caller="mcp_server._dm_reply") or "",
-    })
+    try:
+        sent = _proxy_request("mesh.send", {
+            "to_node": recipient, "reply_to": message_id, "kind": kind,
+            "content": redact_text(text, caller="mcp_server._dm_reply") or "",
+        })
+    except _ProxyFailure as exc:
+        if exc.status != 403 or exc.code != "upstream_error":
+            raise
+        # The proxy intentionally strips upstream error details.
+        return {"error": f"gateway 403: {exc}; if the sender is push-only, "
+                         f"{_mesh._reply_ack_hint(message_id)}", "status": 403}
     result = {"id": sent.get("id"), "to_node": recipient, "kind": kind,
               "thread_id": sent.get("thread_id"), "acked": None, "ack_status": 0,
               "closed_obligations": sent.get("closed_obligations") or [],
@@ -521,7 +527,7 @@ def _observation_cursor(who: str) -> int:
 def _dm_unread(self_name: str | None = None) -> dict:
     """Unread DMs the monitor has not yet delivered, full bodies, one call.
 
-    `read_at` is still the reply-ack (#735). The observation cursor advances
+    `read_at` records either an ack or an acknowledged reply. The observation cursor advances
     before delivery, so a DM with `id == last_msg_id` was observed and must
     be returned (card #1286). One poll records the cursor at the newest id,
     so the earlier DMs in that batch are behind it. A DM younger than 24 h
@@ -570,11 +576,34 @@ def _dm_unread(self_name: str | None = None) -> dict:
         return _dm_error(f"{type(exc).__name__}: {exc}")
 
 
+def _dm_ack(message_id: int, self_name: str | None = None) -> dict:
+    """Mark exactly one DM read. A refusal is never an acknowledgement."""
+    if type(message_id) is not int or message_id <= 0:
+        return {"error": "message id must be a positive integer"}
+    try:
+        if not _proxy_mode():
+            _who, gw, tok = _dm_session(self_name)
+            return _mesh._ack_one(gw, tok, message_id)
+        _proxy_identity(self_name)
+        body = _proxy_request("mesh.mark_read", {"ids": [message_id]})
+        if isinstance(body, dict):
+            if body.get("ids") == [message_id] and body.get("skipped") == []:
+                return {"acked": message_id, "read_at": body.get("read_at")}
+            if body.get("ids") == [] and body.get("skipped") == [message_id]:
+                return {"error": "gateway 404: message not found or already read", "status": 404}
+        return {"error": "proxy mode: gateway did not confirm the requested DM acknowledgement"}
+    except _ProxyFailure as exc:
+        status = exc.status
+        return {"error": f"gateway {status}: {exc}" if status else str(exc), "status": status}
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
 def _dm_reply(message_id: int, text: str, kind: str = "answer",
               self_name: str | None = None) -> dict:
     """Reply to a DM by id in ONE call. Routed like `mesh reply` (to the sender,
-    in the original's thread when it has one). THE REPLY IS THE ACK: the
-    replied-to message is marked read; nothing else is. Does not close board
+    in the original's thread when it has one). A normal reply also marks the
+    original read; use _dm_ack for push-only senders. Does not close board
     obligations (`board obligations close` stays the close act, #562)."""
     try:
         if not (text or "").strip():
@@ -593,7 +622,7 @@ def _dm_reply(message_id: int, text: str, kind: str = "answer",
             body["thread_id"] = original["thread_id"]
         st, d = _mesh._post_json(f"{gw}/messages", body, tok)
         if not (200 <= st < 300):
-            return {"error": f"gateway {st}: {d.get('detail', d) if isinstance(d, dict) else d}"}
+            return {"error": _mesh._reply_failure(st, d, int(message_id))}
         failed = _mesh._mark_read(gw, tok, [{"id": int(message_id)}])
         acked = int(message_id) not in failed
         return {
@@ -685,6 +714,7 @@ def _ask_commander(question: str, options: list[str] | None = None, card: int | 
 
 try:
     from mcp.server.fastmcp import FastMCP
+    from pydantic import StrictInt
 
     mcp = FastMCP("swarph")
 
@@ -775,7 +805,8 @@ try:
         it is returned. A DM strictly behind the cursor is still returned when
         its created_at is younger than 24 h. Older than that, it stays hidden
         and hidden_stale counts it. No paging parameter.
-        Replying with swarph_dm_reply is the ack.
+        Use swarph_dm_ack(message_id) to mark one message read without a reply,
+        including for push-only senders. A normal swarph_dm_reply also marks it read.
         `not_returned` > 0 means more than the ceiling were unread and the oldest
         were returned in full. In proxy mode the newest 100 are returned instead.
         An incomplete window uses not_returned_at_least and total_unknown=true,
@@ -785,12 +816,22 @@ try:
     @mcp.tool()
     def swarph_dm_reply(message_id: int, text: str, kind: str = "answer") -> dict:
         """Reply to a DM by id in one call, no content file. Routed to the sender in the
-        original's thread. The reply IS the ack: the replied-to message is marked read.
+        original's thread. A normal reply also marks the original read. For a push-only
+        sender, the gateway refuses the reply; use swarph_dm_ack(message_id).
         Proxy mode 0.75.0 sends reply_to but no thread_id; the original thread
         is not preserved. A read original older than the bounded inbox window
         cannot be found. An acknowledgement failure reports the already-sent
         reply id without retrying the send. Does not close board obligations."""
         return _dm_reply(message_id, text, kind)
+
+    @mcp.tool()
+    def swarph_dm_ack(message_id: StrictInt) -> dict:
+        """Mark exactly this DM read without sending a reply or closing an obligation.
+
+        Use after handling a DM from a push-only sender. An inaccessible or
+        already-read message returns an error, not a successful ack.
+        """
+        return _dm_ack(message_id)
 
     @mcp.tool()
     def swarph_dm_thread(message_id: int) -> dict:
@@ -884,7 +925,7 @@ def run_mcp_server(argv) -> int:
             "Run an MCP (stdio) server exposing swarph_search / swarph_add / "
             "swarph_describe / swarph_codegraph_query / swarph_memory_navigate / "
             "swarph_timeline_navigate and the DM tools swarph_dm_unread / "
-            "swarph_dm_reply / swarph_dm_thread (#735) and swarph_ask_commander "
+            "swarph_dm_reply / swarph_dm_ack / swarph_dm_thread and swarph_ask_commander "
             "(#1481) so any MCP host's AI gets the swarph toolbelt."
         ),
     )

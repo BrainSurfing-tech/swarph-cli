@@ -166,13 +166,13 @@ def test_thread_returns_the_conversation_in_full(monkeypatch):
     assert single["messages"][0]["content"] == frame_text(FIXTURE[1])
 
 
-def test_no_cursor_no_ack_verbs_on_the_tool_surface():
+def test_one_ack_verb_and_no_cursor_verbs_on_the_tool_surface():
     if mcp_server.mcp is None:
         pytest.skip("mcp SDK extra not installed")
     names = {t.name for t in asyncio.run(mcp_server.mcp.list_tools())}
-    assert {"swarph_dm_unread", "swarph_dm_reply", "swarph_dm_thread"} <= names
-    forbidden = {n for n in names if n.startswith("swarph_dm_") and any(w in n for w in ("next", "previous", "close", "ack", "cursor", "page"))}
+    assert {"swarph_dm_unread", "swarph_dm_reply", "swarph_dm_thread", "swarph_dm_ack"} <= names
+    forbidden = {n for n in names - {"swarph_dm_ack"} if n.startswith("swarph_dm_") and any(w in n for w in ("next", "previous", "close", "ack", "cursor", "page"))}
     assert not forbidden, forbidden
-    for fn in (mcp_server._dm_unread, mcp_server._dm_reply, mcp_server._dm_thread):
+    for fn in (mcp_server._dm_unread, mcp_server._dm_reply, mcp_server._dm_thread, mcp_server._dm_ack):
         params = set(inspect.signature(fn).parameters)
         assert not params & {"cursor", "next", "previous", "page", "offset", "since_id", "after"}, (fn.__name__, params)

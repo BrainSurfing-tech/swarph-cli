@@ -131,6 +131,11 @@ def _build_parser() -> argparse.ArgumentParser:
     add_content_args(reply)
     _add_common(reply)
 
+    ack = sub.add_parser("ack", help="mark one DM read without sending a reply")
+    ack.add_argument("message_id", type=int, help="the single DM to mark read")
+    ack.add_argument("--json", action="store_true", help="machine-readable result")
+    _add_common(ack)
+
     inbox = sub.add_parser("inbox", help="read this peer's mesh inbox")
     inbox.add_argument("--unread", action="store_true", help="only unread DMs")
     inbox.add_argument("--limit", type=int, default=20, help="max messages")
@@ -885,6 +890,18 @@ def _find_inbox_message(gateway: str, token: str, self_name: str,
     )
 
 
+def _reply_ack_hint(message_id: int) -> str:
+    return f"use swarph_dm_ack({message_id}) or 'swarph mesh ack {message_id}' instead"
+
+
+def _reply_failure(status: int, payload: dict, message_id: int) -> str:
+    detail = payload.get("detail", payload) if isinstance(payload, dict) else payload
+    error = f"gateway {status}: {detail}"
+    if status == 403 and detail == "push-only service":
+        error += f"; {_reply_ack_hint(message_id)}"
+    return error
+
+
 def _run_reply(args: argparse.Namespace) -> int:
     """Reply to a DM IN ITS THREAD. Since #562 this does NOT close the
     obligation — closing is the distinct act `board obligations close`
@@ -933,8 +950,7 @@ def _run_reply(args: argparse.Namespace) -> int:
     with redact_opt_out_context(getattr(args, "no_redact", False)):
         status, payload = _post_json(f"{gw}/messages", body, token)
     if status < 200 or status >= 300:
-        print(f"swarph mesh reply: gateway {status}: "
-              f"{payload.get('detail', '<gateway error>')}", file=sys.stderr)
+        print(f"swarph mesh reply: {_reply_failure(status, payload, args.message_id)}", file=sys.stderr)
         return 1
 
     # >>> THIS COMMAND CANNOT KNOW WHETHER AN OBLIGATION CLOSED, AND THE FIRST VERSION
@@ -1023,6 +1039,29 @@ def _run_reply(args: argparse.Namespace) -> int:
         print(f"replied id={payload.get('id')} to={to_node} kind={args.kind} "
               f"— NOT IN A THREAD: message {args.message_id} carries no thread_id, so "
               f"this closes no obligation. It was sent as an ordinary DM.")
+    return 0
+
+
+def _ack_one(gateway: str, token: str, message_id: int) -> dict:
+    status, body = _post_json(f"{gateway.rstrip('/')}/messages/{message_id}/read", {}, token)
+    if not 200 <= status < 300:
+        detail = body.get("detail", body) if isinstance(body, dict) else body
+        return {"error": f"gateway {status or 'unreachable'}: {detail}", "status": status}
+    if not isinstance(body, dict) or type(body.get("id")) is not int or body["id"] != message_id:
+        return {"error": "gateway did not confirm the requested DM acknowledgement"}
+    return {"acked": message_id, "read_at": body.get("read_at")}
+
+
+def _run_ack(args: argparse.Namespace) -> int:
+    if args.message_id <= 0:
+        raise RuntimeError("mesh ack requires a positive message id")
+    self_name = _resolve_self_name(args.self_name)
+    token = _resolve_token(self_name, args.token_file)
+    result = _ack_one(args.gateway, token, args.message_id)
+    if "error" in result:
+        print(f"swarph mesh ack: {result['error']}", file=sys.stderr)
+        return 1
+    print(json.dumps(result) if args.json else f"marked message {args.message_id} read")
     return 0
 
 
@@ -5562,6 +5601,8 @@ def run_mesh(argv: list[str]) -> int:
             return _run_send(args)
         if args.command == "reply":
             return _run_reply(args)
+        if args.command == "ack":
+            return _run_ack(args)
         if args.command == "inbox":
             return _run_inbox(args)
         if args.command == "threads":
