@@ -23,22 +23,28 @@ def _night(root, day, *pairs):
     return path
 
 
-def _feed(tmp_path, setup):
+def _feed(tmp_path, setup, *, newline="\n"):
     corpus, policy, _, _ = setup
     root = tmp_path / "v1"
     root.mkdir(mode=0o700)
-    (corpus / "a.md").write_text("---\ncell: fixture-peer\n---\nThe studio closes every Sunday.\n")
-    (corpus / "b.md").write_text("Avoid planning a Sunday visit to the studio.\n")
-    (corpus / "c.md").write_text("Keep one spare studio key in storage.\n")
+    # Proposal identity is byte-based. Pick actual note bytes deliberately,
+    # rather than changing both the hashes and the outbound text by host OS.
+    for name, note in {
+        "a.md": "---\ncell: fixture-peer\n---\nThe studio closes every Sunday.\n",
+        "b.md": "Avoid planning a Sunday visit to the studio.\n",
+        "c.md": "Keep one spare studio key in storage.\n",
+    }.items():
+        (corpus / name).write_text(note, encoding="utf-8", newline=newline)
     config = json.loads(policy.read_text())
     config["v1_proposals"] = str(root)
     policy.write_text(json.dumps(config))
     return root
 
 
-def test_seed_reads_all_v1_nights_and_never_sends_missing_or_proposal_text(setup, tmp_path, capsys):
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_seed_reads_all_v1_nights_and_never_sends_missing_or_proposal_text(setup, tmp_path, capsys, newline):
     corpus, _, requests, responses = setup
-    root = _feed(tmp_path, setup)
+    root = _feed(tmp_path, setup, newline=newline)
     old = _night(root, "20251120", ("b.md", "a.md"))
     recent = _night(root, "20251121", ("a.md", "missing.md"))
     before = {p: p.read_bytes() for p in (old, recent, *corpus.iterdir())}
@@ -52,8 +58,8 @@ def test_seed_reads_all_v1_nights_and_never_sends_missing_or_proposal_text(setup
     assert proposal["judge"]["reviews"] == {current["id"]: {"decision": "confirm"}}
     request, = requests
     sent = json.loads(request["messages"][1]["content"])
-    assert sent == {"left": "The studio closes every Sunday.\n",
-                    "right": "Avoid planning a Sunday visit to the studio.\n"}
+    assert sent == {"left": "The studio closes every Sunday." + newline,
+                    "right": "Avoid planning a Sunday visit to the studio." + newline}
     units = 256 + sum(len(message["content"].encode()) for message in request["messages"]) + 4096
     assert (proposal["judge"]["max_calls"], proposal["judge"]["token_cap"]) == (3, 3 * units)
     assert "studio" not in capsys.readouterr().out
@@ -210,7 +216,7 @@ def test_interrupted_dispatch_cannot_replay_or_reset_the_nightly_limit(setup, tm
 
 
 @pytest.mark.parametrize("control", ["old-policy", "tiny-token-limit", "traversal", "source-output"])
-def test_v1_feed_refuses_without_scope_headroom_or_safe_paths(setup, tmp_path, control):
+def test_v1_feed_refuses_without_scope_headroom_or_safe_paths(setup, tmp_path, control, capsys):
     _, policy, requests, _ = setup
     root = _feed(tmp_path, setup)
     args = ["--v1-proposals", str(root), "--allow-deepseek-egress"]
@@ -229,5 +235,8 @@ def test_v1_feed_refuses_without_scope_headroom_or_safe_paths(setup, tmp_path, c
         assert _read(out)["judge"]["reason"] == "v1_egress_not_approved"
     if control == "tiny-token-limit":
         assert _read(out)["judge"]["reason"] == "nightly_cap"
+    if control == "traversal":
+        assert "v1 candidate requires two distinct Markdown basenames" in capsys.readouterr().err
     if control == "source-output":
+        assert "state must be outside the v1 proposal directory" in capsys.readouterr().err
         assert not out.exists()
