@@ -1,32 +1,55 @@
 """Exercise the bundled StopFailure hook with Claude Code-shaped input."""
 
 import json
+import os
+from pathlib import Path
+import shlex
 import shutil
 import subprocess
 
 import pytest
 
-from swarph_cli.commands.hooks import resolve_builtin
+from swarph_cli.commands.hooks import _find_windows_bash, install_hook, resolve_builtin
 
 
 @pytest.fixture(params=["jq", "no-jq"])
 def run_hook(tmp_path, request):
-    sh = shutil.which("sh")
+    windows = os.name == "nt"
+    sh = _find_windows_bash() if windows else shutil.which("sh")
     if sh is None:
         pytest.skip("POSIX sh required")
-    tools = ["cat", "date", "mkdir", "sed", "tr", "head"]
+    tools = ["cat", "date", "mkdir", "sed", "tr"]
     if request.param == "jq":
         tools.append("jq")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for tool in tools:
         path = shutil.which(tool)
+        if windows and tool != "jq":
+            # Use coreutils from the same Git-for-Windows installation, not
+            # another executable of that name somewhere on the machine.
+            shell_dir = Path(sh).parent
+            path = next((p for p in (shell_dir / (tool + ".exe"),
+                        shell_dir.parent / "usr" / "bin" / (tool + ".exe")) if p.is_file()), None)
         if path is None:
             pytest.skip(f"{tool} unavailable")
-        (bin_dir / tool).symlink_to(path)
+        if windows:
+            # Extensionless native symlinks to an .exe are not portable in
+            # MSYS, and copying the .exe separates it from its supporting DLLs.
+            # A POSIX wrapper invokes the actual binary, also for native jq.
+            wrapper = bin_dir / tool
+            wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(Path(path).as_posix())} "$@"\n',
+                               encoding="utf-8", newline="\n")
+            wrapper.chmod(0o755)
+        else:
+            (bin_dir / tool).symlink_to(path)
 
-    script = tmp_path / "cell-resilience.sh"
-    script.write_text(resolve_builtin("cell-resilience").script_body, encoding="utf-8")
+    bundle = resolve_builtin("cell-resilience")
+    hooks = tmp_path / "hooks"
+    assert install_hook(bundle, settings_path=tmp_path / "settings.json", hooks_home=hooks,
+                        assume_yes=True, out=lambda _: None) == 0
+    script = hooks / bundle.script_name
+    assert b"\r\n" not in script.read_bytes()
     state = tmp_path / "state"
 
     def run(**fields):
@@ -40,13 +63,23 @@ def run_hook(tmp_path, request):
             "error_details": 'Private exception detail, including "error": "billing_error"',
             "last_assistant_message": "Private assistant response",
         }
+        env = {"HOME": tmp_path.as_posix(), "XDG_STATE_HOME": state.as_posix(),
+               "PATH": bin_dir.as_posix()}
+        if windows and "SystemRoot" in os.environ:
+            env["SystemRoot"] = os.environ["SystemRoot"]
+        # Git's bin/bash.exe launcher *prepends* /usr/bin on native Windows.
+        # Pin the allowlist inside the shell and verify which parser this case
+        # actually exercises; fail rather than letting both arms use host jq.
+        launch = ('PATH=./bin; export PATH; '
+                  'if command -v jq >/dev/null 2>&1; then mode=jq; else mode=no-jq; fi; '
+                  '[ "$mode" = "$1" ] || exit 78; . "$2"')
         proc = subprocess.run(
-            [sh, str(script)],
-            env={"HOME": str(tmp_path), "XDG_STATE_HOME": str(state), "PATH": str(bin_dir)},
+            [sh, "-c", launch, "stop-marker-test", request.param, script.as_posix()],
+            cwd=tmp_path, env=env,
             input=json.dumps(payload),
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=15 if windows else 5,
         )
         assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", "")
         marker = json.loads((state / "swarph" / "idle_since.json").read_text())

@@ -822,7 +822,9 @@ def install_hook(
 
     # ---- write the script (version-stamped), then atomic-save settings ----
     hooks_home_p.mkdir(parents=True, exist_ok=True)
-    script_dst.write_text(stamped_body, encoding="utf-8")
+    # A POSIX shell script's interpreter line and backslash continuations
+    # must stay LF even when the installer itself is native Windows Python.
+    script_dst.write_text(stamped_body, encoding="utf-8", newline="\n")
     os.chmod(script_dst, 0o755)
     try:
         _save_settings(settings_path, settings)

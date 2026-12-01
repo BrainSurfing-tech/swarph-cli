@@ -1,5 +1,7 @@
 """Exercise the public Dreaming command with a synthetic corpus and HTTP double."""
 import json
+import os
+import stat
 from io import BytesIO
 from urllib.error import HTTPError
 
@@ -7,6 +9,7 @@ import pytest
 
 from swarph_cli.bench import backends
 from swarph_cli.commands.dreaming import run_dreaming
+from swarph_cli.dreaming import store
 
 
 class _Reply(BytesIO):
@@ -14,8 +17,7 @@ class _Reply(BytesIO):
     reason = "OK"
 
 
-@pytest.fixture
-def setup(tmp_path, monkeypatch):
+def _synthetic_setup(tmp_path, monkeypatch):
     corpus = tmp_path / "notes"
     corpus.mkdir()
     example = "Morgan Rivers stores notes under account@example.invalid.\n"
@@ -49,6 +51,31 @@ def setup(tmp_path, monkeypatch):
     return corpus, policy, requests, responses
 
 
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    fixture = _synthetic_setup(tmp_path, monkeypatch)
+    if os.name == "nt":
+        # HippoSeek runs on Linux. These cases test the proposal protocol, not
+        # NT ACL equivalence to 0700. Keep native locks, writes and fake HTTP;
+        # stand in only for private-directory provisioning, only in this test.
+        root = tmp_path.resolve(strict=True)
+
+        def fixture_directory(path):
+            target = path.resolve()
+            if target == root or not target.is_relative_to(root):
+                pytest.fail("fixture directory must stay under its temporary root")
+            for entry in (path, *path.parents):
+                if entry == tmp_path:
+                    break
+                if entry.exists() and entry.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    pytest.fail("fixture directory must not traverse a reparse point")
+            path.mkdir(parents=True, exist_ok=True)
+            return path
+
+        monkeypatch.setattr(store, "private_dir", fixture_directory)
+    return fixture
+
+
 def _propose(setup, out, *args, cell="fixture-owner", state=None):
     corpus, policy, _, _ = setup
     return run_dreaming([
@@ -59,7 +86,19 @@ def _propose(setup, out, *args, cell="fixture-owner", state=None):
 
 
 def _read(out, name="pairs.json"):
-    return json.loads((out / name).read_text())
+    return json.loads((out / name).read_text(encoding="utf-8"))
+
+
+def test_native_private_store_refuses_before_judging(tmp_path, monkeypatch, capsys):
+    # No directory double: an ordinary Windows directory is not proof of
+    # 0700, and a mode-0755 directory on POSIX must also be refused.
+    fixture = _synthetic_setup(tmp_path, monkeypatch)
+    out = tmp_path / "out"
+    out.mkdir()
+    out.chmod(0o755)
+    assert _propose(fixture, out, "--allow-deepseek-egress") == 2
+    assert "state directory must be private" in capsys.readouterr().err
+    assert list(out.iterdir()) == [] and fixture[2] == []
 
 
 def test_opt_in_propose_keeps_draft_private_and_routes_to_origins(setup, tmp_path, capsys):
@@ -206,8 +245,8 @@ def test_casefolded_alias_and_plain_contact_shapes_never_reach_provider(setup, t
     cfg["people"] = [["Groß Example"]]
     policy.write_text(json.dumps(cfg))
     raw = "Groß Example called +14155550123 and used https://example.invalid/a?note=private.\n"
-    (corpus / "a.md").write_text(raw)
-    (corpus / "b.md").write_text(raw)
+    (corpus / "a.md").write_text(raw, encoding="utf-8")
+    (corpus / "b.md").write_text(raw, encoding="utf-8")
     responses.append('{"decision":"reject"}')
     out = tmp_path / "one"
     assert _propose(setup, out, "--allow-deepseek-egress") == 0
