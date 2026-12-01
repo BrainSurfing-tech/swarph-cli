@@ -322,7 +322,15 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
         if pool is None:
             continue
         producer = _producer_fields(pool, default_stale_h)
-        parsed = _windows_from_document(document)
+        metered = {}
+        if document.get("provider") == "xai-api":
+            from swarph_cli.usage.xai import spend_windows
+            metered = spend_windows(Path(usage_dir), document)
+            parsed = [(window, None, document["windows"][window].get("resets_at"),
+                       document["read_at"], document["provider"], document.get("source"))
+                      for window in metered]
+        else:
+            parsed = _windows_from_document(document)
         if not parsed:
             continue
         plan = plan_from_document(document)
@@ -362,7 +370,9 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
                 # readings are incomparable). Blank burn, never negative.
                 "reset": False,
             }
-            if not plan_changed:
+            if metered:
+                row.update(metered[window])
+            elif not plan_changed:
                 prev = prev_map.get(f"{pool['pool']}\x00{window}")
                 if isinstance(prev, dict) and plan_from_document(prev) == plan:
                     prev_read = parse_time(prev.get("read_at"))
@@ -464,7 +474,7 @@ def save_snapshot(usage_dir: Path, rows: list, snapshot: dict) -> None:
         prior = snapshot.get("readings")
         readings = dict(prior) if isinstance(prior, dict) else {}
         for row in rows:
-            if row["status"] == STATUS_MISSING or row["read_at"] is None:
+            if row["status"] == STATUS_MISSING or row["read_at"] is None or row["used_pct"] is None:
                 continue
             key = f"{row['pool']}\x00{row['window']}"
             old = readings.get(key)
@@ -527,6 +537,10 @@ def _fmt_burn(burn) -> str:
     return "" if burn is None else f"{burn:+.2f}%/h"
 
 
+def _fmt_usd(value) -> str:
+    return "unavailable" if value is None else f"${value:.6f}".rstrip("0").rstrip(".")
+
+
 def render_table(rows: list) -> str:
     """The one pools table: pool, used %, resets, age, burn/h, note."""
     widths = {"pool": 4, "window": 6, "used": 5, "resets": 6, "in": 2,
@@ -546,6 +560,13 @@ def render_table(rows: list) -> str:
             if row.get("plan_changed"):
                 parts.append("PLAN-CHANGED")
             note = "+".join(parts)
+        if "spend_usd" in row:
+            note += (" " if note else "") + (
+                f"truth {_fmt_usd(row['spend_usd'])}; attributed {_fmt_usd(row['attributed_usd'])}; "
+                f"unattributed {_fmt_usd(row['unattributed_usd'])}; balance {_fmt_usd(row['remaining_usd'])}"
+            )
+            if row["unattributed_flag"]:
+                note += " UNATTRIBUTED"
         producer = row.get("producer") or ""
         if row.get("producer_live", bool(producer)):
             if row.get("cadence"):
@@ -616,4 +637,8 @@ def rows_to_json(rows: list) -> dict:
                            else round(row["burn_per_h"], 4)),
             "reset": bool(row.get("reset")),
         })
+        if "spend_usd" in row:
+            out[-1].update({name: row[name] for name in (
+                "spend_usd", "remaining_usd", "attributed_usd", "unattributed_usd", "unattributed_flag",
+            )})
     return {"rows": out}

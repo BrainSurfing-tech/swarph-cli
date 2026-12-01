@@ -20,6 +20,7 @@ the probe's own code. Measured on the lab host at this change: 152s.
 | --- | --- | --- | --- | --- |
 | src/swarph_cli/local_proxy.py | http.client | gateway base URL from protected proxy configuration only | closed-schema board/mesh/memory requests with proxy-held bearer token; no redirects, environment proxy, or retry | opt-in (separate proxy or pull-monitor process) |
 | src/swarph_cli/local_proxy.py | socket.socket | local AF_UNIX socket only (systemd activation or configured protected path) | newline JSON closed-verb requests/replies; never the bearer token | opt-in (proxy serve/call) |
+| src/swarph_cli/usage/xai.py | http.client | https://management-api.x.ai | team UUID in the Billing route, UTC spend window and aggregation names, Billing-read bearer from the owner's 0600 file; no redirects, proxy, retry, prompts, or run reports | opt-in (`usage read-xai`, or a separately installed user timer) |
 | src/swarph_cli/commands/_gateway_client.py | urllib.request.urlopen | mesh gateway HTTP API (configured base URL; loopback default) | board/mesh API requests as JSON with the caller's bearer token | default (all board/mesh commands) |
 | src/swarph_cli/commands/board.py | urllib.request.urlopen | mesh gateway HTTP API (via _gateway_client) | board card/obligation requests as JSON with bearer token | default |
 | src/swarph_cli/commands/mesh.py | urllib.request.urlopen | mesh gateway HTTP API (via _gateway_client) | mesh DM/peer requests as JSON with bearer token | default |

@@ -297,12 +297,12 @@ def test_snapshot_dotfile_is_never_a_pool(tmp_path, capsys):
     assert load_snapshot(usage_dir)["readings"]
 
 
-def test_table_lists_all_six_pools_in_map_order(tmp_path, capsys):
+def test_table_lists_all_seven_pools_in_map_order(tmp_path, capsys):
     usage_dir = _full_usage_dir(tmp_path)
     rc = usage_cmd.run_usage(["--state-root", str(tmp_path)])
     assert rc == 0
     out = capsys.readouterr().out
-    pools = ["Claude", "Antigravity", "Muse", "Cursor+SuperGrok",
+    pools = ["Claude", "Antigravity", "Muse", "Cursor+SuperGrok", "xAI API",
              "OpenAI", "opencode"]
     for pool in pools:
         assert pool in out
@@ -334,7 +334,7 @@ def test_pool_map_is_data_not_code(tmp_path):
     pool_map = load_pool_map()
     pools = {p["pool"]: p for p in pool_map["pools"]}
     assert set(pools) == {"Claude", "Antigravity", "Muse",
-                          "Cursor+SuperGrok", "OpenAI", "opencode"}
+                          "Cursor+SuperGrok", "xAI API", "OpenAI", "opencode"}
     assert pools["Claude"]["cells"] == ["lab-ovh", "science-claude",
                                        "drop-on-meta-edge", "gridiron",
                                        "droplet"]

@@ -39,6 +39,15 @@
       "providers": ["cursor+xai-supergrok"]
     },
     {
+      "pool": "xAI API",
+      "producer": "usage-xai reader",
+      "cadence": "hourly",
+      "stale_after_hours": 3,
+      "cells": ["gridiron", "grok-researcher", "grok-bot", "grok-ovh"],
+      "files": ["xai.json"],
+      "providers": ["xai-api"]
+    },
+    {
       "pool": "OpenAI",
       "producer": "usage sync",
       "cadence": "every 4h",
