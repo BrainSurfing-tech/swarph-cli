@@ -81,7 +81,7 @@ def test_add_builtin_writes_script_and_merges_bindings(tmp_path):
 
     sf = hooks["StopFailure"]
     assert len(sf) == 1
-    assert sf[0]["matcher"] == "rate_limit"
+    assert sf[0]["matcher"] == ""
     _assert_command(sf[0]["hooks"][0]["command"])
 
     st = hooks["Stop"]

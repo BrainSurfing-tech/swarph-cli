@@ -51,7 +51,7 @@ def test_resolve_builtin_has_exactly_two_bindings():
     assert isinstance(bundle.bindings, tuple)
     assert len(bundle.bindings) == 2
     pairs = {(b.event, b.matcher) for b in bundle.bindings}
-    assert pairs == {("StopFailure", "rate_limit"), ("Stop", "")}
+    assert pairs == {("StopFailure", ""), ("Stop", "")}
     for b in bundle.bindings:
         assert isinstance(b, HookBinding)
 
