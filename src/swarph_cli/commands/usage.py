@@ -77,6 +77,7 @@ from swarph_cli.usage import (
 from swarph_cli.usage import timeline as _timeline
 from swarph_cli.usage.codex import codex_sessions_dir, write_openai_json
 from swarph_cli.usage.opencode import opencode_usage_path, write_opencode_json
+from swarph_cli.usage import xai
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -122,12 +123,14 @@ def _build_parser() -> argparse.ArgumentParser:
                     "crash.",
     )
     parser.add_argument("action", nargs="?", default="show",
-                        choices=("show", "sync", "timeline"),
+                        choices=("show", "sync", "timeline", "read-xai", "report-run"),
                         help="'show' prints the table (default); 'sync' runs "
                              "the Codex rollout reader into openai.json and "
                              "the opencode Go reader into opencode.json; "
                              "'timeline' reads board-obligation history "
-                             "(--card N, or --peer P --day YYYY-MM-DD).")
+                             "(--card N, or --peer P --day YYYY-MM-DD); "
+                             "'read-xai' refreshes the xAI API billing snapshot; "
+                             "'report-run' appends an attribution entry.")
     parser.add_argument("--json", action="store_true",
                         help="emit the same rows as JSON.")
     parser.add_argument("--card", type=int, default=None, metavar="N",
@@ -154,6 +157,15 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="opencode Go usage file for 'sync' "
                              "(default: $SWARPH_OPENCODE_USAGE_FILE or "
                              "/var/lib/swarph-usage/opencode-go.json).")
+    parser.add_argument("--team-id", help="read-xai: xAI API team UUID.")
+    parser.add_argument("--key-file", type=Path,
+                        help="read-xai: private 0600 Billing-read management key file.")
+    parser.add_argument("--provider", help="report-run: metered provider (xai-api).")
+    parser.add_argument("--cell", help="report-run: reporting cell.")
+    parser.add_argument("--model", help="report-run: model identifier.")
+    parser.add_argument("--input-tokens", type=int, help="report-run: input token count.")
+    parser.add_argument("--output-tokens", type=int, help="report-run: output token count.")
+    parser.add_argument("--cost-usd", help="report-run: this run's cost in USD.")
     return parser
 
 
@@ -306,4 +318,16 @@ def run_usage(argv) -> int:
         return _run_sync(args)
     if args.action == "timeline":
         return _run_timeline(args)
+    if args.action in ("read-xai", "report-run"):
+        try:
+            now, directory = datetime.now(timezone.utc), _usage_dir(args.state_root)
+            if args.action == "read-xai":
+                xai.read_xai(directory, args.team_id, args.key_file, now)
+            else:
+                xai.report_run(directory, args.provider, args.cell, args.model,
+                               args.input_tokens, args.output_tokens, args.cost_usd, now)
+        except xai.XaiError as exc:
+            print(f"swarph usage {args.action}: {exc}", file=sys.stderr)
+            return 1
+        return 0
     return _run_show(args)

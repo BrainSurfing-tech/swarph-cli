@@ -1,0 +1,10 @@
+[Unit]
+Description=Read xAI API team spend and prepaid balance
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/swarph/xai-usage.env
+ExecStart=%h/.local/bin/swarph usage read-xai --team-id ${XAI_USAGE_TEAM_ID} --key-file %h/.config/swarph/xai-management.key
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStartSec=45s
