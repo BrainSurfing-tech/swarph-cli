@@ -98,6 +98,11 @@ def test_codex_sink_standing_wake_expires(monkeypatch, capsys):
                         lambda *a, **k: unread_box["n"])
     sink = mesh.CodexSink("thread-1452")
     state = _State()
+    # Card #1914 lets new DM bodies through a standing wake at a rate; that
+    # path has its own tests (test_1914_codex_new_dm.py). With the rate set
+    # out of reach, the #1452 hold, progress, expiry and unreadable rules
+    # must still behave exactly as before for the codex sink.
+    monkeypatch.setattr(mesh, "CODEX_NEW_DM_MIN_INTERVAL_S", 1e12)
     _run_sequence(lambda i: sink.deliver(state, [_dm(i)], i),
                   sends, unread_box, clock, capsys)
     assert state.ledger(sink.name)["last_delivered_id"] == 0
