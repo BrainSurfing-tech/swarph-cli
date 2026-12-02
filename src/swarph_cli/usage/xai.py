@@ -22,6 +22,8 @@ _MAX_BODY = 2 * 1024 * 1024
 _TEAM = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
 _RUNS = "xai-runs.jsonl"
+_KEY_MAP = "xai-key-map.json"
+_TOP_KEYS = 10
 
 
 class XaiError(ValueError):
@@ -94,29 +96,67 @@ def _utc_windows(now):
     return day, month, next_month
 
 
-def _spend(team_id, key, day, month, cutoff):
-    if cutoff == month:
-        return 0, 0
+def _usage_series(team_id, key, month, cutoff, group_by):
     payload = {"analyticsRequest": {
         "timeRange": {"startTime": month.strftime("%Y-%m-%d %H:%M:%S"),
                       "endTime": cutoff.strftime("%Y-%m-%d %H:%M:%S"), "timezone": "Etc/GMT"},
         "timeUnit": "TIME_UNIT_DAY", "values": [{"name": "usd", "aggregation": "AGGREGATION_SUM"}],
-        "groupBy": [], "filters": [],
+        "groupBy": group_by, "filters": [],
     }}
     data = _billing_request(team_id, "usage", key, payload)
     series = data["timeSeries"]
-    if data.get("limitReached", False) is not False or not isinstance(series, list) or len(series) > 1:
+    if data.get("limitReached", False) is not False or not isinstance(series, list):
         raise ValueError("invalid or incomplete xAI usage series")
+    return series
+
+
+def _bucket_spend(series, day, month, cutoff):
     buckets = {}
-    if series:
-        for point in series[0]["dataPoints"]:
-            stamp = parse_time(point["timestamp"])
-            if (stamp is None or not month <= stamp < cutoff or stamp in buckets
-                    or stamp != stamp.replace(hour=0, minute=0, second=0, microsecond=0)):
-                raise ValueError("invalid xAI usage bucket")
-            value, = point["values"]
-            buckets[stamp] = _money(value)
-    return float(buckets.get(day, 0)), float(_money(sum(buckets.values())))
+    for point in series["dataPoints"]:
+        stamp = parse_time(point["timestamp"])
+        if (stamp is None or not month <= stamp < cutoff or stamp in buckets
+                or stamp != stamp.replace(hour=0, minute=0, second=0, microsecond=0)):
+            raise ValueError("invalid xAI usage bucket")
+        value, = point["values"]
+        buckets[stamp] = _money(value)
+    return _money(buckets.get(day, 0)), _money(sum(buckets.values()))
+
+
+def _spend(team_id, key, day, month, cutoff):
+    if cutoff == month:
+        return Decimal(0), Decimal(0)
+    series = _usage_series(team_id, key, month, cutoff, [])
+    if len(series) > 1:
+        raise ValueError("invalid account usage series")
+    return _bucket_spend(series[0], day, month, cutoff) if series else (Decimal(0), Decimal(0))
+
+
+def _spend_by_key(team_id, key, day, month, cutoff):
+    """Billing usage reference: groupBy api_key_id, sum usd, daily buckets.
+
+    Keep the account query separate; group labels and all extra fields are
+    untrusted provider text and never persisted. Missing key attribution
+    contributes only to the account total, not a fabricated key ID.
+    """
+    if cutoff == month:
+        return {}
+    by_key = {}
+    for series in _usage_series(team_id, key, month, cutoff, ["api_key_id"]):
+        group = series["group"]
+        if not isinstance(group, list) or len(group) != 1:
+            raise ValueError("invalid xAI key group")
+        key_id = group[0]
+        amounts = _bucket_spend(series, day, month, cutoff)
+        if key_id is None or key_id == "":
+            continue
+        if (not isinstance(key_id, str) or not _TEAM.fullmatch(key_id)
+                or key_id.casefold() == key.casefold()):
+            raise ValueError("invalid xAI key identifier")
+        key_id = key_id.lower()
+        if key_id in by_key:
+            raise ValueError("duplicate xAI key group")
+        by_key[key_id] = amounts
+    return by_key
 
 
 def _balance(team_id, key):
@@ -156,14 +196,22 @@ def read_xai(usage_dir, team_id, key_file, now):
     day, month, next_month = _utc_windows(cutoff)
     try:
         day_spend, month_spend = _spend(team_id, key, day, month, cutoff)
+        by_key = _spend_by_key(team_id, key, day, month, cutoff)
+        # Separate reads can see delayed provider ledger updates. A partial
+        # or inconsistent attribution must not replace the last snapshot.
+        if (sum(v[0] for v in by_key.values()) > day_spend
+                or sum(v[1] for v in by_key.values()) > month_spend):
+            raise ValueError("inconsistent xAI key spend")
         remaining = _balance(team_id, key)
         _write_snapshot(usage_dir / "xai.json", {
             "provider": PROVIDER, "source": "xai management api", "read_at": _iso_z(cutoff),
             "balance": {"remaining_usd": remaining},
             "windows": {
-                "day": {"spend_usd": day_spend},
-                "month": {"spend_usd": month_spend, "resets_at": _iso_z(next_month)},
+                "day": {"spend_usd": float(day_spend)},
+                "month": {"spend_usd": float(month_spend), "resets_at": _iso_z(next_month)},
             },
+            "by_key": {key_id: {"day_usd": float(amounts[0]), "month_usd": float(amounts[1])}
+                       for key_id, amounts in sorted(by_key.items())},
         })
     except XaiError:
         raise
@@ -203,31 +251,50 @@ def report_run(usage_dir, provider, cell, model, input_tokens, output_tokens, co
         raise XaiError("cannot append the private xAI run ledger") from None
 
 
-def _attributed(path, month, day, cutoff):
-    month_total = day_total = Decimal(0)
+def _key_map(path, cells):
+    """Operator-owned data, not a source of credentials or arbitrary display text."""
     try:
-        with os.fdopen(_private_fd(path, os.O_RDONLY), encoding="utf-8") as handle:
-            import fcntl
-            fcntl.flock(handle, fcntl.LOCK_SH)
-            for line in handle:
-                report = json.loads(line, parse_float=Decimal)
-                stamp = parse_time(report["timestamp"])
-                if stamp is None or report["provider"] != PROVIDER:
-                    raise ValueError("invalid xAI run")
-                if month <= stamp < cutoff:
-                    cost = _money(report["cost_usd"])
-                    month_total += cost
-                    if stamp >= day:
-                        day_total += cost
-        return _money(day_total), _money(month_total)
+        with os.fdopen(_private_fd(path, os.O_RDONLY), "rb") as handle:
+            raw = handle.read(_MAX_BODY + 1)
+        if len(raw) > _MAX_BODY:
+            return None
+        mapping = json.loads(raw)
+        if not isinstance(mapping, dict):
+            return None
+        result = {}
+        for key_id, cell in mapping.items():
+            if (not _TEAM.fullmatch(key_id) or not isinstance(cell, str)
+                    or cell not in cells or scrub_text(cell) != cell
+                    or key_id.lower() in result):
+                return None
+            result[key_id.lower()] = cell
+        return result
     except FileNotFoundError:
-        return day_total, month_total
-    except (OSError, ValueError, TypeError, KeyError, ArithmeticError):
-        return None, None
+        return {}
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
 
 
-def spend_windows(usage_dir, document):
-    """Metered truth and local attribution, comparable as of the same instant."""
+def _key_rows(document):
+    raw = document.get("by_key")
+    if not isinstance(raw, dict):
+        return None  # Legacy snapshot; do not substitute self-reports.
+    result = {}
+    try:
+        for key_id, amounts in raw.items():
+            if not _TEAM.fullmatch(key_id) or key_id.lower() in result:
+                return None
+            day, month = _money(amounts["day_usd"]), _money(amounts["month_usd"])
+            if month < day:
+                return None
+            result[key_id.lower()] = (day, month)
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        return None
+    return result
+
+
+def spend_windows(usage_dir, document, cells=()):
+    """Metered account truth minus spend assigned to mapped API key IDs."""
     cutoff = parse_time(document.get("read_at"))
     if cutoff is None:
         return {}
@@ -241,10 +308,21 @@ def spend_windows(usage_dir, document):
         remaining = None if balance is None else float(_money(balance))
     except (OSError, ValueError, TypeError, KeyError, ArithmeticError):
         return {}
-    observed = _attributed(usage_dir / _RUNS, month, day, cutoff)
+    by_key = _key_rows(document)
+    if by_key is not None and any(
+        sum(v[index] for v in by_key.values()) > cost for index, cost in enumerate(truth)
+    ):
+        by_key = None
+    mapping = _key_map(usage_dir / _KEY_MAP, cells) if by_key is not None else None
     rows = {}
-    for window, cost, attributed in zip(("day", "month"), truth, observed):
+    for index, (window, cost) in enumerate(zip(("day", "month"), truth)):
+        attributed = (None if by_key is None or mapping is None else
+                      sum((v[index] for key_id, v in by_key.items() if key_id in mapping), Decimal(0)))
         gap = None if attributed is None else cost - attributed
+        key_spend = [] if by_key is None else [
+            {"key_id": key_id, "cell": (mapping or {}).get(key_id), "spend_usd": float(amounts[index])}
+            for key_id, amounts in sorted(by_key.items(), key=lambda kv: (-kv[1][index], kv[0]))[:_TOP_KEYS]
+        ]
         rows[window] = {
             "spend_usd": float(cost),
             "remaining_usd": remaining,
@@ -252,5 +330,7 @@ def spend_windows(usage_dir, document):
             "unattributed_usd": None if gap is None else float(gap),
             "unattributed_flag": (window == "day" and gap is not None
                                   and gap > max(Decimal(1), cost * Decimal("0.20"))),
+            "top_keys": key_spend,
+            "key_attribution_available": by_key is not None and mapping is not None,
         }
     return rows
