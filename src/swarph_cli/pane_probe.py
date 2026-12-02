@@ -18,6 +18,10 @@ class PanePredicate:
     busy_markers: tuple = ()
     composer_prefixes: tuple = ()
     empty_placeholders: tuple = ()
+    # Card #1869 (#7596): placeholders that count as empty ONLY when they are
+    # the whole composer body, compared after collapsing whitespace and
+    # case. A human line that merely STARTS with one stays busy.
+    exact_placeholders: tuple = ()
     modal_markers: tuple = ()
 
     def state(self, content: str) -> str:
@@ -55,6 +59,10 @@ class PanePredicate:
         for prefix in self.composer_prefixes:
             if line.startswith(prefix):
                 body = line[len(prefix):].strip()
+                norm = " ".join(body.split()).casefold()
+                if any(norm == " ".join(ph.split()).casefold()
+                       for ph in self.exact_placeholders):
+                    return ""
                 for ph in self.empty_placeholders:
                     if body.lower().startswith(ph.lower()):
                         return ""
@@ -75,7 +83,7 @@ _CODEX = PanePredicate(
     # on 0.172.0, 2026-12-02). Without it an idle Codex pane reads busy
     # forever. The monitor's own gate (mesh._COMPOSER_PLACEHOLDERS) has
     # carried the same string since #340.
-    empty_placeholders=("Ask Codex to do anything",),
+    exact_placeholders=("Ask Codex to do anything",),
 )
 _CURSOR = PanePredicate(
     busy_markers=("ctrl+c to stop",),

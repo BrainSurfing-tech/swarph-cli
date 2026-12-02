@@ -177,3 +177,44 @@ def test_session_bridge_probe_reads_the_idle_codex_pane_as_idle(monkeypatch):
     monkeypatch.setattr(sb.subprocess, "run", lambda cmd, **kw: _CP())
     monkeypatch.setattr(sb, "_mux", lambda: "tmux")
     assert sb.probe_pane("%1", provider="codex") == "idle"
+
+
+# -- #7596: the placeholder must be the WHOLE composer body -----------------
+
+_PLACEHOLDER_ROWS = [
+    ("› Ask Codex to do anything", "idle"),
+    ("›   Ask   Codex to do anything   ", "idle"),
+    ("› ask codex to do ANYTHING", "idle"),
+    ("› Ask Codex to do anything about the login redirect", "busy"),
+    ("› Ask Codex to do anything.", "busy"),
+    ("› please Ask Codex to do anything", "busy"),
+    ("› Ask Codex to do", "busy"),
+]
+
+
+@pytest.mark.parametrize("row,expected", _PLACEHOLDER_ROWS)
+def test_pane_probe_codex_placeholder_is_whole_body_only(row, expected):
+    pane = _CODEX_IDLE.replace("› Ask Codex to do anything", row)
+    assert pane_state("codex", pane) == expected
+
+
+@pytest.mark.parametrize("row,expected", _PLACEHOLDER_ROWS)
+def test_monitor_gate_codex_placeholder_is_whole_body_only(row, expected, monkeypatch):
+    from swarph_cli.commands import mesh
+    pane = _CODEX_IDLE.replace("› Ask Codex to do anything", row)
+    monkeypatch.setattr(mesh, "_capture_pane_lines",
+                        lambda target: [ln for ln in pane.splitlines() if ln.strip()])
+    assert mesh._composer_state("gpt-ops:0.0") == {"idle": "clear", "busy": "busy"}[expected]
+
+
+@pytest.mark.parametrize("row,expected", [
+    ("→ Add a follow-up", "clear"),
+    ("→ Add a follow-up                         ctrl+c to stop", "clear"),
+    ("→ Add a follow-up and rename the module", "busy"),
+    ("→ Add a follow-up and rename it        ctrl+c to stop", "busy"),
+])
+def test_monitor_gate_cursor_placeholder_allows_only_its_run_hint(row, expected, monkeypatch):
+    from swarph_cli.commands import mesh
+    lines = ["some scrollback", row, "Kimi K3 Max · 50%", "~"]
+    monkeypatch.setattr(mesh, "_capture_pane_lines", lambda target: lines)
+    assert mesh._composer_state("cursor-lin:0.0") == expected
