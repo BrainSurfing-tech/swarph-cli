@@ -43,6 +43,8 @@ class _Rig:
         monkeypatch.setattr(watchdog, "_gateway_unread_count", unread)
         monkeypatch.setattr(alerts, "send_stall_alert",
                             lambda *a: self.alerts.append((self.clock["now"], a)) or True)
+        monkeypatch.setattr(alerts, "send_stall_alert_routed",
+                            lambda *a: self.alerts.append((self.clock["now"], a)) or True)
         monkeypatch.setattr(alerts, "clear_stall_alert",
                             lambda *a: self.clears.append(self.clock["now"]) or True)
         if kind == "codex":

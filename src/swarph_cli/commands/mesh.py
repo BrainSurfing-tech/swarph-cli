@@ -2753,15 +2753,20 @@ class CodexSink(Sink):
                                or led.get("last_wake_injected_at") or now)
                 if (now - anchor >= CODEX_NEW_DM_STALL_S
                         and not int(led.get("standing_refresh_alerted_id", 0) or 0)):
-                    led["standing_refresh_alerted_id"] = up_to_id
                     from swarph_cli import stall_alert
-                    stall_alert.send_stall_alert(
+                    # Routed: never held by this cell (its record DM would be
+                    # self-addressed and pin the unread count, #1915).
+                    sent = stall_alert.send_stall_alert_routed(
                         state.gateway, state.token, state.self_name,
                         int(led.get("deferred_ticks", 0) or 0),
                         unread if isinstance(unread, int) and unread > 0 else len(dms))
+                    if sent is not False:   # open, or skipped by config: once
+                        led["standing_refresh_alerted_id"] = up_to_id
                     print(f"[monitor] {self.name}: no drain progress for "
                           f"{now - anchor:.0f}s while new DMs keep arriving "
-                          f"— stall alert raised", flush=True)
+                          f"— stall alert "
+                          f"{ {True: 'raised', None: 'skipped (no holder but this cell)', False: 'FAILED, retried next poll'}[sent] }",
+                          flush=True)
                 if since >= CODEX_NEW_DM_MIN_INTERVAL_S:
                     ok, reason = _codex_send(self.thread, self._prompt(dms))
                     if ok:

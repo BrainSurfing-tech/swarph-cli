@@ -47,6 +47,12 @@ class _Rig:
         monkeypatch.setattr(
             alerts, "send_stall_alert",
             lambda *a: self.alert_calls.append((self.clock["now"], a)) or True)
+        # Card #1914: the codex no-progress alert uses the routed variant
+        # (never held by the stalled cell); its routing is tested through a
+        # fake HTTP gateway in test_1914_codex_new_dm.py.
+        monkeypatch.setattr(
+            alerts, "send_stall_alert_routed",
+            lambda *a: self.alert_calls.append((self.clock["now"], a)) or True)
         monkeypatch.setattr(
             alerts, "clear_stall_alert",
             lambda *a: self.clear_calls.append((self.clock["now"], a)) or True)

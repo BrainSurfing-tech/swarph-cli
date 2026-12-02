@@ -160,6 +160,51 @@ def _escalation_for(holder: str, self_name: str) -> str | None:
     return None
 
 
+def _routed_holder(self_name: str) -> str | None:
+    """Card #1914: a holder for the codex no-progress alert that is NOT the
+    stalled cell: the configured alternate, else the configured escalation
+    target, else None. A row held by the stalled cell makes the gateway write
+    the ask's record DM from the cell to itself; the cell's inbox view never
+    shows it, so it is never acked and pins the unread count (#1915)."""
+    for candidate in (escalation.alternate(), escalation.target()):
+        if candidate and candidate != self_name:
+            return candidate
+    return None
+
+
+def send_stall_alert_routed(gateway: str, token: str, self_name: str,
+                            count: int, pending_n: int) -> bool | None:
+    """send_stall_alert for the card #1914 codex no-progress path, never held
+    by the stalled cell. True when a row for this cell is open (newly or
+    already), None when skipped because no holder other than the cell is
+    configured (said loudly), False on any error. Never raises. The cell is
+    still the row's creator, so its own drain closes the row."""
+    holder = _routed_holder(self_name)
+    if holder is None:
+        print_safe(
+            f"[swarph-daemon] stall alert for {self_name} SKIPPED: no "
+            f"{escalation.ENV_ALTERNATE} or {escalation.ENV_TARGET} names a "
+            f"peer other than {self_name}, and a row it held itself would DM "
+            f"itself (card #1914)", file=sys.stderr, flush=True)
+        return None
+    try:
+        gateway = gateway.rstrip("/")
+        if _live(gateway, token, self_name):
+            return True
+        _ask(gateway, token, self_name, count, pending_n, holder, "")
+        if COMMANDER_COPY:
+            _request(
+                "POST", f"{gateway}/messages", token,
+                {"from_node": self_name, "to_node": "commander", "kind": "fyi",
+                 "content": _what(self_name, count, pending_n, "")
+                            + f"\nheld by {holder}"})
+        return True
+    except (urllib.error.URLError, OSError, ValueError, json.JSONDecodeError) as exc:
+        print_safe(f"[swarph-daemon] stall-alert POST failed: {exc}",
+                   file=sys.stderr, flush=True)
+        return False
+
+
 def pending_count(entries, self_name: str) -> int:
     """How many owed DMs a stall alert should report, WITHOUT the row's own
     notice. Minting the row DMs its holder (gateway /ask inserts one message
