@@ -3134,6 +3134,27 @@ def _wake_still_pending(target: str) -> Optional[bool]:
 #: Treating either as human text would defer every wake forever for that harness.
 _COMPOSER_PLACEHOLDERS = ("Add a follow-up", "Ask Codex to do anything")
 
+def _is_empty_placeholder(content: str) -> bool:
+    """True when the composer body is ONLY a harness's empty placeholder.
+
+    Card #1869 (#7596): this was ``content.startswith(placeholders)``, so a
+    human line beginning with the placeholder ('Ask Codex to do anything
+    about the login redirect') read clear and could be typed over. Now the
+    whole body must equal a placeholder after collapsing whitespace and
+    case. The one allowed suffix is cursor's right-aligned run hint
+    (``_CURSOR_RUN_HINT``) after its own placeholder, which it draws on the
+    composer row while a turn runs.
+    """
+    norm = " ".join(content.split()).casefold()
+    for ph in _COMPOSER_PLACEHOLDERS:
+        p = " ".join(ph.split()).casefold()
+        if norm == p:
+            return True
+        if ph == "Add a follow-up" and norm == f"{p} {_CURSOR_RUN_HINT}":
+            return True
+    return False
+
+
 #: cursor's composer row carries a right-aligned run-state hint while a turn
 #: runs ('ctrl+c to stop', measured live on cursor-lin 2026-08-24). Read on
 #: the COMPOSER LINE only: scrollback can quote the string (it has appeared
@@ -3898,11 +3919,9 @@ def _composer_state(target: str) -> Optional[str]:
         return None
     content = composer[1:].strip()
     # cursor right-aligns run-state hints ('ctrl+c to stop') on the composer
-    # ROW, so the placeholder is a PREFIX of the line while the agent runs,
-    # not the whole line. A human message beginning with the exact placeholder
-    # text is the accepted false positive — the only failure it can produce
-    # is an inject alongside contrived text, never a silent deferral.
-    if not content or content.startswith(_COMPOSER_PLACEHOLDERS):
+    # ROW while the agent runs; _is_empty_placeholder allows exactly that
+    # suffix. Any other text after a placeholder is a human's line (#1869).
+    if not content or _is_empty_placeholder(content):
         return "clear"
     # A human who types exactly 'check mesh' by hand is indistinguishable
     # from our own unsubmitted wake — and submitting it runs the same
