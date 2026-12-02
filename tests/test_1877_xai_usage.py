@@ -15,12 +15,27 @@ pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX key-file owner
 
 TEAM = "ea6f62e7-6161-4143-977c-dd49418db270"
 MARKER = "test_billing_credential_marker"
+KEY_A = "aaaaaaaa-0000-4000-8000-000000000001"
+KEY_B = "bbbbbbbb-0000-4000-8000-000000000002"
 READ_AT = "2026-03-15T12:23:34Z"
 POINTS = {
     "timeSeries": [{"dataPoints": [
         {"timestamp": "2026-03-01T00:00:00Z", "values": [3.25]},
         {"timestamp": "2026-03-15T00:00:00Z", "values": [8.75]},
     ]}],
+    "limitReached": False,
+}
+BY_KEY = {
+    "timeSeries": [
+        {"group": [KEY_A], "groupLabels": [MARKER], "dataPoints": [
+            {"timestamp": "2026-03-01T00:00:00Z", "values": [2]},
+            {"timestamp": "2026-03-15T00:00:00Z", "values": [6]},
+        ]},
+        {"group": [KEY_B], "groupLabels": [MARKER], "dataPoints": [
+            {"timestamp": "2026-03-01T00:00:00Z", "values": [1.25]},
+            {"timestamp": "2026-03-15T00:00:00Z", "values": [2.75]},
+        ]},
+    ],
     "limitReached": False,
 }
 
@@ -52,7 +67,8 @@ def _read(tmp_path, key_file, *, team=TEAM):
 @pytest.fixture
 def xai_http(monkeypatch):
     requests = []
-    responses = [(200, POINTS), (200, {"total": {"val": "-1725"}, "changes": [{"memo": MARKER}]})]
+    responses = [(200, POINTS), (200, BY_KEY),
+                 (200, {"total": {"val": "-1725"}, "changes": [{"memo": MARKER}]})]
 
     class Response:
         reason = MARKER
@@ -96,6 +112,8 @@ def test_read_xai_writes_only_the_documented_snapshot(tmp_path, key_file, xai_ht
             "day": {"spend_usd": 8.75},
             "month": {"spend_usd": 12, "resets_at": "2026-04-01T00:00:00Z"},
         },
+        "by_key": {KEY_A: {"day_usd": 6, "month_usd": 8},
+                   KEY_B: {"day_usd": 2.75, "month_usd": 4}},
     }
     assert requests == [
         ("POST", f"/v1/billing/teams/{TEAM}/usage", {"analyticsRequest": {
@@ -103,6 +121,12 @@ def test_read_xai_writes_only_the_documented_snapshot(tmp_path, key_file, xai_ht
                           "timezone": "Etc/GMT"},
             "timeUnit": "TIME_UNIT_DAY", "values": [{"name": "usd", "aggregation": "AGGREGATION_SUM"}],
             "groupBy": [], "filters": [],
+        }}),
+        ("POST", f"/v1/billing/teams/{TEAM}/usage", {"analyticsRequest": {
+            "timeRange": {"startTime": "2026-03-01 00:00:00", "endTime": "2026-03-15 12:23:34",
+                          "timezone": "Etc/GMT"},
+            "timeUnit": "TIME_UNIT_DAY", "values": [{"name": "usd", "aggregation": "AGGREGATION_SUM"}],
+            "groupBy": ["api_key_id"], "filters": [],
         }}),
         ("GET", f"/v1/billing/teams/{TEAM}/prepaid/balance", None),
     ]
@@ -127,20 +151,21 @@ def test_reader_refuses_world_readable_or_missing_key_and_missing_team(tmp_path,
 
 
 @pytest.mark.parametrize("status", [401, 500, 302])
+@pytest.mark.parametrize("failure_index", [1, 2])
 def test_http_error_is_secret_free_and_keeps_previous_snapshot(
-    tmp_path, key_file, xai_http, capsys, caplog, status,
+    tmp_path, key_file, xai_http, capsys, caplog, status, failure_index,
 ):
     requests, responses = xai_http
     usage = tmp_path / "usage"
     usage.mkdir()
     path = usage / "xai.json"
     path.write_bytes(b"previous byte-for-byte")
-    responses[1] = status, {"error": MARKER}
+    responses[failure_index] = status, {"error": MARKER}
     assert _read(tmp_path, key_file) == 1
     capture = capsys.readouterr()
     assert f"HTTP {status}" in capture.err
     assert MARKER not in capture.out + capture.err + caplog.text + path.read_text()
-    assert len(requests) == 2  # Neither retry nor redirect.
+    assert len(requests) == failure_index + 1  # Neither retry nor redirect.
     assert path.read_bytes() == b"previous byte-for-byte"
     assert list(usage.iterdir()) == [path]
 
@@ -195,7 +220,6 @@ def _report_args(tmp_path, cell, cost):
 @pytest.mark.parametrize(("truth", "reported", "gap", "flag"), [
     (4, "3", 1, False), (4, "2.9999", 1.0001, True),
     (10, "8", 2, False), (10, "7.9999", 2.0001, True),
-    (10, "11", -1, False),
 ])
 def test_truth_and_attribution_share_a_cutoff_with_strict_daily_threshold(
     tmp_path, xai_http, monkeypatch, capsys, truth, reported, gap, flag,
@@ -216,7 +240,16 @@ def test_truth_and_attribution_share_a_cutoff_with_strict_daily_threshold(
             "day": {"spend_usd": truth},
             "month": {"spend_usd": truth + 3, "resets_at": "2026-04-01T00:00:00Z"},
         },
+        # Only the mapped key counts as attribution, not the unknown key or
+        # any amounts in the historical caller-reported ledger.
+        "by_key": {
+            KEY_A: {"day_usd": float(reported), "month_usd": float(reported) + 3},
+            KEY_B: {"day_usd": gap, "month_usd": gap},
+        },
     }))
+    mapping = directory / "xai-key-map.json"
+    mapping.write_text(json.dumps({KEY_A: "gridiron"}))
+    mapping.chmod(0o600)
     with monkeypatch.context() as patch:
         patch.setattr(usage, "datetime", RunTime)
         assert run_usage(_report_args(tmp_path, "gridiron", reported)) == 0
@@ -228,6 +261,7 @@ def test_truth_and_attribution_share_a_cutoff_with_strict_daily_threshold(
     with ledger.open("a") as out:
         for when in ["2026-02-28T23:59:59Z", "2026-03-02T00:00:00Z", READ_AT, "2026-03-15T13:00:00Z"]:
             out.write(json.dumps({**row, "timestamp": when, "cost_usd": 3}) + "\n")
+        out.write(json.dumps({**row, "cost_usd": 100}) + "\n")
     assert run_usage(["--state-root", str(tmp_path), "--json"]) == 0
     rows = {r["window"]: r for r in json.loads(capsys.readouterr().out)["rows"] if r["pool"] == "xAI API"}
     for window, offset in [("day", 0), ("month", 3)]:
@@ -239,6 +273,121 @@ def test_truth_and_attribution_share_a_cutoff_with_strict_daily_threshold(
     human = capsys.readouterr().out
     assert "truth $" in human and "attributed $" in human and "unattributed $" in human
     assert ("UNATTRIBUTED" in human) is flag
+
+
+def test_by_key_rendering_keeps_truth_and_counts_unmapped_spend(tmp_path, key_file, xai_http, capsys, caplog):
+    assert _read(tmp_path, key_file) == 0
+    directory = tmp_path / "usage"
+    mapping = directory / "xai-key-map.json"
+    mapping.write_text(json.dumps({KEY_A: "gridiron"}))
+    mapping.chmod(0o600)
+    assert run_usage(["show", "--state-root", str(tmp_path), "--json"]) == 0
+    output = capsys.readouterr()
+    rows = {r["window"]: r for r in json.loads(output.out)["rows"] if r["pool"] == "xAI API"}
+    daily = rows["day"]
+    assert daily["spend_usd"] == 8.75 and daily["attributed_usd"] == 6
+    assert daily["unattributed_usd"] == 2.75 and daily["unattributed_flag"]
+    assert rows["month"]["unattributed_usd"] == 4
+    assert daily["key_attribution_available"]
+    assert daily["top_keys"] == [
+        {"key_id": KEY_A, "cell": "gridiron", "spend_usd": 6},
+        {"key_id": KEY_B, "cell": None, "spend_usd": 2.75},
+    ]
+    assert run_usage(["show", "--state-root", str(tmp_path)]) == 0
+    human = capsys.readouterr()
+    assert f"{KEY_A}  $6  gridiron" in human.out
+    assert f"{KEY_B}  $2.75  unmapped" in human.out
+    assert MARKER not in output.out + output.err + human.out + human.err + caplog.text
+    assert all(MARKER not in path.read_text() for path in directory.iterdir() if path.is_file())
+
+
+@pytest.mark.parametrize("invalid", ["truncated", "invalid_id", "duplicate", "over_count"])
+def test_grouping_failure_keeps_previous_snapshot(tmp_path, key_file, xai_http, capsys, invalid):
+    import copy
+    _, responses = xai_http
+    data = copy.deepcopy(BY_KEY)
+    if invalid == "truncated":
+        data["limitReached"] = True
+    elif invalid == "invalid_id":
+        data["timeSeries"][0]["group"] = [MARKER]
+    elif invalid == "duplicate":
+        data["timeSeries"][1]["group"] = [KEY_A]
+    else:
+        data["timeSeries"][0]["dataPoints"][1]["values"] = [1000]
+    responses[1] = (200, data)
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    snapshot = directory / "xai.json"
+    snapshot.write_text("previous")
+    assert _read(tmp_path, key_file) == 1
+    assert MARKER not in capsys.readouterr().err
+    assert snapshot.read_text() == "previous"
+
+
+def test_unknown_group_and_missing_map_keep_truth_unattributed(tmp_path, key_file, xai_http, capsys):
+    import copy
+    _, responses = xai_http
+    data = copy.deepcopy(BY_KEY)
+    data["timeSeries"][1]["group"] = [""]
+    responses[1] = (200, data)
+    assert _read(tmp_path, key_file) == 0
+    directory = tmp_path / "usage"
+    snapshot = json.loads((directory / "xai.json").read_bytes())
+    assert list(snapshot["by_key"]) == [KEY_A]
+    assert run_usage(["show", "--state-root", str(tmp_path), "--json"]) == 0
+    day = next(v for v in json.loads(capsys.readouterr().out)["rows"]
+               if v["pool"] == "xAI API" and v["window"] == "day")
+    assert day["spend_usd"] == 8.75 and day["attributed_usd"] == 0
+    assert day["unattributed_usd"] == 8.75 and day["unattributed_flag"]
+
+
+def test_bad_mapping_is_not_echoed_and_cannot_fabricate_attribution(tmp_path, key_file, xai_http, capsys):
+    assert _read(tmp_path, key_file) == 0
+    mapping = tmp_path / "usage/xai-key-map.json"
+    mapping.write_text(json.dumps({KEY_A: MARKER}))
+    mapping.chmod(0o600)
+    assert run_usage(["show", "--state-root", str(tmp_path), "--json"]) == 0
+    output = capsys.readouterr()
+    assert MARKER not in output.out + output.err
+    day = next(v for v in json.loads(output.out)["rows"] if v["pool"] == "xAI API" and v["window"] == "day")
+    assert not day["key_attribution_available"] and day["attributed_usd"] is None
+
+
+def test_display_top_ten_does_not_limit_accounting(tmp_path, key_file, xai_http, capsys):
+    _, responses = xai_http
+    ids = [f"cccccccc-0000-4000-8000-{index:012d}" for index in range(1, 12)]
+    responses[0] = (200, {"timeSeries": [{"dataPoints": [
+        {"timestamp": "2026-03-15T00:00:00Z", "values": [66]},
+    ]}], "limitReached": False})
+    responses[1] = (200, {"timeSeries": [
+        {"group": [key_id], "dataPoints": [
+            {"timestamp": "2026-03-15T00:00:00Z", "values": [index]},
+        ]}
+        for index, key_id in enumerate(ids, 1)
+    ], "limitReached": False})
+    assert _read(tmp_path, key_file) == 0
+    mapping = tmp_path / "usage/xai-key-map.json"
+    mapping.write_text(json.dumps({ids[0]: "gridiron"}))
+    mapping.chmod(0o600)
+    assert run_usage(["show", "--state-root", str(tmp_path), "--json"]) == 0
+    day = next(v for v in json.loads(capsys.readouterr().out)["rows"]
+               if v["pool"] == "xAI API" and v["window"] == "day")
+    assert day["attributed_usd"] == 1 and day["unattributed_usd"] == 65
+    assert [row["key_id"] for row in day["top_keys"]] == list(reversed(ids[1:]))
+
+
+def test_legacy_snapshot_does_not_substitute_caller_ledger(tmp_path, key_file, xai_http, capsys):
+    assert _read(tmp_path, key_file) == 0
+    path = tmp_path / "usage/xai.json"
+    snapshot = json.loads(path.read_bytes())
+    del snapshot["by_key"]
+    path.write_text(json.dumps(snapshot))
+    assert run_usage(_report_args(tmp_path, "gridiron", "100")) == 0
+    assert run_usage(["show", "--state-root", str(tmp_path), "--json"]) == 0
+    day = next(v for v in json.loads(capsys.readouterr().out)["rows"]
+               if v["pool"] == "xAI API" and v["window"] == "day")
+    assert not day["key_attribution_available"]
+    assert day["spend_usd"] == 8.75 and day["unattributed_usd"] is None
 
 
 def test_report_run_writers_serialize_under_the_file_lock(tmp_path):

@@ -17,6 +17,10 @@ merge. A live read sends the key solely to xAI's management API over HTTPS.
 - The [xAI Billing API reference](https://docs.grok.com/developers/rest-api-reference/management/billing)
   documents `POST /v1/billing/teams/{team_id}/usage` (read-only
   analytics, sum `usd`) and `GET /v1/billing/teams/{team_id}/prepaid/balance`.
+  The same reference's Daily token usage section explicitly lists
+  `api_key_id` as a supported grouping. Card #1877's per-key reader makes
+  one additional read of the same analytics route with that grouping,
+  using the exact same UTC range and measure as the ungrouped account query.
   The [Management API overview](https://docs.grok.com/developers/rest-api-reference/management)
   distinguishes the operator's key-creation permission from the issued key.
 - Place the secret out of band in
@@ -42,8 +46,28 @@ This is the xAI **API team** ledger, not the Cursor or SuperGrok subscription
 pool. The provider reports UTC day and month-to-date spend through the same
 exclusive cutoff stored as `read_at`. Prepaid ledger credits are returned in
 signed USD cents; a negative ledger total is a positive credit balance.
-`report-run` only attributes spend: same-window reports are subtracted from
-account spend, and the day flags `UNATTRIBUTED` strictly above the greater of
-$1 and 20% of truth. A gap can also reflect reporting lag or differences
-between vendor event time and the caller's reporting time. No run report
-changes the account totals. This is observation, not a spend limiter.
+`by_key` in `xai.json` contains only provider-issued API key UUIDs with daily
+and month-to-date USD totals. The provider's free-form group labels and all
+other response fields are discarded; key material is never stored. The
+ungrouped account spend remains truth. An absent key ID contributes to the
+account total but not a key row. Malformed, truncated, duplicate or
+inconsistent grouped data leaves the existing snapshot untouched.
+
+For ownership attribution, the operator creates
+`swarph_state/usage/xai-key-map.json` (regular file, owner-only mode 0600,
+same owner as the usage reader/display account). See
+`deploy/xai-key-map.example.json` for the shape. Replace the synthetic UUID
+with the key **ID**, not the API key or management key. Each value must be
+a cell already listed for the xAI API pool in `pools.json`. Missing map means
+all spend is unmapped; invalid map or a legacy snapshot without `by_key`
+means key attribution is unavailable. The reader does not list or create
+keys, and no extra credentials or permission scopes are required.
+
+`swarph usage` shows the ten highest-spend key IDs today and their mapped
+owners (or unmapped). Day/month attributed spend sums all mapped key IDs,
+not just the top ten. Unattributed spend is the ungrouped account truth
+minus mapped spend, flagged strictly above the greater of $1 and 20% of
+daily truth. Gaps can reflect unassigned keys, keyless spend, or provider
+reporting lag. The historical `report-run` command remains available to
+append telemetry, but its ledger no longer determines the attribution
+shown in this pool. This is observation, not a spend limiter.

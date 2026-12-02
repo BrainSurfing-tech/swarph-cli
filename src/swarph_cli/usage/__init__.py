@@ -325,7 +325,7 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
         metered = {}
         if document.get("provider") == "xai-api":
             from swarph_cli.usage.xai import spend_windows
-            metered = spend_windows(Path(usage_dir), document)
+            metered = spend_windows(Path(usage_dir), document, pool.get("cells") or [])
             parsed = [(window, None, document["windows"][window].get("resets_at"),
                        document["read_at"], document["provider"], document.get("source"))
                       for window in metered]
@@ -606,6 +606,17 @@ def render_table(rows: list) -> str:
             f"{cells['note']:<{widths['note']}}  "
             f"{cells['plan']:<{widths['plan']}}  "
             f"{cells['producer']:<{widths['producer']}}".rstrip())
+    for row in rows:
+        if row["window"] != "day" or "top_keys" not in row:
+            continue
+        lines.append(f"{row['pool']} — top API key IDs today (UTC):")
+        if not row["key_attribution_available"]:
+            lines.append("  key attribution unavailable")
+        for key in row["top_keys"]:
+            owner = key["cell"] or "unmapped"
+            lines.append(f"  {key['key_id']}  {_fmt_usd(key['spend_usd'])}  {owner}")
+        if row["key_attribution_available"] and not row["top_keys"]:
+            lines.append("  no key spend")
     return "\n".join(lines) + "\n"
 
 
@@ -640,5 +651,6 @@ def rows_to_json(rows: list) -> dict:
         if "spend_usd" in row:
             out[-1].update({name: row[name] for name in (
                 "spend_usd", "remaining_usd", "attributed_usd", "unattributed_usd", "unattributed_flag",
+                "key_attribution_available", "top_keys",
             )})
     return {"rows": out}
