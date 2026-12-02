@@ -81,3 +81,18 @@ def test_gateway_refusals_propagate_with_their_detail(monkeypatch, tmp_path, cap
     assert "already closed" in capsys.readouterr().err, (
         "the gateway's reason reaches the operator — a refusal rendered as "
         "success is #319's class, one verb over")
+
+
+@pytest.mark.parametrize(("outcome", "flag", "key", "value"), [
+    ("pass", "--supersedes", "supersedes", 7663),
+    ("superseded", "--replacement-row", "replacement_row", 7513),
+    ("superseded", "--replacement-head", "replacement_head", "a" * 40),
+])
+def test_close_transmits_typed_replacement(outcome, flag, key, value, monkeypatch, tmp_path):
+    captured = _harness(monkeypatch, tmp_path)
+    rc = board.run_board(["obligations", "close", "22", "--as", "cursor-lin",
+                          "--outcome", outcome, "--evidence", "observed replacement",
+                          flag, str(value)])
+    assert rc == 0
+    assert captured["body"]["outcome"] == outcome
+    assert captured["body"][key] == value
