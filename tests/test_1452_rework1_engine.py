@@ -47,6 +47,12 @@ class _Rig:
         monkeypatch.setattr(
             alerts, "send_stall_alert",
             lambda *a: self.alert_calls.append((self.clock["now"], a)) or True)
+        # Card #1914: the codex no-progress alert uses the routed variant
+        # (never held by the stalled cell); its routing is tested through a
+        # fake HTTP gateway in test_1914_codex_new_dm.py.
+        monkeypatch.setattr(
+            alerts, "send_stall_alert_routed",
+            lambda *a: self.alert_calls.append((self.clock["now"], a)) or True)
         monkeypatch.setattr(
             alerts, "clear_stall_alert",
             lambda *a: self.clear_calls.append((self.clock["now"], a)) or True)
@@ -168,6 +174,15 @@ def test_item2_caughtup_lost_wake_gets_refresh(monkeypatch, tmp_path, kind):
     rig.clock["now"] = T0 + 1000
     rig.arrive(2)
     mesh._monitor_deliver(rig.state)
+    if kind == "codex":
+        # Card #1914: the codex sink sends a NEW DM body during a standing
+        # wake once CODEX_NEW_DM_MIN_INTERVAL_S has passed since its last
+        # send (600 -> 1000 is 400 s), and that send moves the expiry
+        # anchor, so no refresh follows inside the window.
+        assert rig.send_times() == [0, int(BASE), 1000]
+        rig.drive(T0 + 1020, T0 + 1260)
+        assert rig.send_times() == [0, int(BASE), 1000]
+        return
     assert rig.send_times() == [0, int(BASE)]
     rig.drive(T0 + 1020, T0 + 1260)
     assert rig.send_times() == [0, int(BASE), 1230]
@@ -217,6 +232,11 @@ def test_item4_backoff_wake_times_60min(monkeypatch, tmp_path, kind):
             state["next_id"] += 1
 
     rig.drive(T0, T0 + 3600, on_poll=arrivals)
+    if kind == "codex":
+        # Card #1914: each new DM body goes out, one queue message per
+        # 120 s at most; with a DM every 120 s that is one send per DM.
+        assert rig.send_times() == list(range(0, 3601, 120))
+        return
     assert rig.send_times() == [0, 600, 1800], (
         f"60-min turn, DM every 2 min: wakes at ~0, 10, 30 min; "
         f"got {rig.send_times()}")
@@ -235,6 +255,12 @@ def test_item4_backoff_wake_count_24h(monkeypatch, tmp_path, kind):
 
     rig.drive(T0, T0 + 86400, step=60, on_poll=arrivals)
     times = rig.send_times()
+    if kind == "codex":
+        # Card #1914: a DM every 300 s is above the 120 s rate, so each one
+        # is sent once, and nothing else (no refresh: each send moves the
+        # expiry anchor).
+        assert times == list(range(0, 86401, 300))
+        return
     assert times[:4] == [0, 600, 1800, 4200]
     assert len(times) == 26, f"24h never draining: ~26 wakes, got {len(times)} {times}"
 

@@ -138,9 +138,16 @@ def test_item2_tick_alert_then_drain_clears(monkeypatch, tmp_path, kind):
     assert rig.alert_calls, (
         f"a run of owed defers must reach the tick alert; "
         f"ticks={rig.led.get('deferred_ticks')}")
-    assert rig.alert_calls[0][1][3] >= 60, (
-        "this alert is the deferred-tick row, not the caught-up bound")
-    assert int(rig.led.get("deferred_ticks", 0)) >= 60
+    if kind == "codex":
+        # Card #1914: codex sends new DM bodies at the 120 s rate, so only
+        # about 3 polls in 4 are held and the tick count reaches 60 later
+        # than the codex no-progress alert (CODEX_NEW_DM_STALL_S, 1800 s),
+        # which raises the same card #989 row first.
+        assert rig.alert_calls[0][0] - T0 <= mesh.CODEX_NEW_DM_STALL_S + 30
+    else:
+        assert rig.alert_calls[0][1][3] >= 60, (
+            "this alert is the deferred-tick row, not the caught-up bound")
+        assert int(rig.led.get("deferred_ticks", 0)) >= 60
     assert rig.clear_calls == []
     assert rig.led.get("wake_outstanding") is True
     drain_at = t

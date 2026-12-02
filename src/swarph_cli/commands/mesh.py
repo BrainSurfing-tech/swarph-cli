@@ -2645,6 +2645,16 @@ def _codex_send(thread: str, text: str, *,
     return (True, "")
 
 
+#: Card #1914: while a Codex standing wake holds, new DM bodies still go out,
+#: at most one `codex queue` message per this many seconds since the last
+#: send (any send: fresh, refresh or new-DM).
+CODEX_NEW_DM_MIN_INTERVAL_S = 120.0
+#: ...and if the cell shows no drain progress for this long while those sends
+#: go out, the existing stall alert is raised once (60 ticks x 30 s, the
+#: same span as stall_alert._STALL_FIRST on the default poll).
+CODEX_NEW_DM_STALL_S = 1800.0
+
+
 class CodexSink(Sink):
     """Wake the live gpt-ops session with `codex queue` instead of typing.
 
@@ -2723,6 +2733,65 @@ class CodexSink(Sink):
                     return True
                 print(f"[monitor] {self.name}: codex send FAILED: {reason}", flush=True)
                 return False
+            elif dms:
+                # Card #1914: NEW DM bodies are owed (the engine replays only
+                # ids above last_delivered_id). codex queue appends at the
+                # end of the running turn and never types into a composer,
+                # so the hold that protects a human's line has nothing to
+                # protect here. Send them, at most one queue message per
+                # CODEX_NEW_DM_MIN_INTERVAL_S since the last send, so a long
+                # turn cannot pile up messages. Refresh-only polls (no new
+                # bodies) keep the #1452 hold below.
+                now = time.time()
+                since = now - float(led.get("last_wake_injected_at") or 0.0)
+                # A new-DM send is NOT drain progress, so it leaves
+                # wake_progress_at alone. If the cell has not drained for
+                # CODEX_NEW_DM_STALL_S while bodies keep going out, raise the
+                # existing stall alert once; the engine's drain branch clears
+                # it (standing_refresh_alerted_id marks it as standing).
+                anchor = float(led.get("wake_progress_at")
+                               or led.get("last_wake_injected_at") or now)
+                if (now - anchor >= CODEX_NEW_DM_STALL_S
+                        and not int(led.get("standing_refresh_alerted_id", 0) or 0)):
+                    from swarph_cli import stall_alert
+                    # Routed: never held by this cell (its record DM would be
+                    # self-addressed and pin the unread count, #1915).
+                    sent = stall_alert.send_stall_alert_routed(
+                        state.gateway, state.token, state.self_name,
+                        int(led.get("deferred_ticks", 0) or 0),
+                        unread if isinstance(unread, int) and unread > 0 else len(dms))
+                    if sent is not False:   # open, or skipped by config: once
+                        led["standing_refresh_alerted_id"] = up_to_id
+                    print(f"[monitor] {self.name}: no drain progress for "
+                          f"{now - anchor:.0f}s while new DMs keep arriving "
+                          f"— stall alert "
+                          f"{ {True: 'raised', None: 'skipped (no holder but this cell)', False: 'FAILED, retried next poll'}[sent] }",
+                          flush=True)
+                if since >= CODEX_NEW_DM_MIN_INTERVAL_S:
+                    ok, reason = _codex_send(self.thread, self._prompt(dms))
+                    if ok:
+                        led["wake_outstanding"] = True
+                        led["last_wake_injected_at"] = now
+                        if isinstance(unread, int):
+                            led["wake_last_unread"] = int(unread)
+                        # Not proof the cell drains: like a refresh, this send
+                        # must neither reset deferred_ticks nor clear a stall
+                        # alert (#1452 item 6), so a never-draining cell still
+                        # reaches the alert.
+                        self.refresh_send = True
+                        print(f"[monitor] {self.name}: standing wake ({swake}) but "
+                              f"{len(dms)} new DM(s) owed — sent one queue message "
+                              f"({since:.0f}s since the last send)", flush=True)
+                        return True
+                    print(f"[monitor] {self.name}: codex send FAILED: {reason}", flush=True)
+                    return False
+                wait = CODEX_NEW_DM_MIN_INTERVAL_S - since
+                self.deferred_reason = (
+                    f"standing wake ({swake}), new DM held owed by the "
+                    f"{CODEX_NEW_DM_MIN_INTERVAL_S:.0f}s send rate limit — "
+                    f"next send in {wait:.0f}s")
+                print(f"[monitor] {self.name}: {self.deferred_reason}", flush=True)
+                return None
             elif swake == "unreadable":
                 print(f"[monitor] {self.name}: standing wake, unread unreadable "
                       f"(None) — DM held owed, no send this poll", flush=True)
