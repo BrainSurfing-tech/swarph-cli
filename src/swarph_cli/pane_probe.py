@@ -71,6 +71,11 @@ _CLAUDE = PanePredicate(
 _CODEX = PanePredicate(
     busy_markers=("esc to interrupt",),
     composer_prefixes=("›",),
+    # Card #1869: the empty Codex box renders this dim placeholder (measured
+    # on 0.172.0, 2026-12-02). Without it an idle Codex pane reads busy
+    # forever. The monitor's own gate (mesh._COMPOSER_PLACEHOLDERS) has
+    # carried the same string since #340.
+    empty_placeholders=("Ask Codex to do anything",),
 )
 _CURSOR = PanePredicate(
     busy_markers=("ctrl+c to stop",),

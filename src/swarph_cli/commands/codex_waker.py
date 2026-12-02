@@ -244,6 +244,27 @@ class AppServerProtocolError(RuntimeError):
         super().__init__(self.message)
 
 
+def _inbox_log_refusal(inbox: Path, max_age_s: float) -> str | None:
+    """Why normal wake mode must not poll ``inbox``, or None when it may.
+
+    Card #1869: gpt-ops's waker polled a path the monitor had stopped writing
+    (the monitor state dir moved on 08-19), _next_dm() read the missing file
+    as "no DM", and every timer run exited 0 in silence for 3.5 months. A
+    missing log is a wiring fault, never an empty inbox, so it is refused
+    loudly. Age is opt-in: a quiet mesh leaves a healthy log idle for hours.
+    """
+    if not inbox.is_file():
+        return f"inbox log {inbox} is missing or not a file (point --inbox-log at the monitor's <state-dir>/inbox.log)"
+    if max_age_s > 0:
+        try:
+            age = time.time() - inbox.stat().st_mtime
+        except OSError as exc:
+            return f"cannot stat inbox log {inbox}: {exc}"
+        if age > max_age_s:
+            return f"inbox log {inbox} is stale: age {age:.0f}s > --max-inbox-age-s {max_age_s:.0f}"
+    return None
+
+
 def _next_dm(inbox: Path, after: int, self_name: str) -> dict | None:
     if not inbox.exists():
         return None
@@ -360,6 +381,14 @@ def run_codex_waker(argv: list[str] | None = None) -> int:
         help="Codex App Server launcher (defaults to codex.cmd on Windows)",
     )
     p.add_argument("--timeout-s", type=float, default=300)
+    p.add_argument(
+        "--max-inbox-age-s",
+        type=float,
+        default=0,
+        help="card #1869: refuse an inbox log not written for this many seconds "
+             "(default 0 = off; a quiet mesh legitimately leaves the log idle). "
+             "A MISSING inbox log is always refused.",
+    )
     p.add_argument("--outbox-dir")
     p.add_argument("--reset-thread", action="store_true", help="clear the persisted App Server thread without processing a DM")
     p.add_argument("--acknowledge-thread-reset", action="store_true", help="confirm that conversation continuity will be reset")
@@ -397,6 +426,8 @@ def run_codex_waker(argv: list[str] | None = None) -> int:
     if not args.inbox_log:
         p.error("normal wake mode requires --inbox-log")
     outbox.mkdir(parents=True, exist_ok=True)
+    if args.max_inbox_age_s < 0:
+        p.error("--max-inbox-age-s must be >= 0 (0 = off)")
     if args.reset_thread and (not args.acknowledge_thread_reset or not args.reset_reason):
         p.error("--reset-thread requires --acknowledge-thread-reset and --reset-reason")
     lock = state_dir / "controller.lock"
@@ -426,6 +457,11 @@ def run_codex_waker(argv: list[str] | None = None) -> int:
             })
             print("codex-waker: persisted thread reset; last_message_id was retained", file=sys.stderr)
             return 0
+        refusal = _inbox_log_refusal(Path(args.inbox_log), args.max_inbox_age_s)
+        if refusal:
+            print(f"codex-waker {args.self}: REFUSE -- {refusal}; no DM read, "
+                  "cursor untouched (card #1869)", file=sys.stderr)
+            return 2
         dm = _next_dm(Path(args.inbox_log), int(state["last_message_id"]), args.self)
         if not dm:
             return 0
