@@ -1537,13 +1537,20 @@ def _build_parser() -> argparse.ArgumentParser:
     oc.add_argument("--expect-status", help="compare persisted status; does not distinguish offered from taken")
     oc.add_argument("--expect-accept-sha", help="require this SHA-256 of the stored accept check")
     oc.add_argument("--outcome", required=True,
-                    choices=("pass", "fail", "cannot_evaluate", "skipped"),
+                    choices=("pass", "fail", "cannot_evaluate", "skipped", "superseded"),
                     help="the accept check's OUTCOME (`skipped` only on an "
                          "optional step — #591)")
     oc.add_argument("--evidence", required=False, default=None,
                     help="what you OBSERVED running the check — whitespace is "
                          "refused: whitespace evidence is the vibe-close this "
                          "endpoint exists to kill")
+    oc.add_argument("--supersedes", type=int, metavar="ID",
+                    help="on PASS, name the prior same-step FAIL this work replaces")
+    replacements = oc.add_mutually_exclusive_group()
+    replacements.add_argument("--replacement-row", type=int, metavar="ID",
+                              help="on superseded, name the replacement row")
+    replacements.add_argument("--replacement-head", metavar="SHA",
+                              help="on superseded, name the replacement PR head")
     oc.add_argument("--evidence-json", default=None, metavar="'{...}'",
                     help="the per-condition evidence map (#1068): '{\"c1\": "
                          "\"...\", ...}' keyed by the row's condition ids. "
@@ -1756,6 +1763,10 @@ def run_board(argv: list[str]) -> int:
                 payload.update(expected)
                 if args.expect_accept_sha is not None:
                     payload["expect_accept_sha256"] = args.expect_accept_sha
+                for key in ("supersedes", "replacement_row", "replacement_head"):
+                    value = getattr(args, key)
+                    if value is not None:
+                        payload[key] = value
             except ValueError as exc:
                 print(f"swarph board obligations close: {exc}", file=sys.stderr)
                 return 2
