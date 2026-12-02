@@ -37,7 +37,7 @@ import urllib.error
 import urllib.request
 
 API = "https://api.github.com"
-TRAILER = re.compile(r"^Reviewed-by:[ \t]*(\S+)[ \t]*$", re.MULTILINE)
+TRAILER = re.compile(r"^(?ai:Reviewed-by):[ \t]*(\S+)[ \t]*$", re.MULTILINE)
 
 
 def current_approvals(reviews):
