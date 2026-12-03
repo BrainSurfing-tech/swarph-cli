@@ -40,14 +40,15 @@ def _arm(c, tmp_path, rows):
 
 
 class Recorder:
-    """Fake receipt: records each batch; confirms the ids ok(id) accepts."""
+    """Fake receipt: records each batch; the gateway answers about every id and
+    marks the ids ok(id) accepts."""
     def __init__(self, ok=lambda i: True):
         self.batches = []
         self.ok = ok
 
     def __call__(self, ids):
         self.batches.append(list(ids))
-        return {i for i in ids if self.ok(i)}
+        return {i for i in ids if self.ok(i)}, set(ids)
 
     @property
     def calls(self):
@@ -185,6 +186,7 @@ class _Gateway(BaseHTTPRequestHandler):
     NULL, returns them in `ids`, everything else in `skipped`."""
     posts: list = []
     down = False
+    drop = False
     read: set = set()
 
     def do_POST(self):
@@ -192,6 +194,13 @@ class _Gateway(BaseHTTPRequestHandler):
         req = json.loads(self.rfile.read(n) or b"{}")
         ids = req.get("ids") or []
         type(self).posts.append((self.path, ids, self.headers.get("Authorization")))
+        if type(self).drop:
+            # Commit, then lose the answer: the connection closes with no response.
+            type(self).read.update(ids)
+            self.close_connection = True
+            self.wfile.flush()
+            self.connection.shutdown(2)
+            return
         if type(self).down or self.path != "/messages/read":
             code = 503 if type(self).down else 404
             # Even the failure echoes the ids: only the status says it failed.
@@ -214,7 +223,7 @@ class _Gateway(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def gateway():
-    _Gateway.posts, _Gateway.down, _Gateway.read = [], False, set()
+    _Gateway.posts, _Gateway.down, _Gateway.drop, _Gateway.read = [], False, False, set()
     srv = HTTPServer(("127.0.0.1", 0), _Gateway)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
@@ -276,7 +285,7 @@ def test_each_id_leaves_the_durable_queue_before_its_post(tmp_path, monkeypatch)
     def receipt(ids):
         on_disk = json.loads(c.cursor_path.read_text()).get("receipt_pending", [])
         seen.append((list(ids), [i for i in ids if i in on_disk]))
-        return set(ids)
+        return set(ids), set(ids)
     c.receipt = receipt
     monkeypatch.setattr(ch.sys, "stdout", Host())
     ch.push(c, c.poll(now=1_000_001.0))
@@ -385,3 +394,66 @@ def test_a_self_receipt_never_clears_an_unverifiable_push(tmp_path, monkeypatch)
     hb = _hb(c)
     assert hb["status"] == "unverifiable", hb
     assert json.loads(c.cursor_path.read_text())["unverifiable_read_id"] == 950
+
+
+# -- drop 115077 (O4): no answer is the same unknown as a crash ---------------------------
+
+def test_answered_not_marked_stays_under_watch_and_no_answer_is_self_receipted(tmp_path, monkeypatch, capsys):
+    c = _chan(tmp_path, [])
+    _arm(c, tmp_path, [_row(971, "fyi"), _row(972, "fyi"), _row(973, "fyi")])
+    # 971 marked; 972 answered (skipped), not marked; 973 no answer.
+    c.receipt = lambda ids: ({971}, {971, 972})
+    _cycle(c, 1_000_001.0, monkeypatch)
+    cursor = json.loads(c.cursor_path.read_text())
+    assert cursor["pending_read_ids"] == [972]
+    assert cursor["self_receipted_count"] == 2 and cursor["self_receipted_max"] == 973
+    assert "1 marked read, 1 not marked (left unread), 1 without an answer (counted self-receipted)" \
+        in capsys.readouterr().err
+
+
+def test_a_receipt_that_raises_counts_self_receipted_and_a_later_drain_does_not_confirm(tmp_path, monkeypatch):
+    c = _chan(tmp_path, [])
+    _arm(c, tmp_path, [_row(981, "fyi")])
+
+    def lost(ids):
+        raise TimeoutError("answer lost")
+    c.receipt = lost
+    _cycle(c, 1_000_001.0, monkeypatch)
+    _drain(c, [981])                       # the gateway did commit it: read by the channel
+    for t in range(1, 4):
+        ch.push(c, c.poll(now=1_000_001.0 + t * (ch.HEARTBEAT_S + 1)))
+        hb = _hb(c)
+        assert hb["status"] == "unconfirmed" and hb["self_receipted"] == 1, hb
+
+
+def test_serve_end_to_end_dropped_answer_never_confirms(tmp_path, monkeypatch, gateway):
+    _Gateway.drop = True
+    c = _serve(tmp_path, monkeypatch, gateway, [_row(991, "fyi")], Host())
+    assert _Gateway.read == {991}, "the gateway committed the read"
+    cursor = json.loads(c.cursor_path.read_text())
+    assert 991 not in cursor.get("pending_read_ids", []) and cursor["self_receipted_count"] == 1
+    _drain(c, [991])
+    ch.push(c, c.poll(now=1_000_001.0 + ch.HEARTBEAT_S + 1))
+    assert _hb(c)["status"] == "unconfirmed"
+
+
+def test_make_receipt_transport_error_is_no_answer(monkeypatch):
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()                              # nothing listens here
+    monkeypatch.setenv("MESH_GATEWAY_URL", f"http://127.0.0.1:{port}")
+    from swarph_cli.commands import mesh as _mesh
+    monkeypatch.setattr(_mesh, "_resolve_token", lambda cell, tf, **k: "t")
+    marked, answered = ch.make_receipt(CELL)([1, 2])
+    assert marked == set() and answered == set()
+
+
+def test_make_receipt_http_error_is_an_answer(monkeypatch, gateway):
+    _Gateway.down = True
+    monkeypatch.setenv("MESH_GATEWAY_URL", gateway)
+    from swarph_cli.commands import mesh as _mesh
+    monkeypatch.setattr(_mesh, "_resolve_token", lambda cell, tf, **k: "t")
+    marked, answered = ch.make_receipt(CELL)([5, 6])
+    assert marked == set() and answered == {5, 6}

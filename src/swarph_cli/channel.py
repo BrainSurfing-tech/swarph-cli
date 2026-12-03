@@ -23,7 +23,10 @@ hears the channel (lab ruling on drop 115060). Self-receipted ids leave
 pending_read_ids without counting as confirmed; the heartbeat reports them as
 a separate `self_receipted` count and stays "unconfirmed" with the reason
 "N pushed, self-receipted, not session-confirmed" until a read the channel did
-not send (a question answered or acked) confirms a later push.
+not send (a question answered or acked) confirms a later push. A receipt
+the gateway answered without marking goes back under watch; a receipt with no
+answer (timeout, dropped connection, transport error) may still have committed,
+so it counts as self-receipted, like a crash during the request.
 """
 from __future__ import annotations
 
@@ -307,7 +310,8 @@ class Channel:
         self.last_delivery_status = None
         self.health = health
         self.health_warning = None
-        self.receipt = None  # callable(list[int]) -> set[int] marked; None = receipts off
+        # callable(list[int]) -> (marked, answered) id sets; None = receipts off
+        self.receipt = None
         self._recover_inflight()
 
     def armed_line(self) -> str:
@@ -507,25 +511,32 @@ class Channel:
         self.cursor["receipt_inflight"] = list(batch)
         self._save()
         try:
-            confirmed = set(self.receipt(batch) or ())
-        except Exception:  # a receipt must never break DM delivery
-            confirmed = set()
+            confirmed, answered = self.receipt(batch)
+            confirmed, answered = set(confirmed), set(answered) | set(confirmed)
+        except Exception:  # a receipt must never break DM delivery; no answer
+            confirmed, answered = set(), set()
         marked_ids = [i for i in batch if i in confirmed]
-        unmarked = [i for i in batch if i not in confirmed]
-        # Not marked: still unread, so it goes back under watch for a real read.
+        # Answered and NOT marked: still unread, back under watch for a real read.
+        unmarked = [i for i in batch if i in answered and i not in confirmed]
+        # No answer (timeout, dropped connection, transport error): the gateway may
+        # have committed read_at before the answer was lost, so like the crash case
+        # these count as self-receipted and never confirm (drop 115077, O4).
+        unanswered = [i for i in batch if i not in answered]
         if unmarked and isinstance(pending, list):
             self.cursor["pending_read_ids"] = sorted(set(self.cursor["pending_read_ids"]) | {
                 i for i in unmarked if i in pending})
             if isinstance(since, dict):
                 since.update({str(i): held_since[str(i)] for i in unmarked if str(i) in held_since})
-        self._count_self_receipted([i for i in marked_ids if isinstance(pending, list) and i in pending])
+        self._count_self_receipted([i for i in marked_ids + unanswered
+                                    if isinstance(pending, list) and i in pending])
         self.cursor.pop("receipt_inflight", None)
         self._save()
         marked = len(marked_ids)
         failed = len(batch) - marked
         if failed:
-            print(f"swarph channel receipts: {marked} marked read, {failed} not marked (left unread)",
-                  file=sys.stderr, flush=True)
+            tail = f", {len(unanswered)} without an answer (counted self-receipted)" if unanswered else ""
+            print(f"swarph channel receipts: {marked} marked read, {len(unmarked)} not marked "
+                  f"(left unread){tail}", file=sys.stderr, flush=True)
         return marked, failed
 
     def _held_entries(self) -> list:
@@ -741,14 +752,26 @@ def make_receipt(cell: str):
         return None
     base = gateway.rstrip("/")
 
-    def receipt(ids: list[int]) -> set[int]:
+    def receipt(ids: list[int]) -> tuple[set[int], set[int]]:
+        """(marked, answered). A chunk is ANSWERED only when the gateway gave an
+        HTTP error status, or a 2xx whose body lists the marked ids. A timeout,
+        a dropped connection or an unreadable 2xx is no answer: the update may
+        have committed, so the caller must not treat those ids as unread."""
         marked: set[int] = set()
+        answered: set[int] = set()
         for start in range(0, len(ids), _mesh._BULK_READ_MAX):
             chunk = ids[start:start + _mesh._BULK_READ_MAX]
-            status, body = _mesh._post_json(f"{base}/messages/read", {"ids": chunk}, token, timeout=5.0)
-            if 200 <= status < 300 and isinstance(body, dict) and isinstance(body.get("ids"), list):
-                marked.update(i for i in body["ids"] if type(i) is int and i in chunk)
-        return marked
+            try:
+                status, body = _mesh._post_json(f"{base}/messages/read", {"ids": chunk}, token, timeout=5.0)
+            except Exception:  # socket timeout mid-read, reset: no answer
+                continue
+            if 200 <= status < 300:
+                if isinstance(body, dict) and isinstance(body.get("ids"), list):
+                    marked.update(i for i in body["ids"] if type(i) is int and i in chunk)
+                    answered.update(chunk)
+            elif status >= 100:   # 0 = transport error from _post_json: no answer
+                answered.update(chunk)
+        return marked, answered
     return receipt
 
 
