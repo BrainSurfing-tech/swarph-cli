@@ -281,8 +281,9 @@ everything you need to receive them.
 For Claude's DM channel, `swarph doctor --as <cell>` and `swarph monitor status`
 report the local heartbeat and its reason. Missing policy or a missing MCP log
 directory is a warning, not evidence that Claude rejected the channel. A pushed
-DM is unconfirmed until its exact read receipt appears. If it leaves a later
-normal monitor window first, that push is logged as unverifiable, not read.
+DM is unconfirmed until its exact read receipt appears, from a read the channel
+did not write itself. If it leaves a later normal monitor window first, that
+push is logged as unverifiable, not read.
 
 **What `read_at` means for a channel cell (card #1928).** After an informational
 DM (kind `fyi`, `status` or `answer`) is pushed into the session without a write
@@ -291,8 +292,13 @@ read_at on fyi/status/answer means 'pushed into the session', NOT 'handled'; a
 turn that fails after the push can lose an informational DM without trace, a
 known limit. A `question`, and every other kind, stays unread until the cell
 replies (`swarph mesh reply <message_id> --content-file <path>`) or acks (`swarph mesh ack <id>`), so an owed answer
-keeps counting. The receipt needs `MESH_GATEWAY_URL` and the cell's token in the
-channel server's environment; without them it logs one line and marks nothing.
+keeps counting. The receipt needs `MESH_GATEWAY_URL` in the channel server's
+environment and the cell's own gateway token, which the channel server reads for
+this; without them it logs one line and marks nothing. A receipt the channel
+writes for itself never confirms delivery: the heartbeat reports those DMs as a
+separate `self_receipted` count and stays `unconfirmed` ("N pushed,
+self-receipted, not session-confirmed") until a read the channel did not send,
+such as a question answered or acked, covers a later push.
 
 The cell's own monitor sends one DEAF alert per reason per episode to the
 configured escalation target (`SWARPH_ESCALATION_TARGET` or operator.json);

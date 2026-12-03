@@ -2,7 +2,8 @@
 
 Pinned to protocol 2025-06-18. A newer era is skipped by Claude with no
 unsolicited-notification path, and that skip is silent. No send tool: the
-sidecar already pulled the inbox as this cell.
+sidecar already pulled the inbox as this cell. For read receipts only, the
+server reads this cell's own gateway token (card #1928).
 
 Read receipts (card #1928). After an INFORMATIONAL DM's notification (kind
 fyi, status or answer) was written and flushed to the host without error,
@@ -13,8 +14,16 @@ informational DM without trace, a known limit. kind=question, and every other
 kind (requests, offers), stays UNREAD until the cell replies or acks, so an
 owed answer keeps counting. MCP notifications carry no acknowledgement, so
 "accepted" can only mean the write to the host pipe succeeded; a failed write
-leaves the DM unread. The receipt needs MESH_GATEWAY_URL and this cell's
-token; without them no receipt is sent (one stderr line says so).
+leaves the DM unread. The receipt needs MESH_GATEWAY_URL and this cell's own
+gateway token, which the server reads for this; without them no receipt is
+sent (one stderr line says so).
+
+A receipt the channel writes for itself is NOT confirmation that the session
+hears the channel (lab ruling on drop 115060). Self-receipted ids leave
+pending_read_ids without counting as confirmed; the heartbeat reports them as
+a separate `self_receipted` count and stays "unconfirmed" with the reason
+"N pushed, self-receipted, not session-confirmed" until a read the channel did
+not send (a question answered or acked) confirms a later push.
 """
 from __future__ import annotations
 
@@ -299,6 +308,7 @@ class Channel:
         self.health = health
         self.health_warning = None
         self.receipt = None  # callable(list[int]) -> set[int] marked; None = receipts off
+        self._recover_inflight()
 
     def armed_line(self) -> str:
         last = (self.cursor or {}).get("last_pushed_id")
@@ -450,6 +460,26 @@ class Channel:
             queue.append(msg_id)
             self._save()
 
+    def _recover_inflight(self) -> None:
+        """A crash during a receipt POST leaves its batch in receipt_inflight.
+        Whether the POST landed is unknown, so the ids count as self-receipted:
+        never as confirmed, and never re-posted."""
+        inflight = (self.cursor or {}).get("receipt_inflight")
+        if inflight is None:
+            return
+        ids = [i for i in inflight if type(i) is int] if isinstance(inflight, list) else []
+        self.cursor.pop("receipt_inflight")
+        self._count_self_receipted(ids)
+        self._save()
+
+    def _count_self_receipted(self, ids: list[int]) -> None:
+        if not ids:
+            return
+        count = self.cursor.get("self_receipted_count")
+        top = self.cursor.get("self_receipted_max")
+        self.cursor["self_receipted_count"] = (count if type(count) is int else 0) + len(ids)
+        self.cursor["self_receipted_max"] = max(ids + ([top] if type(top) is int else []))
+
     def send_receipts(self) -> tuple[int, int]:
         """One receipt attempt per queued DM, as one bulk POST per batch. The
         batch leaves the durable queue BEFORE the POST, so no id is ever posted
@@ -461,14 +491,37 @@ class Channel:
         if "receipt_pending" not in self.cursor:
             return 0, 0
         self.cursor.pop("receipt_pending")
-        self._save()
         if not batch:
+            self._save()
             return 0, 0
+        # Card #1928, ruling on drop 115060: before the POST, take the batch out
+        # of the delivery-confirmation set in the same save, so a read the
+        # channel writes for itself can never be seen as the session's read.
+        pending = self.cursor.get("pending_read_ids")
+        since = self.cursor.get("pending_read_since")
+        held_since = {}
+        if isinstance(pending, list):
+            self.cursor["pending_read_ids"] = [i for i in pending if i not in batch]
+        if isinstance(since, dict):
+            held_since = {k: since.pop(k) for k in [str(i) for i in batch] if k in since}
+        self.cursor["receipt_inflight"] = list(batch)
+        self._save()
         try:
             confirmed = set(self.receipt(batch) or ())
         except Exception:  # a receipt must never break DM delivery
             confirmed = set()
-        marked = sum(1 for i in batch if i in confirmed)
+        marked_ids = [i for i in batch if i in confirmed]
+        unmarked = [i for i in batch if i not in confirmed]
+        # Not marked: still unread, so it goes back under watch for a real read.
+        if unmarked and isinstance(pending, list):
+            self.cursor["pending_read_ids"] = sorted(set(self.cursor["pending_read_ids"]) | {
+                i for i in unmarked if i in pending})
+            if isinstance(since, dict):
+                since.update({str(i): held_since[str(i)] for i in unmarked if str(i) in held_since})
+        self._count_self_receipted([i for i in marked_ids if isinstance(pending, list) and i in pending])
+        self.cursor.pop("receipt_inflight", None)
+        self._save()
+        marked = len(marked_ids)
         failed = len(batch) - marked
         if failed:
             print(f"swarph channel receipts: {marked} marked read, {failed} not marked (left unread)",
@@ -533,6 +586,14 @@ class Channel:
             elif type(lost) is int and any(msg_id > lost for msg_id in acked):
                 cursor.pop("unverifiable_read_id")
                 lost = None
+            # A read the channel did not send (self-receipted ids are no longer
+            # pending) of a push LATER than every self-receipted one shows the
+            # session hears the channel again.
+            top = cursor.get("self_receipted_max")
+            if type(top) is int and any(msg_id > top for msg_id in acked):
+                cursor.pop("self_receipted_max")
+                cursor.pop("self_receipted_count", None)
+                self._save()
             if unread != pending or since != old_since:
                 cursor.update(pending_read_ids=unread, pending_read_since=since)
                 self._save()
@@ -541,6 +602,9 @@ class Channel:
             return "unconfirmed", "waiting for matching DM read receipts"
         if type(lost) is int:
             return "unverifiable", f"DM #{lost} left the drain window without a read receipt"
+        selfed = cursor.get("self_receipted_count")
+        if type(selfed) is int and selfed > 0:
+            return "unconfirmed", f"{selfed} pushed, self-receipted, not session-confirmed"
         return "confirmed", None
 
     def _heartbeat(self, now: float, newest) -> None:
@@ -564,6 +628,9 @@ class Channel:
         }
         if reason:
             payload["reason"] = reason
+        selfed = (self.cursor or {}).get("self_receipted_count")
+        if type(selfed) is int and selfed > 0:
+            payload["self_receipted"] = selfed
         if self.stall_since is not None and now - self.stall_since > STALL_S:
             payload["status"] = "STALLED"
         if self.health_warning:

@@ -281,3 +281,107 @@ def test_each_id_leaves_the_durable_queue_before_its_post(tmp_path, monkeypatch)
     monkeypatch.setattr(ch.sys, "stdout", Host())
     ch.push(c, c.poll(now=1_000_001.0))
     assert seen == [([801, 802], [])], "one batch, already off the durable queue"
+
+
+# -- ruling on drop 115060: a self-receipt is not confirmation ------------------------
+
+def _drain(c, read_ids):
+    (c.inbox.parent / "drain_heartbeat.json").write_text(
+        json.dumps({"read_dm_ids": list(read_ids)}), encoding="utf-8")
+
+
+def _hb(c):
+    return json.loads(c.heartbeat_path.read_text(encoding="utf-8"))
+
+
+def _cycle(c, now, monkeypatch, receipt_ok=lambda i: True):
+    if c.receipt is None:
+        c.receipt = Recorder(ok=receipt_ok)
+    monkeypatch.setattr(ch.sys, "stdout", Host())
+    ch.push(c, c.poll(now=now))
+
+
+def test_a_self_receipted_fyi_never_flips_the_heartbeat_to_confirmed(tmp_path, monkeypatch):
+    c = _chan(tmp_path, [])
+    _arm(c, tmp_path, [_row(901, "fyi")])
+    _cycle(c, 1_000_001.0, monkeypatch)
+    _drain(c, [901])                       # the gateway now shows 901 read: by the channel itself
+    for t in range(1, 5):                  # past HEARTBEAT_S, so each poll rewrites the file
+        ch.push(c, c.poll(now=1_000_001.0 + t * (ch.HEARTBEAT_S + 1)))
+        hb = _hb(c)
+        assert hb["status"] == "unconfirmed", hb
+        assert hb["reason"] == "1 pushed, self-receipted, not session-confirmed"
+        assert hb["self_receipted"] == 1
+    cursor = json.loads(c.cursor_path.read_text())
+    assert 901 not in cursor.get("pending_read_ids", []), "left pending_read_ids"
+    assert ch.format_channel_health(_hb(c)) != "confirmed"
+
+
+def test_an_externally_read_later_question_still_confirms(tmp_path, monkeypatch):
+    c = _chan(tmp_path, [])
+    _arm(c, tmp_path, [_row(911, "fyi"), _row(912, "question")])
+    _cycle(c, 1_000_001.0, monkeypatch)
+    ch.push(c, c.poll(now=1_000_002.0))
+    assert _hb(c)["status"] == "unconfirmed"
+    _drain(c, [911, 912])                  # 912 was answered/acked by the session
+    ch.push(c, c.poll(now=1_000_003.0))
+    hb = _hb(c)
+    assert hb["status"] == "confirmed" and "self_receipted" not in hb, hb
+    assert c.receipt.calls == [911], "the question was never self-receipted"
+
+
+def test_an_external_read_older_than_the_self_receipts_does_not_confirm(tmp_path, monkeypatch):
+    c = _chan(tmp_path, [])
+    _arm(c, tmp_path, [_row(921, "question"), _row(922, "fyi")])
+    _cycle(c, 1_000_001.0, monkeypatch)
+    _drain(c, [921, 922])
+    ch.push(c, c.poll(now=1_000_001.0 + ch.HEARTBEAT_S + 1))
+    hb = _hb(c)
+    assert hb["status"] == "unconfirmed" and hb["self_receipted"] == 1, hb
+
+
+def test_a_receipt_the_gateway_did_not_confirm_stays_under_watch(tmp_path, monkeypatch):
+    c = _chan(tmp_path, [])
+    _arm(c, tmp_path, [_row(931, "fyi")])
+    _cycle(c, 1_000_001.0, monkeypatch, receipt_ok=lambda i: False)
+    cursor = json.loads(c.cursor_path.read_text())
+    assert cursor["pending_read_ids"] == [931] and "self_receipted_count" not in cursor
+    assert "receipt_inflight" not in cursor
+    _drain(c, [931])                       # the session acked it: a real read
+    ch.push(c, c.poll(now=1_000_002.0))
+    assert _hb(c)["status"] == "confirmed"
+
+
+def test_a_crash_during_the_post_counts_self_receipted_and_never_confirms(tmp_path, monkeypatch):
+    c = _chan(tmp_path, [])
+    _arm(c, tmp_path, [_row(941, "fyi")])
+
+    def crash(ids):
+        raise SystemExit("killed mid-POST")
+    c.receipt = crash
+    monkeypatch.setattr(ch.sys, "stdout", Host())
+    with pytest.raises(SystemExit):
+        ch.push(c, c.poll(now=1_000_001.0))
+    on_disk = json.loads(c.cursor_path.read_text())
+    assert on_disk["receipt_inflight"] == [941] and 941 not in on_disk["pending_read_ids"]
+    c2 = ch.Channel(CELL, c.inbox, c.cursor_path, c.heartbeat_path)
+    c2.receipt = rec = Recorder()
+    _drain(c2, [941])
+    ch.push(c2, c2.poll(now=1_000_002.0))
+    assert rec.calls == [], "never re-posted"
+    hb = _hb(c2)
+    assert hb["status"] == "unconfirmed" and hb["self_receipted"] == 1, hb
+
+
+def test_a_self_receipt_never_clears_an_unverifiable_push(tmp_path, monkeypatch):
+    """A read the channel wrote must not count as the acked later push that
+    clears unverifiable (the existing rule for a real read)."""
+    c = _chan(tmp_path, [])
+    _arm(c, tmp_path, [_row(961, "fyi")])
+    c.cursor["unverifiable_read_id"] = 950
+    _cycle(c, 1_000_001.0, monkeypatch)
+    _drain(c, [961])
+    ch.push(c, c.poll(now=1_000_001.0 + ch.HEARTBEAT_S + 1))
+    hb = _hb(c)
+    assert hb["status"] == "unverifiable", hb
+    assert json.loads(c.cursor_path.read_text())["unverifiable_read_id"] == 950
