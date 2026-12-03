@@ -1700,12 +1700,24 @@ def load_restart_allowlist(path: Path) -> tuple[dict[str, list[str]], list[str]]
             continue
         for unit in units:
             if (not isinstance(unit, str) or not _UNIT_NAME.fullmatch(unit)
-                    or cell not in unit):
+                    or not _names_cell(unit, cell)):
                 refused.append(f"allowlist unit {unit!r} for {cell} refused "
                                f"(plain .service/.timer name that names the cell)")
                 continue
-            allowed.setdefault(cell, []).append(unit)
+            # One restart per unit per outage: a repeated line is ignored,
+            # first-seen order kept (#8059).
+            if unit not in allowed.setdefault(cell, []):
+                allowed[cell].append(unit)
     return allowed, refused
+
+
+def _names_cell(unit: str, cell: str) -> bool:
+    """True when cell appears in the unit's name part (the name without its
+    .service/.timer suffix) bounded on both sides: preceded by '@', '-' or
+    the start, followed by '.' or the end. So cell mistral cannot list
+    swarph-monitor@mistral-probe.service (#8059)."""
+    name = unit.rsplit(".", 1)[0]
+    return re.search(rf"(?:^|[@-]){re.escape(cell)}(?:\.|$)", name) is not None
 
 
 def _systemctl_user_restart(unit: str) -> bool:

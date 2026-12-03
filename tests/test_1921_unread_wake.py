@@ -181,6 +181,7 @@ def test_no_allowlisted_unit_alerts_at_once_without_any_restart(tmp_path, monkey
     ["swarph-monitor@lab-ovh.service"],               # another cell's unit
     ["swarph-monitor@*.service"],                     # wildcard
     ["swarph-monitor@gpt-ops*.service"],              # wildcard that names the cell
+    ["*@gpt-ops.service"],                            # wildcard with the cell name bounded
     ["../gpt-ops.service"],                           # a path
     ["gpt-ops.socket"],                               # not a service or timer
     ["--system gpt-ops.service"],                     # smuggled flag
@@ -287,3 +288,43 @@ def test_the_shipped_example_allowlist_loads_cleanly(tmp_path):
     allowed, refused = w.load_restart_allowlist(copy)
     assert refused == []
     assert allowed == {CELL: [UNIT, WAKER]}
+
+
+
+# -- #8059: duplicates and bounded cell names ----------------------------------------------
+
+def test_a_duplicated_unit_line_gets_one_restart_per_outage(tmp_path, monkeypatch):
+    # sec-daybreak's #8023 probe: the same valid unit listed twice in a 0600 file.
+    rig = Rig(tmp_path, monkeypatch, allow={"cells": {CELL: [UNIT, WAKER, UNIT, WAKER, UNIT]}})
+    assert w.load_restart_allowlist(rig.allow_path) == ({CELL: [UNIT, WAKER]}, [])
+    _flat_for(rig, [0, 3.1, 3.2, 3.7])
+    assert rig.restarts() == [f"systemctl --user restart {UNIT}", f"systemctl --user restart {WAKER}"]
+
+
+@pytest.mark.parametrize("cell,unit,ok", [
+    ("mistral", "swarph-monitor@mistral-probe.service", False),
+    ("mistral", "mistral-probe-waker.timer", False),
+    ("mistral", "codex-waker-mistralx.timer", False),
+    ("mistral", "xmistral.service", False),
+    ("mistral-probe", "swarph-monitor@mistral-probe.service", True),
+    ("mistral", "swarph-monitor@mistral.service", True),
+    ("mistral", "codex-waker-mistral.timer", True),
+    ("mistral", "mistral.service", True),
+    ("mistral", "mistral.wake.service", True),
+])
+def test_a_cell_name_must_be_bounded_in_the_unit(tmp_path, cell, unit, ok):
+    f = tmp_path / "allow.json"
+    f.write_text(json.dumps({"cells": {cell: [unit]}}))
+    os.chmod(f, 0o600)
+    allowed, refused = w.load_restart_allowlist(f)
+    assert (allowed == {cell: [unit]}) is ok and (refused == []) is ok, (allowed, refused)
+
+
+def test_mistral_listing_mistral_probes_unit_restarts_nothing(tmp_path, monkeypatch, capsys):
+    rig = Rig(tmp_path, monkeypatch, cells=("mistral", "mistral-probe"), watched=("mistral",),
+              allow={"cells": {"mistral": ["swarph-monitor@mistral-probe.service"]}})
+    rig.counts["mistral"] = 3
+    for h in (0, 3.1, 3.7):
+        rig.run(h)
+    assert rig.restarts() == []
+    assert "refused" in capsys.readouterr().err
