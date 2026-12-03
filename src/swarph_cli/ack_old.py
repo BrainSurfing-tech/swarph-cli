@@ -9,16 +9,16 @@ from . import identity, proxy_routes
 from .gateway_default import env_gateway
 
 
-def mark_read_old(hours=24, dry_run=True, include_questions=False, *,
+def mark_read_old(older_than_hours=24, dry_run=True, include_questions=False, *,
                   self_name=None, gateway=None, token_file=None):
     from .commands import mesh
 
-    if type(hours) not in (float, int) or not hours >= 1:
+    if type(older_than_hours) not in (float, int) or not older_than_hours >= 1:
         return {"error": "older_than_hours must be a finite number of at least 1"}
     if type(dry_run) is not bool or type(include_questions) is not bool:
         return {"error": "dry_run and include_questions must be booleans"}
     try:
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=older_than_hours)
     except (ValueError, OverflowError):
         return {"error": "older_than_hours is outside the supported range"}
 

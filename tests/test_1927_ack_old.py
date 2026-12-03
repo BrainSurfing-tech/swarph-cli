@@ -18,7 +18,7 @@ def row(i, **updates):
 
 
 @pytest.fixture(params=["cli", "mcp", "mcp-proxy", "cli-proxy"])
-def client(request, monkeypatch, capsys):
+def client(request, monkeypatch, capsys, tmp_path):
     from swarph_cli import ack_old
     class Frozen(datetime):
         @classmethod
@@ -53,7 +53,7 @@ def client(request, monkeypatch, capsys):
     monkeypatch.setattr(mesh, "_http_get_json", lambda url, token: wire("GET", url))
     monkeypatch.setattr(mesh, "_post_json", lambda url, body, token: wire("POST", url, body))
     if "proxy" in request.param:
-        monkeypatch.setenv("SWARPH_PROXY_SOCKET", "/fake/proxy.sock")
+        monkeypatch.setenv("SWARPH_PROXY_SOCKET", str((tmp_path / "fake.sock").resolve()))
         monkeypatch.setattr(mesh, "_resolve_token", lambda *_: pytest.fail("direct credentials in proxy mode"))
         def proxy_call(path, verb, args):
             method, url, body = route_for(verb, args, "cell")
