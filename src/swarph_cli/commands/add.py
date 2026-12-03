@@ -637,7 +637,36 @@ class McpHandler:
 # --------------------------------------------------------------------------- #
 
 
-_DEFAULT_SKILLS_HOME = Path.home() / ".claude" / "skills"
+def _cell_skills_home() -> Path:
+    """Select one user-scoped skill root, only when installing a skill."""
+    import yaml
+    from swarph_cli import identity
+    from swarph_cli.cell import PEER_NAME_RE, cells_dir, parse_cell_dict
+
+    roots = {"claude": ".claude/skills", "codex": ".agents/skills",
+             "antigravity": ".gemini/antigravity-cli/skills"}
+    path = Path.cwd() / "cell.yaml"
+    try:
+        try:
+            path.lstat()  # A broken local declaration is not 'no cell'.
+        except FileNotFoundError:
+            name, _ = identity.declared(env=identity.SELF_ONLY)
+            if not name:
+                return Path.home() / roots["claude"]
+            if not PEER_NAME_RE.fullmatch(name):
+                raise ValueError("invalid SWARPH_SELF cell name; nothing installed")
+            path = cells_dir() / f"{name}.yaml"
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        raise ValueError(f"cannot read cell manifest {path}; nothing installed") from exc
+    # The general cell schema defaults a missing provider to Claude. An install
+    # into a declared cell must not guess where to write.
+    if not isinstance(raw, dict) or not isinstance(raw.get("provider"), str):
+        raise ValueError(f"missing or invalid provider in {path}; nothing installed")
+    cell = parse_cell_dict(raw, source=str(path), base_dir=path.parent, allowed_providers=roots)
+    if not cell.cwd.is_dir() or not PEER_NAME_RE.fullmatch(cell.role):
+        raise ValueError(f"invalid cell role or cwd in {path}; nothing installed")
+    return Path.home() / roots[cell.provider]
 
 
 #: The body of the bundled ``swarph-intro`` skill's ``SKILL.md``. Valid Claude
@@ -816,9 +845,7 @@ class SkillHandler:
     klass = "skill"
 
     def __init__(self, *, skills_home=None) -> None:
-        self.skills_home = (
-            skills_home if skills_home is not None else _DEFAULT_SKILLS_HOME
-        )
+        self.skills_home = skills_home
 
     def _canonical_bytes(self, bundle) -> bytes:
         """Deterministic installable bytes for a :class:`SkillBundle`.
@@ -855,7 +882,8 @@ class SkillHandler:
             return scan
 
         # ---- show-before-write preview (builtin = trusted, no prompt) ----
-        dest_dir = Path(self.skills_home).expanduser() / bundle.name
+        skills_home = _cell_skills_home() if self.skills_home is None else self.skills_home
+        dest_dir = Path(skills_home).expanduser() / bundle.name
         out(
             f"skill: {bundle.name}  (trust={bundle.trust}, "
             f"publisher={bundle.publisher})"
@@ -867,7 +895,7 @@ class SkillHandler:
         for relpath, _content in bundle.files:
             out(f"    {dest_dir / relpath}")
 
-        _install_skill_files(self.skills_home, bundle.name, bundle.files)
+        _install_skill_files(skills_home, bundle.name, bundle.files)
 
         out(f"installed skill '{bundle.name}' into {dest_dir}")
         out(
@@ -1499,6 +1527,8 @@ def run_add(
     parser = argparse.ArgumentParser(
         prog="swarph add",
         description="Install a swarph artifact by swarph:// URI.",
+        epilog="Skills install into the selected harness's user directory: cells using "
+               "the same harness and home directory share the installation.",
     )
     parser.add_argument(
         "uri",
