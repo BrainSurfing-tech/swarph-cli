@@ -1201,8 +1201,18 @@ def _close_payload(outcome, evidence=None, evidence_json=None, *, opt_out=False,
     accept, so it sends what it was given — the gateway requires the map
     for a JSON pass, the string everywhere else.
 
-    Card #1277: usage is attached on every close. When the caller does not
-    pass it, it is read from this cell's transcript (or left unknown)."""
+    Card #1277: usage is attached on every work close. When the caller does
+    not pass it, it is read from this cell's transcript (or left unknown).
+    #8085: supersession is a prose-only replacement record, not a work close;
+    the deployed historical-supersession handler refuses usage and JSON evidence.
+    """
+    if outcome == "superseded":
+        if evidence is None or not evidence.strip():
+            raise ValueError("--outcome superseded requires nonblank prose --evidence")
+        if evidence_json is not None or usage is not None:
+            raise ValueError("--outcome superseded accepts prose evidence only, not usage or evidence JSON")
+        return {"outcome": outcome, "evidence": redact_text(
+            evidence, opt_out=opt_out, caller="board.obligations.close")}
     if evidence is None and evidence_json is None:
         raise ValueError("nothing observed — pass --evidence and/or "
                          "--evidence-json")
@@ -1215,6 +1225,36 @@ def _close_payload(outcome, evidence=None, evidence_json=None, *, opt_out=False,
     if evidence_json is not None:
         p["evidence_json"] = redact_value(evidence_json, opt_out=opt_out, caller="board.obligations.close")
     return p
+
+
+def _validate_close_replacement(args) -> None:
+    """#1925: local request shape only; replacement authority stays at the gateway."""
+    if args.supersedes is not None and args.supersedes <= 0:
+        raise ValueError("--supersedes must be a positive obligation id")
+    if args.replacement_row is not None and args.replacement_row <= 0:
+        raise ValueError("--replacement-row must be a positive obligation id")
+    if args.replacement_head is not None and not re.fullmatch(r"[0-9a-fA-F]{40}", args.replacement_head):
+        raise ValueError("--replacement-head must be exactly 40 hexadecimal characters")
+
+    has_row = args.replacement_row is not None
+    has_head = args.replacement_head is not None
+    if args.outcome == "superseded":
+        if has_row == has_head:
+            raise ValueError("--outcome superseded requires exactly one of --replacement-row or --replacement-head")
+        if args.usage is not None:
+            raise ValueError("--usage is not allowed with --outcome superseded")
+        if args.evidence_json is not None:
+            raise ValueError("--evidence-json is not allowed with --outcome superseded; pass prose --evidence")
+        if args.expect_status is not None:
+            raise ValueError("--expect-status is not allowed with --outcome superseded")
+        if args.expect_accept_sha is not None:
+            raise ValueError("--expect-accept-sha is not allowed with --outcome superseded")
+        if args.evidence is None or not args.evidence.strip():
+            raise ValueError("--outcome superseded requires nonblank prose --evidence")
+    elif has_row or has_head:
+        raise ValueError("--replacement-row and --replacement-head require --outcome superseded")
+    if args.supersedes is not None and args.outcome != "pass":
+        raise ValueError("--supersedes requires --outcome pass")
 
 
 def _obligation_taken_at(gw: str, token: str, obligation_id: int):
@@ -1543,18 +1583,18 @@ def _build_parser() -> argparse.ArgumentParser:
     oc.add_argument("--outcome", required=True,
                     choices=("pass", "fail", "cannot_evaluate", "skipped", "superseded"),
                     help="the accept check's OUTCOME (`skipped` only on an "
-                         "optional step — #591)")
+                         "optional step — #591; `superseded` requires a replacement row or head)")
     oc.add_argument("--evidence", required=False, default=None,
                     help="what you OBSERVED running the check — whitespace is "
                          "refused: whitespace evidence is the vibe-close this "
                          "endpoint exists to kill")
     oc.add_argument("--supersedes", type=int, metavar="ID",
-                    help="on PASS, name the prior same-step FAIL this work replaces")
+                    help="only on PASS, name the prior same-step FAIL by positive row id")
     replacements = oc.add_mutually_exclusive_group()
     replacements.add_argument("--replacement-row", type=int, metavar="ID",
-                              help="on superseded, name the replacement row")
+                              help="only on superseded, name the replacement row by positive id")
     replacements.add_argument("--replacement-head", metavar="SHA",
-                              help="on superseded, name the replacement PR head")
+                              help="only on superseded, name the replacement PR head (40 hex characters)")
     oc.add_argument("--evidence-json", default=None, metavar="'{...}'",
                     help="the per-condition evidence map (#1068): '{\"c1\": "
                          "\"...\", ...}' keyed by the row's condition ids. "
@@ -1686,6 +1726,14 @@ def run_board(argv: list[str]) -> int:
         from swarph_cli.commands.board_merge_check import run_board_merge_check
         return run_board_merge_check(argv[1:])
     args = _build_parser().parse_args(argv)
+    if args.group == "obligations" and args.command == "close":
+        # Reject invalid replacement shapes before token resolution or the
+        # usage-window GET. The gateway still decides who may close what.
+        try:
+            _validate_close_replacement(args)
+        except ValueError as exc:
+            print(f"swarph board obligations close: {exc}", file=sys.stderr)
+            return 2
     try:
         self_name = _resolve_self_name(args.self_name)
         token = _resolve_token(self_name, args.token_file)
@@ -1754,16 +1802,22 @@ def run_board(argv: list[str]) -> int:
                 print(f"swarph board obligations close: {exc}", file=sys.stderr)
                 return 2
             try:
-                evidence_json = (_json_flag("--evidence-json", args.evidence_json)
-                                 if args.evidence_json is not None else None)
-                taken_at = _obligation_taken_at(gw, token, args.id)
-                from swarph_cli.commands.board_usage import read_close_usage
-                usage = read_close_usage(agent=self_name, taken_at=taken_at)
-                payload = _close_payload(args.outcome, evidence, evidence_json,
-                                         opt_out=getattr(args, "no_redact", False),
-                                         usage=usage)
-                if usage_reading is not None:
-                    payload["usage"] = usage_reading
+                if args.outcome == "superseded":
+                    # The historical linkage request is deliberately free of
+                    # work-close usage (including null); no usage-window GET.
+                    payload = _close_payload(args.outcome, evidence,
+                                             opt_out=getattr(args, "no_redact", False))
+                else:
+                    evidence_json = (_json_flag("--evidence-json", args.evidence_json)
+                                     if args.evidence_json is not None else None)
+                    taken_at = _obligation_taken_at(gw, token, args.id)
+                    from swarph_cli.commands.board_usage import read_close_usage
+                    usage = read_close_usage(agent=self_name, taken_at=taken_at)
+                    payload = _close_payload(args.outcome, evidence, evidence_json,
+                                             opt_out=getattr(args, "no_redact", False),
+                                             usage=usage)
+                    if usage_reading is not None:
+                        payload["usage"] = usage_reading
                 payload.update(expected)
                 if args.expect_accept_sha is not None:
                     payload["expect_accept_sha256"] = args.expect_accept_sha
