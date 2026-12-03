@@ -23,6 +23,7 @@ from swarph_cli.commands import board
 def _harness(monkeypatch, tmp_path, *, status=200, payload=None):
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     monkeypatch.setenv("MESH_GATEWAY_TOKEN", "shared-auth")
+    monkeypatch.delenv("SWARPH_USAGE_TAKEN_AT", raising=False)
     captured = {}
 
     def fake_post(url, body, token, *, timeout=10.0):
@@ -84,15 +85,84 @@ def test_gateway_refusals_propagate_with_their_detail(monkeypatch, tmp_path, cap
 
 
 @pytest.mark.parametrize(("outcome", "flag", "key", "value"), [
-    ("pass", "--supersedes", "supersedes", 7663),
-    ("superseded", "--replacement-row", "replacement_row", 7513),
-    ("superseded", "--replacement-head", "replacement_head", "a" * 40),
+    pytest.param("pass", "--supersedes", "supersedes", 7663, id="pass-supersedes"),
+    pytest.param("superseded", "--replacement-row", "replacement_row", 7513, id="superseded-row"),
+    pytest.param("superseded", "--replacement-head", "replacement_head", "a" * 40, id="superseded-head-lower"),
+    pytest.param("superseded", "--replacement-head", "replacement_head", "aAbB09" * 6 + "cDeF",
+                 id="superseded-head-mixed"),
 ])
 def test_close_transmits_typed_replacement(outcome, flag, key, value, monkeypatch, tmp_path):
     captured = _harness(monkeypatch, tmp_path)
     rc = board.run_board(["obligations", "close", "22", "--as", "cursor-lin",
                           "--outcome", outcome, "--evidence", "observed replacement",
+                          "--expect-status", "open", "--expect-accept-sha", "c" * 64,
                           flag, str(value)])
     assert rc == 0
     assert captured["body"]["outcome"] == outcome
     assert captured["body"][key] == value
+    assert set(captured["body"]) & {"supersedes", "replacement_row", "replacement_head"} == {key}
+    assert captured["body"]["expect_status"] == "open"
+    assert captured["body"]["expect_accept_sha256"] == "c" * 64
+    assert captured["body"]["evidence"] == "observed replacement"
+
+
+@pytest.mark.parametrize("outcome", ["pass", "fail", "cannot_evaluate", "skipped"])
+def test_plain_close_outcomes_and_existing_fields_are_unchanged(outcome, monkeypatch, tmp_path):
+    captured = _harness(monkeypatch, tmp_path)
+    rc = board.run_board(["obligations", "close", "22", "--as", "cursor-lin",
+                          "--outcome", outcome, "--evidence", "observed plain outcome",
+                          "--evidence-json", '{"c1":"checked"}', "--expect-status", "open",
+                          "--expect-accept-sha", "c" * 64,
+                          "--usage", "claude-max:weekly_pct=42"])
+    assert rc == 0
+    body = captured["body"]
+    assert body["outcome"] == outcome and body["evidence"] == "observed plain outcome"
+    assert body["evidence_json"] == {"c1": "checked"}
+    assert body["expect_status"] == "open" and body["expect_accept_sha256"] == "c" * 64
+    assert {k: body["usage"][k] for k in ("lane", "unit", "value")} == {
+        "lane": "claude-max", "unit": "weekly_pct", "value": 42}
+    assert not set(body) & {"supersedes", "replacement_row", "replacement_head"}
+
+
+@pytest.mark.parametrize("outcome,flags,error", [
+    pytest.param("superseded", [], "exactly one", id="missing-replacement"),
+    pytest.param("superseded", ["--replacement-row", "1", "--replacement-head", "a" * 40],
+                 "not allowed with argument", id="both-replacements"),
+    pytest.param("superseded", ["--replacement-row", "1", "--supersedes", "2"],
+                 "--supersedes requires --outcome pass", id="superseded-with-supersedes-row"),
+    pytest.param("superseded", ["--replacement-head", "a" * 40, "--supersedes", "2"],
+                 "--supersedes requires --outcome pass", id="superseded-with-supersedes-head"),
+    *[pytest.param(outcome, [flag, value], "require --outcome superseded",
+                   id=f"{outcome}-{flag[2:]}")
+      for outcome in ("pass", "fail", "cannot_evaluate", "skipped")
+      for flag, value in (("--replacement-row", "1"), ("--replacement-head", "a" * 40))],
+    *[pytest.param(outcome, ["--supersedes", "2"], "--supersedes requires --outcome pass",
+                   id=f"{outcome}-supersedes")
+      for outcome in ("fail", "cannot_evaluate", "skipped")],
+    pytest.param("superseded", ["--replacement-row", "0"], "positive obligation id", id="zero-row"),
+    pytest.param("superseded", ["--replacement-row", "-1"], "positive obligation id", id="negative-row"),
+    pytest.param("pass", ["--supersedes", "0"], "positive obligation id", id="zero-supersedes"),
+    pytest.param("pass", ["--supersedes", "-1"], "positive obligation id", id="negative-supersedes"),
+    pytest.param("superseded", ["--replacement-row", "x"], "invalid int value", id="noninteger-row"),
+    pytest.param("pass", ["--supersedes", "x"], "invalid int value", id="noninteger-supersedes"),
+    pytest.param("superseded", ["--replacement-head", "a" * 39], "exactly 40 hexadecimal", id="short-head"),
+    pytest.param("superseded", ["--replacement-head", "a" * 41], "exactly 40 hexadecimal", id="long-head"),
+    pytest.param("superseded", ["--replacement-head", "g" * 40], "exactly 40 hexadecimal", id="nonhex-head"),
+    pytest.param("superseded", ["--replacement-head", "a" * 39 + " "], "exactly 40 hexadecimal", id="space-head"),
+    pytest.param("superseded", ["--replacement-head", "a" * 40 + "\n"], "exactly 40 hexadecimal", id="newline-head"),
+])
+def test_invalid_replacement_refused_before_any_io(outcome, flags, error, monkeypatch, capsys):
+    # Refuse shape before even resolving credentials or querying the usage
+    # window; this is only argument validation, not a gateway authority test.
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid close shape reached token resolution or gateway I/O")
+
+    for method in ("_resolve_self_name", "_resolve_token", "_post_json", "_http_get_json"):
+        monkeypatch.setattr(board, method, unexpected)
+    try:
+        rc = board.run_board(["obligations", "close", "22", "--as", "cursor-lin",
+                              "--outcome", outcome, "--evidence", "fixture", *flags])
+    except SystemExit as exc:  # argparse catches conflicting/noninteger flags
+        rc = exc.code
+    assert rc == 2
+    assert error in capsys.readouterr().err

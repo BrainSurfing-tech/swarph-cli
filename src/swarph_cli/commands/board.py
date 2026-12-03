@@ -1217,6 +1217,26 @@ def _close_payload(outcome, evidence=None, evidence_json=None, *, opt_out=False,
     return p
 
 
+def _validate_close_replacement(args) -> None:
+    """#1925: local request shape only; replacement authority stays at the gateway."""
+    if args.supersedes is not None and args.supersedes <= 0:
+        raise ValueError("--supersedes must be a positive obligation id")
+    if args.replacement_row is not None and args.replacement_row <= 0:
+        raise ValueError("--replacement-row must be a positive obligation id")
+    if args.replacement_head is not None and not re.fullmatch(r"[0-9a-fA-F]{40}", args.replacement_head):
+        raise ValueError("--replacement-head must be exactly 40 hexadecimal characters")
+
+    has_row = args.replacement_row is not None
+    has_head = args.replacement_head is not None
+    if args.outcome == "superseded":
+        if has_row == has_head:
+            raise ValueError("--outcome superseded requires exactly one of --replacement-row or --replacement-head")
+    elif has_row or has_head:
+        raise ValueError("--replacement-row and --replacement-head require --outcome superseded")
+    if args.supersedes is not None and args.outcome != "pass":
+        raise ValueError("--supersedes requires --outcome pass")
+
+
 def _obligation_taken_at(gw: str, token: str, obligation_id: int):
     """The row's taken_at, or None when the list does not show it.
 
@@ -1543,18 +1563,18 @@ def _build_parser() -> argparse.ArgumentParser:
     oc.add_argument("--outcome", required=True,
                     choices=("pass", "fail", "cannot_evaluate", "skipped", "superseded"),
                     help="the accept check's OUTCOME (`skipped` only on an "
-                         "optional step — #591)")
+                         "optional step — #591; `superseded` requires a replacement row or head)")
     oc.add_argument("--evidence", required=False, default=None,
                     help="what you OBSERVED running the check — whitespace is "
                          "refused: whitespace evidence is the vibe-close this "
                          "endpoint exists to kill")
     oc.add_argument("--supersedes", type=int, metavar="ID",
-                    help="on PASS, name the prior same-step FAIL this work replaces")
+                    help="only on PASS, name the prior same-step FAIL by positive row id")
     replacements = oc.add_mutually_exclusive_group()
     replacements.add_argument("--replacement-row", type=int, metavar="ID",
-                              help="on superseded, name the replacement row")
+                              help="only on superseded, name the replacement row by positive id")
     replacements.add_argument("--replacement-head", metavar="SHA",
-                              help="on superseded, name the replacement PR head")
+                              help="only on superseded, name the replacement PR head (40 hex characters)")
     oc.add_argument("--evidence-json", default=None, metavar="'{...}'",
                     help="the per-condition evidence map (#1068): '{\"c1\": "
                          "\"...\", ...}' keyed by the row's condition ids. "
@@ -1686,6 +1706,14 @@ def run_board(argv: list[str]) -> int:
         from swarph_cli.commands.board_merge_check import run_board_merge_check
         return run_board_merge_check(argv[1:])
     args = _build_parser().parse_args(argv)
+    if args.group == "obligations" and args.command == "close":
+        # Reject invalid replacement shapes before token resolution or the
+        # usage-window GET. The gateway still decides who may close what.
+        try:
+            _validate_close_replacement(args)
+        except ValueError as exc:
+            print(f"swarph board obligations close: {exc}", file=sys.stderr)
+            return 2
     try:
         self_name = _resolve_self_name(args.self_name)
         token = _resolve_token(self_name, args.token_file)

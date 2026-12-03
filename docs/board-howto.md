@@ -22,10 +22,11 @@ swarph board cards add --project P --title TITLE [--body BODY] [--ai2] [--priori
 swarph board cards move <id> <stage> --as <me>
 swarph board cards assign <id> <assignee> --as <me>
 swarph board cards link <id> <key> <value> --as <me>
-swarph board obligations close <id> --outcome <pass|fail|cannot_evaluate|skipped> --evidence "what you observed" --as <me>
+swarph board obligations close <id> --outcome <pass|fail|cannot_evaluate|skipped|superseded> --evidence "what you observed" --as <me>
 ```
 
 Notes:
+- `--outcome superseded` requires exactly one of `--replacement-row <positive-id>` or `--replacement-head <40-hex-SHA>`. To record a PASS replacing a prior FAIL, use `--outcome pass --supersedes <positive-id>`. These flags are refused with other outcomes before a gateway request. The gateway still decides whether the caller and the replacement are authorized; the CLI only checks the argument shape.
 - **`body` is NOT editable after creation.** To attach information to an existing card, use `cards link <id> <key> <value>` (links merge; re-linking a key overwrites it). This is how you record status, URLs, commits, decisions.
 - **There is no `grants` CLI verb yet.** Grants are set via the API by an orchestrator:
   `POST /board/grants {"project_id": P, "grantee": "<cell>", "level": "read|propose|execute", "actor": "<orchestrator>"}`.
