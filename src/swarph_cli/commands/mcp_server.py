@@ -51,6 +51,7 @@ import urllib.error
 import urllib.request
 
 from swarph_cli import identity, proxy_routes
+from swarph_cli.ack_old import mark_read_old as _dm_mark_read_old
 from swarph_cli.commands import add
 from swarph_cli.commands import codegraph
 from swarph_cli.commands import board, brain_ask, commander, memory, timeline
@@ -797,7 +798,7 @@ def _ask_commander(question: str, options: list[str] | None = None, card: int | 
 
 try:
     from mcp.server.fastmcp import FastMCP
-    from pydantic import StrictInt
+    from pydantic import StrictBool, StrictFloat, StrictInt
 
     mcp = FastMCP("swarph")
 
@@ -925,6 +926,16 @@ try:
         already-read message returns an error, not a successful ack.
         """
         return _dm_ack(message_id)
+
+    @mcp.tool()
+    def swarph_dm_mark_read_old(older_than_hours: StrictFloat = 24, dry_run: StrictBool = True,
+                                include_questions: StrictBool = False) -> dict:
+        """Preview old own unread DMs (metadata only). Set dry_run=False to mark visible IDs.
+
+        Minimum age is one hour. Questions are excluded by default. A partial page
+        may hide older unread DMs. Does not reply, delete or alter obligations.
+        """
+        return _dm_mark_read_old(older_than_hours, dry_run, include_questions)
 
     @mcp.tool()
     def swarph_dm_thread(message_id: int) -> dict:
