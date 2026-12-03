@@ -28,7 +28,8 @@ tool LOGIC is tested without spinning up the stdio transport:
   OKF memory navigation (get/list/links) over gbrain.
 * ``swarph_timeline_navigate(op, ...)`` → :func:`_timeline_navigate` — deterministic
   OKF temporal navigation (range/around/since) over the git-backed timeline.
-* ``swarph_dm_unread/reply/ack/thread`` — scoped DM reads, reply and acknowledgement.
+* ``swarph_dm_unread/send/reply/ack/thread`` — scoped DM reads, sends and acknowledgement.
+* ``swarph_card_say`` — post a message onto one board card.
 * ``swarph_ask_commander(question, options, card)`` → :func:`_ask_commander` — propose
   a decision (type=decision only) to the commander queue (card #1481, phase 1).
 
@@ -49,10 +50,10 @@ import time
 import urllib.error
 import urllib.request
 
-from swarph_cli import identity
+from swarph_cli import identity, proxy_routes
 from swarph_cli.commands import add
 from swarph_cli.commands import codegraph
-from swarph_cli.commands import brain_ask, commander, memory, timeline
+from swarph_cli.commands import board, brain_ask, commander, memory, timeline
 from swarph_cli.commands import mesh as _mesh
 from swarph_cli import gateway_default
 from swarph_cli.gateway_default import env_gateway
@@ -295,6 +296,7 @@ DM_GATEWAY_WINDOW = 1000  # GET /messages `limit` max; `n` is the returned count
 
 
 _PROXY_VERBS = frozenset({"whoami", "mesh.peers", "mesh.inbox", "mesh.send",
+                          "board.card.get", "board.projects.list", "board.cards.say",
                           "mesh.mark_read", "memory.get", "memory.list"})
 
 
@@ -599,6 +601,87 @@ def _dm_ack(message_id: int, self_name: str | None = None) -> dict:
         return {"error": f"{type(exc).__name__}: {exc}"}
 
 
+def _message_args(text, kind):
+    if not proxy_routes._kind(kind):
+        raise ValueError("invalid message kind")
+    if not proxy_routes._text(200_000)(text):
+        raise ValueError("message text must be nonblank and at most 200000 characters")
+
+
+def _sent(status, result):
+    if not 200 <= status < 300:
+        return {"error": f"message refused by gateway ({status})", "status": status}
+    return {"id": result["id"]}
+
+
+def _dm_send(to: str, text: str, kind: str) -> dict:
+    try:
+        _message_args(text, kind)
+        if not proxy_routes._name(to):
+            raise ValueError("expected exactly one peer name")
+        proxy = _proxy_mode()
+        if proxy:
+            who = _proxy_identity()
+        else:
+            who, gw, tok = _dm_session()
+        refusal = _mesh._self_wake_refusal(who, to, [])
+        if not refusal:
+            if proxy:
+                try:
+                    peers = _proxy_request("mesh.peers", {})
+                    status = 200
+                except _ProxyFailure as exc:
+                    # A failed registry read disables the CLI typo check, not proxy policy.
+                    if exc.code not in ("upstream_error", "upstream_unreachable", "upstream_ambiguous"):
+                        raise
+                    status, peers = exc.status or 0, {}
+                refusal = _mesh._recipient_registry_refusal(to, status, peers)
+            else:
+                refusal = _mesh._check_recipient(to, gw, tok)
+        if refusal:
+            return {"error": refusal}
+        body = {"to_node": to, "kind": kind, "content": redact_text(text, caller="mesh.send")}
+        if proxy:
+            return _sent(200, _proxy_request("mesh.send", body))
+        return _sent(*_mesh._post_json(f"{gw}/messages", dict(body, from_node=who), tok))
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
+def _card_say(card_id: int, text: str, kind: str) -> dict:
+    try:
+        _message_args(text, kind)
+        if not proxy_routes._id(card_id):
+            raise ValueError("card_id must be a positive integer")
+        proxy = _proxy_mode()
+        if proxy:
+            who = _proxy_identity()
+            card = _proxy_request("board.card.get", {"id": card_id})
+        else:
+            who, gw, tok = _dm_session()
+            st, card = board._http_get_json(f"{gw}/board/cards/{card_id}", tok)
+            if st != 200:
+                return {"error": f"cannot read card #{card_id}", "status": st}
+        thread = card.get("thread_uuid")
+        if not thread:
+            return {"error": f"card #{card_id} has no bound thread"}
+        owner = None
+        if not card.get("assignee") and card.get("project_id") is not None:
+            if proxy:
+                owner = board._owner_from_projects(_proxy_request("board.projects.list", {}),
+                                                   card["project_id"])
+            else:
+                owner = board._project_owner_orchestrator(gw, tok, card["project_id"])
+        recipient, _ = board._thread_recipient(card, None, owner_orchestrator=owner)
+        body = board._card_say_payload(who, recipient, kind, text, thread)
+        if proxy:
+            return _sent(200, _proxy_request("board.cards.say", {
+                "id": card_id, "to_node": recipient, "content": body["content"], "kind": kind}))
+        return _sent(*board._post_json(f"{gw}/messages", body, tok))
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
 def _dm_reply(message_id: int, text: str, kind: str = "answer",
               self_name: str | None = None) -> dict:
     """Reply to a DM by id in ONE call. Routed like `mesh reply` (to the sender,
@@ -814,6 +897,16 @@ try:
         return _dm_unread()
 
     @mcp.tool()
+    def swarph_dm_send(to: str, text: str, kind: str) -> dict:
+        """Start one DM to a named peer. Kind: status, question, answer, unblock or fyi."""
+        return _dm_send(to, text, kind)
+
+    @mcp.tool()
+    def swarph_card_say(card_id: StrictInt, text: str, kind: str = "fyi") -> dict:
+        """Post on one card's thread, addressed to the assignee or project owner. No obligation action."""
+        return _card_say(card_id, text, kind)
+
+    @mcp.tool()
     def swarph_dm_reply(message_id: int, text: str, kind: str = "answer") -> dict:
         """Reply to a DM by id in one call, no content file. Routed to the sender in the
         original's thread. A normal reply also marks the original read. For a push-only
@@ -925,7 +1018,8 @@ def run_mcp_server(argv) -> int:
             "Run an MCP (stdio) server exposing swarph_search / swarph_add / "
             "swarph_describe / swarph_codegraph_query / swarph_memory_navigate / "
             "swarph_timeline_navigate and the DM tools swarph_dm_unread / "
-            "swarph_dm_reply / swarph_dm_ack / swarph_dm_thread and swarph_ask_commander "
+            "swarph_dm_send / swarph_dm_reply / swarph_dm_ack / swarph_dm_thread, "
+            "swarph_card_say and swarph_ask_commander "
             "(#1481) so any MCP host's AI gets the swarph toolbelt."
         ),
     )
