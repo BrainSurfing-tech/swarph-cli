@@ -87,3 +87,35 @@ def test_declared_but_unusable_cell_refuses(home, monkeypatch, case):
         }[case], encoding="utf-8")
     assert add.run_add([URI + PIN, "--yes"]) != 0
     assert not any((home / path).exists() for path in ROOTS.values())
+
+
+def assert_refused_without_writes(home):
+    def snapshot():
+        return {p.relative_to(home): p.read_bytes() if p.is_file() else None
+                for p in home.rglob("*")}
+
+    before = snapshot()
+    assert add.run_add([URI + PIN, "--yes"]) == 2
+    assert snapshot() == before
+
+
+@pytest.mark.parametrize("absolute", [False, True], ids=["parent-relative", "absolute"])
+def test_self_outside_cells_is_rejected_as_a_name(home, monkeypatch, capsys, absolute):
+    monkeypatch.setenv("SWARPH_SELF", str(home / "outside") if absolute else "../outside")
+    assert_refused_without_writes(home)
+    # A missing-manifest error is also exit 2, but means the invalid name reached lookup.
+    assert "invalid SWARPH_SELF" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("role", "cwd"), [("invalid role", "."), ("test-cell", "absent")])
+def test_bad_role_or_missing_cwd_refuses(home, role, cwd):
+    (home / "cell.yaml").write_text(
+        f"name: test-cell\nrole: {role}\ncwd: {cwd}\nprovider: codex\n", encoding="utf-8"
+    )
+    assert_refused_without_writes(home)
+
+
+@pytest.mark.parametrize("provider", ["grok", "vibe"])
+def test_unsupported_skill_provider_refuses(home, provider):
+    manifest(home / "cell.yaml", provider)
+    assert_refused_without_writes(home)
