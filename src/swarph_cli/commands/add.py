@@ -640,6 +640,7 @@ class McpHandler:
 def _cell_skills_home() -> Path:
     """Select one user-scoped skill root, only when installing a skill."""
     import yaml
+    from swarph_cli import identity
     from swarph_cli.cell import PEER_NAME_RE, cells_dir, parse_cell_dict
 
     roots = {"claude": ".claude/skills", "codex": ".agents/skills",
@@ -649,7 +650,7 @@ def _cell_skills_home() -> Path:
         try:
             path.lstat()  # A broken local declaration is not 'no cell'.
         except FileNotFoundError:
-            name = os.environ.get("SWARPH_SELF")
+            name, _ = identity.declared(env=identity.SELF_ONLY)
             if not name:
                 return Path.home() / roots["claude"]
             if not PEER_NAME_RE.fullmatch(name):
