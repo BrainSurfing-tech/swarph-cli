@@ -131,8 +131,14 @@ def _build_parser() -> argparse.ArgumentParser:
     add_content_args(reply)
     _add_common(reply)
 
-    ack = sub.add_parser("ack", help="mark one DM read without sending a reply")
-    ack.add_argument("message_id", type=int, help="the single DM to mark read")
+    ack = sub.add_parser("ack", help="ack one DM, or preview old unread DMs")
+    target = ack.add_mutually_exclusive_group(required=True)
+    target.add_argument("message_id", nargs="?", type=int, help="the single DM to mark read")
+    target.add_argument("--older-than", type=float, metavar="HOURS", help="preview own unread DMs older than HOURS (minimum 1)")
+    mode = ack.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="mark the eligible visible IDs read")
+    mode.add_argument("--dry-run", action="store_true", help="preview only (bulk default)")
+    ack.add_argument("--include-questions", action="store_true", help="include old questions in bulk mode")
     ack.add_argument("--json", action="store_true", help="machine-readable result")
     _add_common(ack)
 
@@ -1058,6 +1064,14 @@ def _ack_one(gateway: str, token: str, message_id: int) -> dict:
 
 
 def _run_ack(args: argparse.Namespace) -> int:
+    if args.older_than is not None:
+        from swarph_cli.ack_old import mark_read_old
+        result = mark_read_old(args.older_than, not args.apply, args.include_questions,
+                               self_name=args.self_name, gateway=args.gateway, token_file=args.token_file)
+        print(json.dumps(result))
+        return int("error" in result)
+    if args.apply or args.dry_run or args.include_questions:
+        raise RuntimeError("bulk ack options require --older-than HOURS")
     if args.message_id <= 0:
         raise RuntimeError("mesh ack requires a positive message id")
     self_name = _resolve_self_name(args.self_name)
