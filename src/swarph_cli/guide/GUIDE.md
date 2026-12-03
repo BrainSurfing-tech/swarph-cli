@@ -284,6 +284,16 @@ directory is a warning, not evidence that Claude rejected the channel. A pushed
 DM is unconfirmed until its exact read receipt appears. If it leaves a later
 normal monitor window first, that push is logged as unverifiable, not read.
 
+**What `read_at` means for a channel cell (card #1928).** After an informational
+DM (kind `fyi`, `status` or `answer`) is pushed into the session without a write
+error, `channel-serve` marks it read at the gateway, once. For channel cells,
+read_at on fyi/status/answer means 'pushed into the session', NOT 'handled'; a
+turn that fails after the push can lose an informational DM without trace, a
+known limit. A `question`, and every other kind, stays unread until the cell
+replies (`swarph mesh reply <message_id> --content-file <path>`) or acks (`swarph mesh ack <id>`), so an owed answer
+keeps counting. The receipt needs `MESH_GATEWAY_URL` and the cell's token in the
+channel server's environment; without them it logs one line and marks nothing.
+
 The cell's own monitor sends one DEAF alert per reason per episode to the
 configured escalation target (`SWARPH_ESCALATION_TARGET` or operator.json);
 no host watchdog or additional credential is needed. The monitor retries a

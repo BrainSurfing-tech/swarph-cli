@@ -1,8 +1,20 @@
 """MCP stdio channel: tail this cell's sidecar inbox and push DMs.
 
 Pinned to protocol 2025-06-18. A newer era is skipped by Claude with no
-unsolicited-notification path, and that skip is silent. No send tool and
-no gateway token: the sidecar already pulled the inbox as this cell.
+unsolicited-notification path, and that skip is silent. No send tool: the
+sidecar already pulled the inbox as this cell.
+
+Read receipts (card #1928). After an INFORMATIONAL DM's notification (kind
+fyi, status or answer) was written and flushed to the host without error,
+this server marks that DM read at the gateway (bulk POST /messages/read),
+once. For channel cells, read_at on fyi/status/answer means 'pushed into the
+session', NOT 'handled'; a turn that fails after the push can lose an
+informational DM without trace, a known limit. kind=question, and every other
+kind (requests, offers), stays UNREAD until the cell replies or acks, so an
+owed answer keeps counting. MCP notifications carry no acknowledgement, so
+"accepted" can only mean the write to the host pipe succeeded; a failed write
+leaves the DM unread. The receipt needs MESH_GATEWAY_URL and this cell's
+token; without them no receipt is sent (one stderr line says so).
 """
 from __future__ import annotations
 
@@ -286,6 +298,7 @@ class Channel:
         self.last_delivery_status = None
         self.health = health
         self.health_warning = None
+        self.receipt = None  # callable(list[int]) -> set[int] marked; None = receipts off
 
     def armed_line(self) -> str:
         last = (self.cursor or {}).get("last_pushed_id")
@@ -427,6 +440,41 @@ class Channel:
         self._heartbeat(now, newest)
         return notes
 
+    def delivered(self, msg_id: int) -> None:
+        """The host accepted this DM's notification: queue its read receipt.
+        Durable, so a restart before the receipt neither skips nor repeats it."""
+        if self.receipt is None or self.cursor is None:
+            return
+        queue = self.cursor.setdefault("receipt_pending", [])
+        if msg_id not in queue:
+            queue.append(msg_id)
+            self._save()
+
+    def send_receipts(self) -> tuple[int, int]:
+        """One receipt attempt per queued DM, as one bulk POST per batch. The
+        batch leaves the durable queue BEFORE the POST, so no id is ever posted
+        twice, across retries or restarts. An id the gateway does not confirm
+        stays unread (the safe side). Logs counts only. Returns (marked, failed)."""
+        if self.receipt is None or not self.cursor:
+            return 0, 0
+        batch = [i for i in self.cursor.get("receipt_pending") or [] if type(i) is int]
+        if "receipt_pending" not in self.cursor:
+            return 0, 0
+        self.cursor.pop("receipt_pending")
+        self._save()
+        if not batch:
+            return 0, 0
+        try:
+            confirmed = set(self.receipt(batch) or ())
+        except Exception:  # a receipt must never break DM delivery
+            confirmed = set()
+        marked = sum(1 for i in batch if i in confirmed)
+        failed = len(batch) - marked
+        if failed:
+            print(f"swarph channel receipts: {marked} marked read, {failed} not marked (left unread)",
+                  file=sys.stderr, flush=True)
+        return marked, failed
+
     def _held_entries(self) -> list:
         """Durable hold, validated: a corrupt held_quiet resets, never kills
         the poll (a dead channel from a bad cursor is worse than a re-push —
@@ -566,6 +614,77 @@ def try_cell_lock(path: Path):
     return handle
 
 
+# Card #1928 ruling (lab, on drop 115044): only these kinds are marked read
+# after a confirmed push. An allowlist, so any other or unknown kind stays unread.
+RECEIPT_KINDS = frozenset({"fyi", "status", "answer"})
+
+
+def _frame_id(note: dict) -> int | None:
+    """The DM id of an informational notification that may be marked read
+    once pushed, or None (a status note, or a question/request/offer kind)."""
+    meta = (note.get("params") or {}).get("meta") or {}
+    raw = meta.get("id")
+    if not (isinstance(raw, str) and raw.isdigit()):
+        return None
+    if str(meta.get("kind") or "").strip().lower() not in RECEIPT_KINDS:
+        return None
+    return int(raw)
+
+
+def push(chan: Channel, notes: list[dict]) -> int:
+    """Write each note to the host. A DM is queued for its read receipt only
+    after its own write and flush returned without error; the receipts go out
+    after the batch. Returns the number of failed writes."""
+    failed = 0
+    for note in notes:
+        try:
+            _write(note)
+        except (OSError, ValueError):
+            failed += 1
+            continue
+        msg_id = _frame_id(note)
+        if msg_id is not None:
+            chan.delivered(msg_id)
+    if failed:
+        print(f"swarph channel: {failed} notification(s) not written to the host; "
+              f"their DMs stay unread", file=sys.stderr, flush=True)
+    chan.send_receipts()
+    return failed
+
+
+def make_receipt(cell: str):
+    """callable(ids) -> set of ids the gateway confirmed marked read, as this
+    cell, via the bulk route; or None (with one stderr line) when the gateway or
+    the token is not available. The bulk route only sets read_at where it is
+    NULL, so an id already read comes back skipped, never re-marked."""
+    from swarph_cli.gateway_default import env_gateway
+    gateway = env_gateway()
+    if not gateway:
+        print("swarph channel: read receipts off: MESH_GATEWAY_URL is not set; "
+              "pushed DMs stay unread at the gateway", file=sys.stderr, flush=True)
+        return None
+    from swarph_cli.commands import mesh as _mesh
+    try:
+        token = _mesh._resolve_token(cell, None)
+    except Exception:
+        token = ""
+    if not token:
+        print(f"swarph channel: read receipts off: no token for {cell}; "
+              "pushed DMs stay unread at the gateway", file=sys.stderr, flush=True)
+        return None
+    base = gateway.rstrip("/")
+
+    def receipt(ids: list[int]) -> set[int]:
+        marked: set[int] = set()
+        for start in range(0, len(ids), _mesh._BULK_READ_MAX):
+            chunk = ids[start:start + _mesh._BULK_READ_MAX]
+            status, body = _mesh._post_json(f"{base}/messages/read", {"ids": chunk}, token, timeout=5.0)
+            if 200 <= status < 300 and isinstance(body, dict) and isinstance(body.get("ids"), list):
+                marked.update(i for i in body["ids"] if type(i) is int and i in chunk)
+        return marked
+    return receipt
+
+
 def serve(chan: Channel) -> None:
     """Poll the inbox on a timer. A later DM does not wait for stdin traffic.
 
@@ -582,8 +701,7 @@ def serve(chan: Channel) -> None:
             if not started.is_set():
                 continue
             with lock:
-                for note in chan.poll():
-                    _write(note)
+                push(chan, chan.poll())
 
     if polling:
         threading.Thread(target=ticker, daemon=True).start()
@@ -594,8 +712,7 @@ def serve(chan: Channel) -> None:
         with lock:
             _write(reply)
             if polling and reply.get("result", {}).get("protocolVersion") == PROTOCOL_VERSION:
-                for note in chan.poll():
-                    _write(note)
+                push(chan, chan.poll())
                 started.set()
     stop.set()
 
@@ -620,6 +737,8 @@ def main(argv: list[str] | None = None) -> int:
         side / "channel_heartbeat.json",
         health=_local_health_check() if channel_serves() else None,
     )
+    if channel_serves():
+        chan.receipt = make_receipt(cell)
     serve(chan)
     return 0
 
