@@ -494,6 +494,10 @@ def _project_owner_orchestrator(gw: str, token: str, project_id) -> Optional[str
     st, data = _http_get_json(f"{gw.rstrip('/')}/board/projects", token)
     if st != 200:
         return None
+    return _owner_from_projects(data, project_id)
+
+
+def _owner_from_projects(data, project_id):
     rows = data if isinstance(data, list) else (data or {}).get("projects", [])
     for row in rows or []:
         if row.get("id") == project_id or str(row.get("id")) == str(project_id):

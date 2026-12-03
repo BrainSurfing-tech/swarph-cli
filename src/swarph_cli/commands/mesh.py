@@ -635,6 +635,11 @@ def _check_recipient(to: str, gateway: str, token: str) -> str | None:
     this codebase, because the cost asymmetry runs the other way.
     """
     status, payload = _http_get_json(f"{gateway.rstrip('/')}/peers", token)
+    return _recipient_registry_refusal(to, status, payload)
+
+
+def _recipient_registry_refusal(to: str, status: int, payload) -> str | None:
+    """Apply the CLI recipient rule to a direct or proxy registry response."""
 
     # >>> EVERY UNEXPECTED SHAPE IS A CANNOT-EVALUATE, NOT AN EXCEPTION. <<< (Copilot,
     # reviewing #263.) The first version guarded the STATUS and the EMPTY case but
