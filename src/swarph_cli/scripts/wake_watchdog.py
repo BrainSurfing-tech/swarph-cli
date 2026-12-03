@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import fnmatch
 import io
 import json
 import os
@@ -1559,6 +1560,287 @@ def _handle_peer_outage(swarph: str, name: str, sender: str, escalate: str,
     return all(item in ("ok", "held") for item in outcomes)
 
 
+# -- card #1921: unread-age leg ------------------------------------------------
+#
+# A running monitor is not delivery. gpt-ops on 12-02: swarph-monitor@gpt-ops
+# was up, its waker read a missing inbox.log, and #7680 sat 30 h unread while
+# this watchdog credited the live monitor and never named the cell. This leg
+# reads each cell's DM unread COUNT (GET /messages/unread-count, count only,
+# never bodies) as the watchdog identity. A count that stays above 0 and does
+# not decrease for more than UNREAD_STUCK_SECONDS is an outage of kind
+# "reader alive, nothing consumed", whatever the process table says.
+#
+# Commander go 2026-12-03 09:12Z (card #1921 post 114356): on such an outage
+# this unit may restart THAT cell's OWN wake units in user scope, once per
+# outage, from an explicit allowlist file. Nothing else: no pane typing, no
+# kill, no system unit, no unit outside the allowlist.
+
+UNREAD_STUCK_SECONDS = 3 * 60 * 60
+# After the one restart, the alert waits this long for the count to move.
+UNREAD_RESTART_GRACE_SECONDS = 30 * 60
+UNREAD_KIND = "reader alive, nothing consumed"
+
+# Retired lanes (no-Cursor / no-Grok decisions): never alerted, on any leg.
+RETIRED_LANES = ("copilot", "cursor-*", "grok-*")
+
+RESTART_ALLOWLIST_ENV = "WAKE_WATCHDOG_RESTART_ALLOWLIST"
+RESTART_ALLOWLIST_DEFAULT = "~/.config/swarph/wake-restart-allowlist.json"
+_UNIT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9@._:-]*\.(service|timer)")
+
+
+def is_retired(name: str) -> bool:
+    return any(fnmatch.fnmatchcase(name, pat) for pat in RETIRED_LANES)
+
+
+def drop_retired(cells: dict[str, str]) -> dict[str, str]:
+    """Retired lanes leave every leg: no writer, outage or unread alert."""
+    return {name: inbox for name, inbox in cells.items() if not is_retired(name)}
+
+
+def unread_counts(gateway: str, cells: Iterable[str], token: str | None) -> dict[str, int | None]:
+    """Count-only reads as the watchdog identity. None = unknown (no change)."""
+    from swarph_cli.commands.watchdog import _gateway_unread_via_count
+    if not gateway:
+        return {name: None for name in cells}
+    return {name: _gateway_unread_via_count(gateway, name, token) for name in cells}
+
+
+def _unread_rec(state: dict, name: str) -> dict:
+    rec = _cell_rec(state, name)
+    u = rec.get("unread")
+    if not isinstance(u, dict):
+        if u is not None:
+            _log_reset(name, "unread", u)
+        u = {}
+        rec["unread"] = u
+    return u
+
+
+def _num(u: dict, key: str, who: str) -> float | None:
+    raw = u.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        _log_reset(who, f"unread.{key}", raw)
+        u[key] = None
+        return None
+    return float(raw)
+
+
+def _clear_unread(u: dict) -> None:
+    for key in ("since", "outage", "restarted_at", "alerted_at", "alert_failures"):
+        u.pop(key, None)
+
+
+def unread_scan(counts: dict[str, int | None], state: dict, now: float, *,
+                stuck: float = UNREAD_STUCK_SECONDS) -> list[str]:
+    """Track each count; return the cells that are stuck on this pass.
+
+    Stuck: the count has been > 0, and never lower than the pass before,
+    for more than `stuck` seconds. A rise is not progress. A decrease or a
+    0 ends the run (and any open outage). None (count unreadable) changes
+    nothing: an unreadable gateway neither starts nor ends an outage.
+    """
+    out = []
+    for name, n in counts.items():
+        if n is None or isinstance(n, bool) or not isinstance(n, int):
+            continue
+        u = _unread_rec(state, name)
+        prev = _num(u, "n", name)
+        since = _num(u, "since", name)
+        u["n"] = n
+        if n <= 0:
+            _clear_unread(u)
+            continue
+        if prev is None or prev <= 0 or n < prev or since is None:
+            _clear_unread(u)
+            u["since"] = now
+            continue
+        if now - since > stuck:
+            out.append(name)
+    return out
+
+
+def load_restart_allowlist(path: Path) -> tuple[dict[str, list[str]], list[str]]:
+    """{cell: [unit, ...]} and the reasons anything was refused.
+
+    The file is a privilege grant, so it must be a regular file owned by
+    this uid and not writable by group or other; otherwise NOTHING is
+    allowed. Each unit must be a plain user unit name (no wildcard, no
+    path), end in .service or .timer, and name its cell: a cell's OWN
+    wake unit. Format: {"cells": {"gpt-ops": ["swarph-monitor@gpt-ops.service"]}}
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return {}, []
+    except OSError as exc:
+        return {}, [f"allowlist {path} unreadable: {exc}"]
+    import stat as _stat
+    if not _stat.S_ISREG(st.st_mode):
+        return {}, [f"allowlist {path} is not a regular file"]
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        return {}, [f"allowlist {path} is not owned by this uid"]
+    if st.st_mode & 0o022:
+        return {}, [f"allowlist {path} is writable by group or other"]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {}, [f"allowlist {path} unparsable: {exc}"]
+    cells = data.get("cells") if isinstance(data, dict) else None
+    if not isinstance(cells, dict):
+        return {}, [f'allowlist {path} has no "cells" object']
+    allowed: dict[str, list[str]] = {}
+    refused: list[str] = []
+    for cell, units in cells.items():
+        # Keys are matched to cell names exactly (dict lookup), so a
+        # pattern-looking key can never select a cell.
+        if not isinstance(cell, str) or not isinstance(units, list):
+            refused.append(f"allowlist entry {cell!r} refused")
+            continue
+        for unit in units:
+            if (not isinstance(unit, str) or not _UNIT_NAME.fullmatch(unit)
+                    or not _names_cell(unit, cell)):
+                refused.append(f"allowlist unit {unit!r} for {cell} refused "
+                               f"(plain .service/.timer name that names the cell)")
+                continue
+            # One restart per unit per outage: a repeated line is ignored,
+            # first-seen order kept (#8059).
+            if unit not in allowed.setdefault(cell, []):
+                allowed[cell].append(unit)
+    return allowed, refused
+
+
+def _names_cell(unit: str, cell: str) -> bool:
+    """True when cell appears in the unit's name part (the name without its
+    .service/.timer suffix) bounded on both sides: preceded by '@', '-' or
+    the start, followed by '.' or the end. So cell mistral cannot list
+    swarph-monitor@mistral-probe.service (#8059)."""
+    name = unit.rsplit(".", 1)[0]
+    return re.search(rf"(?:^|[@-]){re.escape(cell)}(?:\.|$)", name) is not None
+
+
+def _systemctl_user_restart(unit: str) -> bool:
+    """The ONLY process this leg starts: systemctl --user restart <unit>."""
+    try:
+        proc = subprocess.run(["systemctl", "--user", "restart", unit],
+                              capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", check=False, timeout=SUBPROCESS_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"wake_watchdog: restart {unit} failed: {exc}", file=sys.stderr, flush=True)
+        return False
+    if proc.returncode != 0:
+        print(f"wake_watchdog: restart {unit} rc={proc.returncode}", file=sys.stderr, flush=True)
+    return proc.returncode == 0
+
+
+def handle_unread_outage(name: str, state: dict, now: float, allowlist: dict[str, list[str]], *,
+                         dry_run: bool, alert: Callable[[str], bool],
+                         restart: Callable[[str], bool] = _systemctl_user_restart) -> str:
+    """One stuck cell on this pass. Returns restart, would-restart, grace,
+    alert, alert-failed or held.
+
+    First stuck pass of an outage: if the allowlist names units for this
+    cell, restart each once (dry run only prints) and wait
+    UNREAD_RESTART_GRACE_SECONDS. Still stuck after that, or no units
+    listed: alert, then again every REALERT_SECONDS. The restart is never
+    repeated inside one outage; a decrease or a 0 ends the outage.
+    """
+    u = _unread_rec(state, name)
+    units = allowlist.get(name, [])
+    restarted_at = _num(u, "restarted_at", name)
+    if not u.get("outage"):
+        if units and restarted_at is None:
+            for unit in units:
+                print(f"unread-stuck {name}: {'would restart' if dry_run else 'restart'}: "
+                      f"systemctl --user restart {unit}", flush=True)
+            if dry_run:
+                return "would-restart"
+            u["restarted_at"] = now
+            for unit in units:
+                restart(unit)
+            return "restart"
+        if restarted_at is not None and now - restarted_at < UNREAD_RESTART_GRACE_SECONDS:
+            return "grace"
+    alerted_at = _num(u, "alerted_at", name)
+    if u.get("outage") and alerted_at is not None and now - alerted_at < REALERT_SECONDS:
+        return "held"
+    if dry_run:
+        print(f"unread-stuck {name}: would alert ({UNREAD_KIND})", flush=True)
+        return "alert"
+    ok = alert(name)
+    if ok:
+        u["outage"] = True
+        u["alerted_at"] = now
+        return "alert"
+    return "alert-failed"
+
+
+def unread_alert_text(name: str, u: dict) -> str:
+    since = u.get("since")
+    when = _format_ts(float(since)) if isinstance(since, (int, float)) and not isinstance(since, bool) else "?"
+    restarted = " after one allowlisted wake-unit restart" if u.get("restarted_at") is not None else ""
+    return (f"IMMUNE (cell watchdog) — {name}: {UNREAD_KIND}: {u.get('n')} DM(s) unread "
+            f"and not decreasing since {when}{restarted}")
+
+
+def _unread_leg(cells: dict[str, str], state: dict, state_path: Path, now: float, *,
+                swarph: str, sender: str, escalate: str, token_file: str,
+                dry_run: bool) -> None:
+    """Card #1921: count reads, stuck detection, the one allowlisted restart,
+    then the alert. Runs on every pass, dry run included (which prints the
+    restart and the alert it would do and changes neither)."""
+    allow_path = Path(os.path.expanduser(
+        os.environ.get(RESTART_ALLOWLIST_ENV, "").strip() or RESTART_ALLOWLIST_DEFAULT))
+    allowlist, refused = load_restart_allowlist(allow_path)
+    for reason in refused:
+        print(f"wake_watchdog: {reason}", file=sys.stderr, flush=True)
+    from swarph_cli.commands.watchdog import _read_service_token
+    token = _read_service_token() or _bearer(token_file, sender) or None
+    counts = unread_counts(os.environ.get("MESH_GATEWAY_URL", "").strip(), cells, token)
+    stuck = unread_scan(counts, state, now)
+    save_state(state_path, state)
+
+    def send_alert(name: str) -> bool:
+        if not sender:
+            return False
+        text = unread_alert_text(name, _unread_rec(state, name))
+        ok, channels = True, 0
+        if name != sender:
+            channels += 1
+            # Not for the stuck cell itself to read: the board post is the record.
+            argv = [swarph, "board", "cards", "say", "729", "--as", sender,
+                    "--to", name, "--content", text]
+            if token_file:
+                argv.extend(["--token-file", token_file])
+            ok = _run_board(argv, f"cards say 729 unread ({name})", log_ok=False).returncode == 0
+        if escalate and escalate != sender:
+            channels += 1
+            ok = mesh_send(swarph, escalate, sender, text, token_file) == 0 and ok
+        if not channels:
+            print(f"wake_watchdog: unread outage of {name} (this unit's own identity) has no "
+                  f"escalation peer to tell; not marked alerted", file=sys.stderr, flush=True)
+            return False
+        return ok
+
+    for name in stuck:
+        result = handle_unread_outage(name, state, now, allowlist,
+                                      dry_run=dry_run, alert=send_alert)
+        u = _unread_rec(state, name)
+        if result == "alert-failed":
+            fails = int(_num(u, "alert_failures", name) or 0) + 1
+            u["alert_failures"] = fails
+            if fails >= MAX_SEND_ATTEMPTS:
+                # Back off like the other legs: wait out REALERT_SECONDS.
+                u["outage"] = True
+                u["alerted_at"] = now
+                u["alert_failures"] = 0
+        elif result == "alert":
+            u.pop("alert_failures", None)
+        print(f"unread-outage {name} n={u.get('n')}: {result}", flush=True)
+        save_state(state_path, state)
+
+
 def _swarph_bin() -> str:
     explicit = os.environ.get("SWARPH_BIN", "")
     if explicit:
@@ -1603,6 +1885,8 @@ def main(argv: list[str] | None = None) -> int:
         os.environ.get("MESH_GATEWAY_URL", "").strip(),
         _bearer(token_file, sender))
     cells = retain_registered(cells, state, names)
+    # Card #1921: retired lanes leave every leg below.
+    cells = drop_retired(cells)
     alert = scan(cells, snapshot, state, now, timers=timers, crontab=crontab, proc_root=proc_root)
     sender = args.sender.strip()
     escalate = (args.escalate or "").strip()
@@ -1640,6 +1924,8 @@ def main(argv: list[str] | None = None) -> int:
         if sent == 0:
             state.setdefault(name, {})["writer_down"] = True
             save_state(state_path, state)
+    _unread_leg(cells, state, state_path, now, swarph=swarph, sender=sender,
+                escalate=escalate, token_file=token_file, dry_run=args.dry_run)
     if args.dry_run:
         for name, inbox in cells.items():
             if not (_watching(inbox, snapshot, cell=name, proc_root=proc_root)

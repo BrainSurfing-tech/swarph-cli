@@ -1,0 +1,9 @@
+{
+  "_comment": "Card #1921. Copy to ~/.config/swarph/wake-restart-allowlist.json (mode 0600, owned by the user the wake-watchdog unit runs as), or point WAKE_WATCHDOG_RESTART_ALLOWLIST at it. When a cell's DM unread count stays above 0 and does not decrease for more than 3 h, wake_watchdog runs `systemctl --user restart <unit>` ONCE per outage for each unit listed under that cell, then alerts if the cell is still stuck 30 min later. Only plain user-unit names ending in .service or .timer that contain the cell's name are accepted. Wildcards, paths and other cells' units are refused, and a file writable by group or other allows nothing. Cells absent from this file are only alerted on, never restarted. Commander go 2026-12-03 09:12Z (card #1921 post 114356). List only units that exist in the user manager of the watchdog's user (systemctl --user list-units). A system unit of the same name (for example one with User= in /etc/systemd/system) cannot be restarted from here; that is by design, and its restart simply fails and the alert follows. The gpt-ops names below are illustrations: check each one before deploying.",
+  "cells": {
+    "gpt-ops": [
+      "swarph-monitor@gpt-ops.service",
+      "codex-waker-gpt-ops.timer"
+    ]
+  }
+}
