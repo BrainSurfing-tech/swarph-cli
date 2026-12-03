@@ -1201,8 +1201,18 @@ def _close_payload(outcome, evidence=None, evidence_json=None, *, opt_out=False,
     accept, so it sends what it was given — the gateway requires the map
     for a JSON pass, the string everywhere else.
 
-    Card #1277: usage is attached on every close. When the caller does not
-    pass it, it is read from this cell's transcript (or left unknown)."""
+    Card #1277: usage is attached on every work close. When the caller does
+    not pass it, it is read from this cell's transcript (or left unknown).
+    #8085: supersession is a prose-only replacement record, not a work close;
+    the deployed historical-supersession handler refuses usage and JSON evidence.
+    """
+    if outcome == "superseded":
+        if evidence is None or not evidence.strip():
+            raise ValueError("--outcome superseded requires nonblank prose --evidence")
+        if evidence_json is not None or usage is not None:
+            raise ValueError("--outcome superseded accepts prose evidence only, not usage or evidence JSON")
+        return {"outcome": outcome, "evidence": redact_text(
+            evidence, opt_out=opt_out, caller="board.obligations.close")}
     if evidence is None and evidence_json is None:
         raise ValueError("nothing observed — pass --evidence and/or "
                          "--evidence-json")
@@ -1231,6 +1241,16 @@ def _validate_close_replacement(args) -> None:
     if args.outcome == "superseded":
         if has_row == has_head:
             raise ValueError("--outcome superseded requires exactly one of --replacement-row or --replacement-head")
+        if args.usage is not None:
+            raise ValueError("--usage is not allowed with --outcome superseded")
+        if args.evidence_json is not None:
+            raise ValueError("--evidence-json is not allowed with --outcome superseded; pass prose --evidence")
+        if args.expect_status is not None:
+            raise ValueError("--expect-status is not allowed with --outcome superseded")
+        if args.expect_accept_sha is not None:
+            raise ValueError("--expect-accept-sha is not allowed with --outcome superseded")
+        if args.evidence is None or not args.evidence.strip():
+            raise ValueError("--outcome superseded requires nonblank prose --evidence")
     elif has_row or has_head:
         raise ValueError("--replacement-row and --replacement-head require --outcome superseded")
     if args.supersedes is not None and args.outcome != "pass":
@@ -1782,16 +1802,22 @@ def run_board(argv: list[str]) -> int:
                 print(f"swarph board obligations close: {exc}", file=sys.stderr)
                 return 2
             try:
-                evidence_json = (_json_flag("--evidence-json", args.evidence_json)
-                                 if args.evidence_json is not None else None)
-                taken_at = _obligation_taken_at(gw, token, args.id)
-                from swarph_cli.commands.board_usage import read_close_usage
-                usage = read_close_usage(agent=self_name, taken_at=taken_at)
-                payload = _close_payload(args.outcome, evidence, evidence_json,
-                                         opt_out=getattr(args, "no_redact", False),
-                                         usage=usage)
-                if usage_reading is not None:
-                    payload["usage"] = usage_reading
+                if args.outcome == "superseded":
+                    # The historical linkage request is deliberately free of
+                    # work-close usage (including null); no usage-window GET.
+                    payload = _close_payload(args.outcome, evidence,
+                                             opt_out=getattr(args, "no_redact", False))
+                else:
+                    evidence_json = (_json_flag("--evidence-json", args.evidence_json)
+                                     if args.evidence_json is not None else None)
+                    taken_at = _obligation_taken_at(gw, token, args.id)
+                    from swarph_cli.commands.board_usage import read_close_usage
+                    usage = read_close_usage(agent=self_name, taken_at=taken_at)
+                    payload = _close_payload(args.outcome, evidence, evidence_json,
+                                             opt_out=getattr(args, "no_redact", False),
+                                             usage=usage)
+                    if usage_reading is not None:
+                        payload["usage"] = usage_reading
                 payload.update(expected)
                 if args.expect_accept_sha is not None:
                     payload["expect_accept_sha256"] = args.expect_accept_sha

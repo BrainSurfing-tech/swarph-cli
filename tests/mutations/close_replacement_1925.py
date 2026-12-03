@@ -35,6 +35,27 @@ CASES = (
      'payload[key] = value.lower() if key == "replacement_head" else value', GOOD + "[superseded-head-mixed]"),
     ("ordinary outcome refused", "elif has_row or has_head:", "elif True:",
      TEST + "test_plain_close_outcomes_and_existing_fields_are_unchanged[pass]"),
+    ("superseded usage key returned", 'return {"outcome": outcome, "evidence": redact_text(',
+     'return {"outcome": outcome, "usage": None, "evidence": redact_text(',
+     GOOD + "[superseded-row]"),
+    ("superseded work close lookup",
+     'if args.outcome == "superseded":\n                    # The historical linkage request',
+     "if False:\n                    # The historical linkage request",
+     GOOD + "[superseded-row]"),
+    *[("explicit " + attr + " admitted",
+       f"if args.{attr} is not None:\n            raise ValueError(\"--{flag} is not allowed",
+       f"if False:\n            raise ValueError(\"--{flag} is not allowed",
+       BAD + f"[superseded-{flag}]")
+      for attr, flag in (("usage", "usage"), ("evidence_json", "evidence-json"),
+                         ("expect_status", "expect-status"), ("expect_accept_sha", "expect-accept-sha"))],
+    ("missing prose admitted",
+     'if args.evidence is None or not args.evidence.strip():\n            raise ValueError("--outcome superseded requires nonblank prose --evidence")',
+     'if False:\n            raise ValueError("--outcome superseded requires nonblank prose --evidence")',
+     TEST + "test_superseded_requires_prose_before_any_io[missing]"),
+    ("plain close loses implicit usage",
+     "usage = read_close_usage(agent=self_name, taken_at=taken_at)",
+     "usage = None",
+     TEST + "test_plain_close_still_looks_up_work_usage[pass]"),
 )
 
 

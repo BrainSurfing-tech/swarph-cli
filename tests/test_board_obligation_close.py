@@ -93,17 +93,31 @@ def test_gateway_refusals_propagate_with_their_detail(monkeypatch, tmp_path, cap
 ])
 def test_close_transmits_typed_replacement(outcome, flag, key, value, monkeypatch, tmp_path):
     captured = _harness(monkeypatch, tmp_path)
+    extras = ["--expect-status", "open", "--expect-accept-sha", "c" * 64]
+    if outcome == "superseded":
+        # Supersession isn't a work close. Even an UNKNOWN usage object or
+        # a GET of the old work window violates the deployed contract.
+        def unexpected(*args, **kwargs):
+            pytest.fail("superseded close performed a usage lookup")
+        monkeypatch.setattr(board, "_http_get_json", unexpected)
+        monkeypatch.setattr("swarph_cli.commands.board_usage.read_close_usage", unexpected)
+        extras = []
     rc = board.run_board(["obligations", "close", "22", "--as", "cursor-lin",
                           "--outcome", outcome, "--evidence", "observed replacement",
-                          "--expect-status", "open", "--expect-accept-sha", "c" * 64,
+                          *extras,
                           flag, str(value)])
     assert rc == 0
     assert captured["body"]["outcome"] == outcome
     assert captured["body"][key] == value
     assert set(captured["body"]) & {"supersedes", "replacement_row", "replacement_head"} == {key}
-    assert captured["body"]["expect_status"] == "open"
-    assert captured["body"]["expect_accept_sha256"] == "c" * 64
     assert captured["body"]["evidence"] == "observed replacement"
+    if outcome == "superseded":
+        assert captured["body"] == {"outcome": outcome, key: value,
+                                    "evidence": "observed replacement"}
+    else:
+        assert captured["body"]["expect_status"] == "open"
+        assert captured["body"]["expect_accept_sha256"] == "c" * 64
+        assert captured["body"]["usage"]["input_tokens"] == "unknown"
 
 
 @pytest.mark.parametrize("outcome", ["pass", "fail", "cannot_evaluate", "skipped"])
@@ -122,6 +136,29 @@ def test_plain_close_outcomes_and_existing_fields_are_unchanged(outcome, monkeyp
     assert {k: body["usage"][k] for k in ("lane", "unit", "value")} == {
         "lane": "claude-max", "unit": "weekly_pct", "value": 42}
     assert not set(body) & {"supersedes", "replacement_row", "replacement_head"}
+
+
+@pytest.mark.parametrize("outcome", ["pass", "fail", "cannot_evaluate", "skipped"])
+def test_plain_close_still_looks_up_work_usage(outcome, monkeypatch, tmp_path):
+    captured = _harness(monkeypatch, tmp_path)
+    calls = []
+
+    def get(url, token, **kwargs):
+        calls.append(url)
+        return 200, {"obligations": [{"id": 22, "taken_at": "2026-12-01T00:00:00Z"}]}
+
+    def read(agent, taken_at):
+        calls.append((agent, taken_at))
+        return {"input_tokens": 7, "model": "fixture"}
+
+    monkeypatch.setattr(board, "_http_get_json", get)
+    monkeypatch.setattr("swarph_cli.commands.board_usage.read_close_usage", read)
+    rc = board.run_board(["obligations", "close", "22", "--as", "cursor-lin",
+                          "--outcome", outcome, "--evidence", "observed plain close"])
+    assert rc == 0
+    assert calls[0].endswith("/board/obligations?obligation_id=22")
+    assert calls[1:] == [("cursor-lin", "2026-12-01T00:00:00Z")]
+    assert captured["body"]["usage"] == {"input_tokens": 7, "model": "fixture"}
 
 
 @pytest.mark.parametrize("outcome,flags,error", [
@@ -150,6 +187,12 @@ def test_plain_close_outcomes_and_existing_fields_are_unchanged(outcome, monkeyp
     pytest.param("superseded", ["--replacement-head", "g" * 40], "exactly 40 hexadecimal", id="nonhex-head"),
     pytest.param("superseded", ["--replacement-head", "a" * 39 + " "], "exactly 40 hexadecimal", id="space-head"),
     pytest.param("superseded", ["--replacement-head", "a" * 40 + "\n"], "exactly 40 hexadecimal", id="newline-head"),
+    *[pytest.param("superseded", ["--replacement-row", "1", flag, value],
+                   f"{flag} is not allowed", id=f"superseded-{flag[2:]}")
+      for flag, value in (("--usage", "claude-max:weekly_pct=42"),
+                          ("--evidence-json", '{"c1":"checked"}'),
+                          ("--expect-status", "closed"),
+                          ("--expect-accept-sha", "c" * 64))],
 ])
 def test_invalid_replacement_refused_before_any_io(outcome, flags, error, monkeypatch, capsys):
     # Refuse shape before even resolving credentials or querying the usage
@@ -166,3 +209,17 @@ def test_invalid_replacement_refused_before_any_io(outcome, flags, error, monkey
         rc = exc.code
     assert rc == 2
     assert error in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("evidence_args", [[], ["--evidence", "   "], ["--evidence", "\n"]],
+                         ids=["missing", "blank", "newline"])
+def test_superseded_requires_prose_before_any_io(evidence_args, monkeypatch, capsys):
+    def unexpected(*args, **kwargs):
+        pytest.fail("superseded without prose reached token resolution or gateway I/O")
+
+    for method in ("_resolve_self_name", "_resolve_token", "_post_json", "_http_get_json"):
+        monkeypatch.setattr(board, method, unexpected)
+    rc = board.run_board(["obligations", "close", "22", "--as", "cursor-lin",
+                          "--outcome", "superseded", "--replacement-row", "1", *evidence_args])
+    assert rc == 2
+    assert "requires nonblank prose --evidence" in capsys.readouterr().err
