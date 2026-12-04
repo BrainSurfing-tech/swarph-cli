@@ -154,6 +154,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "A second hand-off is refused so two cell yamls cannot sudo each other.",
     )
     p.add_argument(
+        "--approval-policy",
+        default=None,
+        help="Internal. A codex approval_policy from the caller's cell.yaml, "
+        "carried across an os_user hand-off (#1934). Refused without one.",
+    )
+    p.add_argument(
         "--no-starter",
         action="store_true",
         help="Skip --append-system-prompt injection even if cell.yaml sets "
@@ -572,6 +578,28 @@ def _codex_approval(cell: Cell) -> str:
     if policy not in _CODEX_APPROVAL_VALUES:
         raise CellError("cell.yaml: approval_policy must be on-request or never.")
     return policy
+
+
+def _take_handoff_approval(cell: Cell, policy: Optional[str], handoff: bool) -> None:
+    """Commander/lab set an os_user cell's approval_policy; the cell does not (#1934).
+
+    The caller's cell.yaml is the admin's file, and the outer spawn carries its
+    ``approval_policy`` across sudo as ``--approval-policy``. The cell's own
+    yaml sits in the cell's HOME where the cell can edit it, so under a
+    hand-off its ``approval_policy`` refuses rather than counts. This records
+    who chose the posture; it does not sandbox a cell that starts codex itself.
+    """
+    if policy is not None and not handoff:
+        raise CellError("--approval-policy is passed only by an os_user hand-off.")
+    if not handoff:
+        return
+    if "approval_policy" in cell.extra:
+        raise CellError(
+            "cell.yaml: an os_user cell's approval_policy is set in the "
+            "caller's cell.yaml (commander/lab), not in the cell's own."
+        )
+    if policy is not None:
+        cell.extra["approval_policy"] = policy
 
 
 def _spawn_env_base(cell: Cell) -> dict[str, str]:
@@ -1592,6 +1620,7 @@ def _sudo_start_argv(
     new_instance: bool = False,
     no_starter: bool = False,
     passthrough: Optional[list[str]] = None,
+    approval_policy: Optional[str] = None,
 ) -> list[str]:
     # Bare `swarph`, not a path under the caller's HOME. `sudo -i` resolves
     # it on the target user's PATH, and the cell yaml under that user's HOME.
@@ -1602,6 +1631,8 @@ def _sudo_start_argv(
         argv.append("--new-instance")
     if no_starter:
         argv.append("--no-starter")
+    if approval_policy is not None:
+        argv.extend(["--approval-policy", approval_policy])
     argv.append(_OS_USER_HANDOFF)
     if passthrough:
         argv.append("--")
@@ -1638,6 +1669,7 @@ def _spawn_as_os_user(
     new_instance: bool = False,
     no_starter: bool = False,
     passthrough: Optional[list[str]] = None,
+    approval_policy: Optional[str] = None,
 ) -> int:
     """Attach to ``os_user``'s tmux session, starting the cell as that user first.
 
@@ -1666,6 +1698,7 @@ def _spawn_as_os_user(
         new_instance=new_instance,
         no_starter=no_starter,
         passthrough=passthrough,
+        approval_policy=approval_policy,
     )
     # No probe. A has-session call is a sudo, and these flags must not spawn one.
     if dry_run:
@@ -3864,6 +3897,12 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
         print(f"swarph spawn: {exc}", file=sys.stderr)
         return 1
 
+    try:
+        _take_handoff_approval(cell, args.approval_policy, bool(args.os_user_handoff))
+    except CellError as exc:
+        print(f"swarph spawn: {exc}", file=sys.stderr)
+        return 1
+
     if cell.provider != "codex" and {
         "approvals_reviewer", "codex_profile", "approval_policy",
     } & cell.extra.keys():
@@ -3907,6 +3946,9 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
                 requested_role or cell.role, "role"
             )
             session = _os_user_session_name(cell, requested_role)
+            approval = (
+                _codex_approval(cell) if "approval_policy" in cell.extra else None
+            )
         except CellError as exc:
             print(f"swarph spawn: {exc}", file=sys.stderr)
             return 1
@@ -3919,6 +3961,7 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
             new_instance=bool(args.new_instance),
             no_starter=bool(args.no_starter),
             passthrough=list(passthrough),
+            approval_policy=approval,
         )
 
     if args.os_user_handoff:
