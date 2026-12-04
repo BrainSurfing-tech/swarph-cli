@@ -1915,6 +1915,7 @@ def _attach_tmux_in_windows_terminal(
 def _launch_via_tmux(
     binary: str, argv: list[str], cwd: Path, session_name: str,
     *, passthrough: Optional[list[str]] = None,
+    pane_flags: Optional[list[str]] = None,
 ) -> bool:
     """Run the claude cell inside a named tmux session — the single-command UX on
     EVERY OS (``swarph spawn <name>`` → create-or-attach the session, hand off).
@@ -1990,9 +1991,11 @@ def _launch_via_tmux(
         # $TMUX (and SWARPH_SPAWN) stop it from re-deciding. _tmux_create_session
         # also clears a stale (server-less) registration that would otherwise make
         # psmux's new-session a silent no-op and strand the cell.
+        # pane_flags: spawn's own flags the pane must see (--approval-policy, #1934).
+        pane_args = [*(pane_flags or []), *(["--", *passthrough] if passthrough else [])]
         if not _tmux_create_session(
             tmux, session_name, cwd,
-            extra_args=["--", *passthrough] if passthrough else None,
+            extra_args=pane_args or None,
         ):
             print(
                 "swarph spawn: tmux session create failed (stale registration "
@@ -2142,6 +2145,7 @@ class ProviderMembrane:
         self, cell: Cell, binary: str, argv: list[str], *, no_banner: bool,
         session_name: Optional[str] = None,
         passthrough: Optional[list[str]] = None,
+        pane_flags: Optional[list[str]] = None,
     ) -> Optional[int]:
         """Hook run after binary resolution, before launch.
 
@@ -2155,6 +2159,8 @@ class ProviderMembrane:
         # tmux / tmux absent (then fall through to None). tmux's PTY answers the
         # TUI's terminal queries so every provider's TUI renders correctly.
         pane_options = {"passthrough": passthrough} if passthrough else {}
+        if pane_flags:
+            pane_options["pane_flags"] = pane_flags
         if session_name and _launch_via_tmux(binary, argv, cell.cwd, session_name, **pane_options):
             return 0
 
@@ -4134,6 +4140,11 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
         cell, provider_bin, spawn_argv, no_banner=args.no_banner,
         session_name=effective_role or cell.role,
         passthrough=passthrough,
+        # Only the flag: a cell.yaml key is re-read by the pane, and flag + own
+        # key refuses there (#8163 O1).
+        pane_flags=(
+            ["--approval-policy", args.approval_policy] if args.approval_policy else None
+        ),
     )
     if pre is not None:
         return pre

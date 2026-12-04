@@ -542,7 +542,9 @@ A codex cell launches with `-a on-request`. Set `approval_policy: never` for a
 cell that runs unattended, where an approval prompt would stall it; the only
 other accepted value is `on-request`. Passing `-- -a never` does not work,
 because codex refuses a second `-a`; use `swarph spawn <role> --approval-policy
-never` for one launch instead. For a cell with `os_user`, the key goes in the
+never` for one launch instead. A watchdog respawn runs plain `swarph spawn
+<role>`, so an unattended cell needs the cell.yaml key, not the flag. For a
+cell with `os_user`, the key goes in the
 caller's cell.yaml (commander/lab's file). The hand-off carries it across sudo
 and on to the spawn inside the tmux pane, which launches codex. The same key in
 the cell's own cell.yaml refuses the spawn under a hand-off or next to the

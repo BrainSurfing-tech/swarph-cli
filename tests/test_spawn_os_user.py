@@ -1218,3 +1218,37 @@ def test_handoff_refuses_a_non_codex_cell_given_a_policy(monkeypatch, capsys):
     assert rc == 1
     assert calls == []
     assert "apply only to provider codex" in captured.err
+
+
+@pytest.mark.parametrize(
+    ("flag", "own", "expected_pane", "expected"),
+    [
+        (["--approval-policy", "never"], None, ["--approval-policy", "never"], "never"),
+        ([], "never", [], "never"),
+        ([], None, [], "on-request"),
+    ],
+    ids=["flag", "own-key", "neither"],
+)
+def test_outside_tmux_wrap_hands_the_flag_to_the_pane(
+    flag, own, expected_pane, expected, monkeypatch, capsys,
+):
+    """O1 (#8163): a same-user spawn outside tmux re-enters spawn in a new pane.
+
+    The flag must reach that pane; the cell's own key is left for the pane to
+    re-read, since flag + own key refuses. Then replay the pane command.
+    """
+    extra = {"approval_policy": own} if own else {}
+    _write_cell("codex", role="codex", **extra)
+    created = _arm_handoff_child(monkeypatch)
+    monkeypatch.setattr(spawn, "_newest_codex_session_for_cwd", lambda cwd: None)
+    monkeypatch.setattr(spawn.sys.stdout, "isatty", lambda: False, raising=False)
+
+    assert run_spawn(["codex", *flag, "--no-banner"]) == 0
+    assert created == [(None, expected_pane)]
+
+    calls = _capture_only(monkeypatch)
+    monkeypatch.setenv("TMUX", "/tmp/fake,1,0")
+    capsys.readouterr()
+    assert run_spawn(["codex", *created[0][1], "--dry-run", "--no-banner"]) == 0
+    assert calls == []
+    assert _codex_line(capsys.readouterr().out) == expected
