@@ -106,7 +106,11 @@ _CODEX_EXTRA_LEAK_KEYS = (
 
 _CODEX_SANDBOX_VALUES = frozenset({"workspace-write", "read-only"})
 _CODEX_DEFAULT_SANDBOX = "workspace-write"
-_CODEX_APPROVAL = "on-request"
+_CODEX_DEFAULT_APPROVAL = "on-request"
+#: The values codex 0.172 accepts for ``-a``. A cell opts into ``never`` with
+#: ``approval_policy: never``; omitting it keeps on-request. Passthrough cannot
+#: do it: codex refuses a second ``-a``.
+_CODEX_APPROVAL_VALUES = ("on-request", "never")
 _CODEX_PRINT_ID_NOTE = "codex: fresh-session-per-spawn, no pinned id"
 
 
@@ -148,6 +152,14 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Internal. This spawn was already handed across sudo to os_user. "
         "A second hand-off is refused so two cell yamls cannot sudo each other.",
+    )
+    p.add_argument(
+        "--approval-policy",
+        default=None,
+        help="codex only: the -a value for this launch (on-request or never). "
+        "An os_user hand-off passes the caller's cell.yaml value here and on to "
+        "the pane. Refused when the cell's own cell.yaml also sets approval_policy "
+        "(#1934).",
     )
     p.add_argument(
         "--no-starter",
@@ -563,6 +575,37 @@ def _codex_sandbox(cell: Cell) -> str:
     return sandbox
 
 
+def _codex_approval(cell: Cell) -> str:
+    policy = cell.extra.get("approval_policy", _CODEX_DEFAULT_APPROVAL)
+    if policy not in _CODEX_APPROVAL_VALUES:
+        raise CellError("cell.yaml: approval_policy must be on-request or never.")
+    return policy
+
+
+def _take_handoff_approval(cell: Cell, policy: Optional[str], handoff: bool) -> None:
+    """Commander/lab set an os_user cell's approval_policy; the cell does not (#1934).
+
+    The caller's cell.yaml is the admin's file. The outer spawn validates its
+    ``approval_policy`` and passes it across sudo as ``--approval-policy``; the
+    hand-off child validates it again and hands it to the pane's spawn, which
+    is the process that launches codex. The cell's own yaml sits in the
+    cell's HOME where the cell can edit it, so it may not set the policy when
+    the flag is given or under a hand-off. This records who chose the
+    posture; it does not sandbox a cell that starts codex itself.
+    """
+    if policy is not None and policy not in _CODEX_APPROVAL_VALUES:
+        raise CellError("--approval-policy must be on-request or never.")
+    if policy is None and not handoff:
+        return
+    if "approval_policy" in cell.extra:
+        raise CellError(
+            "cell.yaml: an os_user cell's approval_policy is set in the "
+            "caller's cell.yaml (commander/lab), not in the cell's own."
+        )
+    if policy is not None:
+        cell.extra["approval_policy"] = policy
+
+
 def _spawn_env_base(cell: Cell) -> dict[str, str]:
     """The scrub, the spawn marker, and >>> THE CELL'S OWN IDENTITY <<<.
 
@@ -844,7 +887,7 @@ def _build_codex_argv(cell: Cell, passthrough: list[str]) -> list[str]:
         "-s",
         _codex_sandbox(cell),
         "-a",
-        _CODEX_APPROVAL,
+        _codex_approval(cell),
     ])
     if "approvals_reviewer" in cell.extra:
         reviewer = cell.extra["approvals_reviewer"]
@@ -1581,6 +1624,7 @@ def _sudo_start_argv(
     new_instance: bool = False,
     no_starter: bool = False,
     passthrough: Optional[list[str]] = None,
+    approval_policy: Optional[str] = None,
 ) -> list[str]:
     # Bare `swarph`, not a path under the caller's HOME. `sudo -i` resolves
     # it on the target user's PATH, and the cell yaml under that user's HOME.
@@ -1591,6 +1635,8 @@ def _sudo_start_argv(
         argv.append("--new-instance")
     if no_starter:
         argv.append("--no-starter")
+    if approval_policy is not None:
+        argv.extend(["--approval-policy", approval_policy])
     argv.append(_OS_USER_HANDOFF)
     if passthrough:
         argv.append("--")
@@ -1627,6 +1673,7 @@ def _spawn_as_os_user(
     new_instance: bool = False,
     no_starter: bool = False,
     passthrough: Optional[list[str]] = None,
+    approval_policy: Optional[str] = None,
 ) -> int:
     """Attach to ``os_user``'s tmux session, starting the cell as that user first.
 
@@ -1655,6 +1702,7 @@ def _spawn_as_os_user(
         new_instance=new_instance,
         no_starter=no_starter,
         passthrough=passthrough,
+        approval_policy=approval_policy,
     )
     # No probe. A has-session call is a sudo, and these flags must not spawn one.
     if dry_run:
@@ -1867,6 +1915,7 @@ def _attach_tmux_in_windows_terminal(
 def _launch_via_tmux(
     binary: str, argv: list[str], cwd: Path, session_name: str,
     *, passthrough: Optional[list[str]] = None,
+    pane_flags: Optional[list[str]] = None,
 ) -> bool:
     """Run the claude cell inside a named tmux session — the single-command UX on
     EVERY OS (``swarph spawn <name>`` → create-or-attach the session, hand off).
@@ -1942,9 +1991,11 @@ def _launch_via_tmux(
         # $TMUX (and SWARPH_SPAWN) stop it from re-deciding. _tmux_create_session
         # also clears a stale (server-less) registration that would otherwise make
         # psmux's new-session a silent no-op and strand the cell.
+        # pane_flags: spawn's own flags the pane must see (--approval-policy, #1934).
+        pane_args = [*(pane_flags or []), *(["--", *passthrough] if passthrough else [])]
         if not _tmux_create_session(
             tmux, session_name, cwd,
-            extra_args=["--", *passthrough] if passthrough else None,
+            extra_args=pane_args or None,
         ):
             print(
                 "swarph spawn: tmux session create failed (stale registration "
@@ -2094,6 +2145,7 @@ class ProviderMembrane:
         self, cell: Cell, binary: str, argv: list[str], *, no_banner: bool,
         session_name: Optional[str] = None,
         passthrough: Optional[list[str]] = None,
+        pane_flags: Optional[list[str]] = None,
     ) -> Optional[int]:
         """Hook run after binary resolution, before launch.
 
@@ -2107,6 +2159,8 @@ class ProviderMembrane:
         # tmux / tmux absent (then fall through to None). tmux's PTY answers the
         # TUI's terminal queries so every provider's TUI renders correctly.
         pane_options = {"passthrough": passthrough} if passthrough else {}
+        if pane_flags:
+            pane_options["pane_flags"] = pane_flags
         if session_name and _launch_via_tmux(binary, argv, cell.cwd, session_name, **pane_options):
             return 0
 
@@ -3751,6 +3805,7 @@ def _pane_spawn_args(
     new_instance: bool,
     no_starter: bool,
     passthrough: Optional[list[str]],
+    approval_policy: Optional[str] = None,
 ) -> list[str]:
     """Flags the pane's ``swarph spawn`` must see. No hand-off marker.
 
@@ -3762,6 +3817,8 @@ def _pane_spawn_args(
         args.append("--new-instance")
     if no_starter:
         args.append("--no-starter")
+    if approval_policy is not None:
+        args.extend(["--approval-policy", approval_policy])
     if passthrough:
         args.append("--")
         args.extend(passthrough)
@@ -3775,6 +3832,7 @@ def _detached_handoff_start(
     new_instance: bool,
     no_starter: bool,
     passthrough: Optional[list[str]],
+    approval_policy: Optional[str] = None,
 ) -> int:
     """Create the session the outer sudo attach will use, and do not attach.
 
@@ -3801,6 +3859,7 @@ def _detached_handoff_start(
         new_instance=new_instance,
         no_starter=no_starter,
         passthrough=passthrough,
+        approval_policy=approval_policy,
     )
     if _tmux_has_session(tmux, session):
         return 0
@@ -3853,10 +3912,18 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
         print(f"swarph spawn: {exc}", file=sys.stderr)
         return 1
 
-    if cell.provider != "codex" and {"approvals_reviewer", "codex_profile"} & cell.extra.keys():
+    try:
+        _take_handoff_approval(cell, args.approval_policy, bool(args.os_user_handoff))
+    except CellError as exc:
+        print(f"swarph spawn: {exc}", file=sys.stderr)
+        return 1
+
+    if cell.provider != "codex" and {
+        "approvals_reviewer", "codex_profile", "approval_policy",
+    } & cell.extra.keys():
         print(
-            "swarph spawn: cell.yaml: approvals_reviewer and codex_profile "
-            "apply only to provider codex.",
+            "swarph spawn: cell.yaml: approvals_reviewer, codex_profile and "
+            "approval_policy apply only to provider codex.",
             file=sys.stderr,
         )
         return 1
@@ -3894,6 +3961,9 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
                 requested_role or cell.role, "role"
             )
             session = _os_user_session_name(cell, requested_role)
+            approval = (
+                _codex_approval(cell) if "approval_policy" in cell.extra else None
+            )
         except CellError as exc:
             print(f"swarph spawn: {exc}", file=sys.stderr)
             return 1
@@ -3906,6 +3976,7 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
             new_instance=bool(args.new_instance),
             no_starter=bool(args.no_starter),
             passthrough=list(passthrough),
+            approval_policy=approval,
         )
 
     if args.os_user_handoff:
@@ -3919,6 +3990,9 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
             new_instance=bool(args.new_instance),
             no_starter=bool(args.no_starter),
             passthrough=list(passthrough),
+            # Always explicit for codex, so the pane refuses the cell's own key
+            # too (#8160 F3); _take_handoff_approval already validated it (F2).
+            approval_policy=_codex_approval(cell) if cell.provider == "codex" else None,
         )
 
     membrane = MEMBRANES.get(cell.provider)
@@ -4066,6 +4140,11 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
         cell, provider_bin, spawn_argv, no_banner=args.no_banner,
         session_name=effective_role or cell.role,
         passthrough=passthrough,
+        # Only the flag: a cell.yaml key is re-read by the pane, and flag + own
+        # key refuses there (#8163 O1).
+        pane_flags=(
+            ["--approval-policy", args.approval_policy] if args.approval_policy else None
+        ),
     )
     if pre is not None:
         return pre

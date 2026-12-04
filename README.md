@@ -536,8 +536,20 @@ For `provider: codex`, set `approvals_reviewer: auto_review` for Approve for me,
 or `approvals_reviewer: user` for manual approvals. Optionally set
 `codex_profile: gpt-lc` (ASCII letters, digits, underscores and hyphens; no
 leading hyphen). Both settings apply to fresh and resumed launches. Omitting
-them leaves the launch arguments unchanged. The sandbox and approval policy
-are unchanged.
+them leaves the launch arguments unchanged.
+
+A codex cell launches with `-a on-request`. Set `approval_policy: never` for a
+cell that runs unattended, where an approval prompt would stall it; the only
+other accepted value is `on-request`. Passing `-- -a never` does not work,
+because codex refuses a second `-a`; use `swarph spawn <role> --approval-policy
+never` for one launch instead. A watchdog respawn runs plain `swarph spawn
+<role>`, so an unattended cell needs the cell.yaml key, not the flag. For a
+cell with `os_user`, the key goes in the
+caller's cell.yaml (commander/lab's file). The hand-off carries it across sudo
+and on to the spawn inside the tmux pane, which launches codex. The same key in
+the cell's own cell.yaml refuses the spawn under a hand-off or next to the
+flag: a cell does not choose its own approval policy. This records who chose
+it; it is not a sandbox against a cell that runs codex itself.
 
 cell.yaml schema is **frozen at `schema_version: "v1"`**. v0.7 migrates the parser to `swarph-shared` as a symbol-relocation only — v0.6 cell.yaml files keep working unchanged. Breaking changes require a `schema_version: "v2"` bump and parallel-supported-version window per `swarph-mesh` DEPRECATIONS discipline.
 

@@ -77,7 +77,7 @@ def _no_inherited_spawn_env(monkeypatch):
     monkeypatch.setattr(spawn, "_opencode_prior_session", lambda _cell: None)
 
 
-def _write_cell(provider, *, role=None, os_user=_OMIT, tmux_session=_OMIT):
+def _write_cell(provider, *, role=None, os_user=_OMIT, tmux_session=_OMIT, **extra):
     role = role or f"probe-{provider}"
     home = Path.home()
     cells = home / ".config" / "swarph" / "cells"
@@ -95,6 +95,7 @@ def _write_cell(provider, *, role=None, os_user=_OMIT, tmux_session=_OMIT):
         payload["os_user"] = os_user
     if tmux_session is not _OMIT:
         payload["tmux_session"] = tmux_session
+    payload.update(extra)
     path = cells / f"{role}.yaml"
     path.write_text(yaml.safe_dump(payload), encoding="utf-8")
     return path, role
@@ -1002,3 +1003,252 @@ def test_handoff_inner_does_not_attach_and_outer_attaches_once(monkeypatch, tmp_
     assert HANDOFF not in pane
     spawn_at = pane.index("spawn")
     assert pane[spawn_at + 1] == "opencode"
+
+
+# --- #1934: commander/lab set an os_user cell's codex approval_policy ---------
+
+
+def _capture_only(monkeypatch):
+    calls = []
+
+    def _run(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError(f"capture flag spawned: {args!r}")
+
+    monkeypatch.setattr(spawn.subprocess, "run", _run)
+    monkeypatch.setattr(spawn.os, "execve", _run)
+    monkeypatch.setattr(spawn.os, "execv", _run)
+    return calls
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX which resolution")
+@pytest.mark.parametrize("policy", ["on-request", "never"])
+def test_os_user_carries_the_callers_approval_policy(policy, monkeypatch, tmp_path, capsys):
+    """The caller's cell.yaml (the admin's) decides; the hand-off argv carries it."""
+    _real_bin_path(monkeypatch, tmp_path, "sudo", "tmux")
+    _write_cell(
+        "codex", role="codex", os_user=OS_USER, tmux_session="codex",
+        approval_policy=policy,
+    )
+    _install_ids(monkeypatch, CALLER_UID, {CALLER: CALLER_UID, OS_USER: OS_USER_UID})
+    calls = _capture_only(monkeypatch)
+
+    rc = run_spawn(["codex", "--dry-run", "--no-banner"])
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert calls == []
+    start = captured.out.splitlines()[0]
+    assert start == (
+        f"{shutil.which('sudo')} -iu {OS_USER} swarph spawn codex "
+        f"--approval-policy {policy} {HANDOFF}"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX which resolution")
+def test_os_user_without_a_policy_carries_none(monkeypatch, tmp_path, capsys):
+    _real_bin_path(monkeypatch, tmp_path, "sudo", "tmux")
+    _write_cell("codex", role="codex", os_user=OS_USER, tmux_session="codex")
+    _install_ids(monkeypatch, CALLER_UID, {CALLER: CALLER_UID, OS_USER: OS_USER_UID})
+    _capture_only(monkeypatch)
+
+    assert run_spawn(["codex", "--dry-run", "--no-banner"]) == 0
+    assert "--approval-policy" not in capsys.readouterr().out
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX which resolution")
+def test_os_user_refuses_an_invalid_callers_policy_before_sudo(monkeypatch, tmp_path, capsys):
+    _real_bin_path(monkeypatch, tmp_path, "sudo", "tmux")
+    _write_cell(
+        "codex", role="codex", os_user=OS_USER, tmux_session="codex",
+        approval_policy="untrusted",
+    )
+    _install_ids(monkeypatch, CALLER_UID, {CALLER: CALLER_UID, OS_USER: OS_USER_UID})
+    calls = _capture_only(monkeypatch)
+
+    assert run_spawn(["codex", "--no-banner"]) == 1
+    captured = capsys.readouterr()
+    assert calls == []
+    assert "on-request or never" in captured.err
+    assert not captured.out
+
+
+def _codex_line(out):
+    lines = [line for line in out.splitlines() if " -a " in f" {line} "]
+    assert len(lines) == 1, out
+    words = shlex.split(lines[0])
+    assert words.count("-a") == 1, lines[0]
+    return words[words.index("-a") + 1]
+
+
+def test_approval_policy_flag_sets_codex_approval(monkeypatch, capsys):
+    """The pane's spawn has no hand-off marker, so the flag must work without one."""
+    _write_cell("codex", role="codex")
+    calls = _capture_only(monkeypatch)
+    monkeypatch.setattr(spawn, "_newest_codex_session_for_cwd", lambda cwd: None)
+
+    rc = run_spawn(["codex", "--approval-policy", "never", "--dry-run", "--no-banner"])
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert calls == []
+    assert _codex_line(captured.out) == "never"
+
+
+@pytest.mark.parametrize("bad", ["untrusted", "on-failure", "Never", ""])
+def test_approval_policy_flag_refuses_other_values(bad, monkeypatch, capsys):
+    _write_cell("codex", role="codex")
+    calls = _capture_only(monkeypatch)
+
+    rc = run_spawn(["codex", "--approval-policy", bad, "--dry-run", "--no-banner"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert calls == []
+    assert "on-request or never" in captured.err
+
+
+def test_approval_policy_flag_refuses_the_cells_own_key(monkeypatch, capsys):
+    _write_cell("codex", role="codex", approval_policy="on-request")
+    calls = _capture_only(monkeypatch)
+
+    rc = run_spawn(["codex", "--approval-policy", "never", "--dry-run", "--no-banner"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert calls == []
+    assert "caller's cell.yaml (commander/lab)" in captured.err
+
+
+def _arm_handoff_child(monkeypatch):
+    """The sudo child: same uid, tmux present, no session. Record the pane args."""
+    created = []
+    monkeypatch.setattr(spawn.shutil, "which", _which)
+    monkeypatch.setattr(spawn, "_tmux_has_session", lambda tmux, session: False)
+
+    def _create(tmux, session, cwd, *, extra_args=None, spawn_role=None):
+        created.append((spawn_role, list(extra_args or [])))
+        return True
+
+    monkeypatch.setattr(spawn, "_tmux_create_session", _create)
+    return created
+
+
+@pytest.mark.parametrize(
+    ("flag", "expected"),
+    [(["--approval-policy", "never"], "never"), ([], "on-request")],
+    ids=["carried", "default"],
+)
+def test_handoff_child_hands_the_policy_to_the_pane(flag, expected, monkeypatch, capsys):
+    """F1 (#8160): the pane's spawn launches codex, so the policy must reach it.
+
+    Then run that pane command as a dry run: its codex line must carry it.
+    """
+    _write_cell("codex", role="codex")
+    created = _arm_handoff_child(monkeypatch)
+
+    assert run_spawn(["codex", *flag, HANDOFF, "--no-banner"]) == 0
+    assert created == [("codex", ["--approval-policy", expected])]
+
+    role, pane_args = created[0]
+    calls = _capture_only(monkeypatch)
+    monkeypatch.setattr(spawn, "_newest_codex_session_for_cwd", lambda cwd: None)
+    capsys.readouterr()
+    assert run_spawn([role, *pane_args, "--dry-run", "--no-banner"]) == 0
+    assert calls == []
+    assert _codex_line(capsys.readouterr().out) == expected
+
+
+def test_handoff_child_refuses_a_bad_policy_before_the_session(monkeypatch, capsys):
+    """F2 (#8160): the carried value is checked where it arrives, not later."""
+    _write_cell("codex", role="codex")
+    created = _arm_handoff_child(monkeypatch)
+
+    assert run_spawn(["codex", "--approval-policy", "untrusted", HANDOFF, "--no-banner"]) == 1
+    assert created == []
+    assert "on-request or never" in capsys.readouterr().err
+
+
+def test_handoff_child_of_a_non_codex_cell_passes_no_policy(monkeypatch):
+    _write_cell("opencode", role="opencode")
+    created = _arm_handoff_child(monkeypatch)
+
+    assert run_spawn(["opencode", HANDOFF, "--no-banner"]) == 0
+    assert created == [("opencode", [])]
+
+
+def test_pane_spawn_refuses_the_cells_own_key(monkeypatch, capsys):
+    """F3 (#8160): the pane always gets the flag, so the cell's own key refuses there too."""
+    _write_cell("codex", role="codex", approval_policy="never")
+    calls = _capture_only(monkeypatch)
+
+    rc = run_spawn(["codex", "--approval-policy", "on-request", "--dry-run", "--no-banner"])
+    assert rc == 1
+    assert calls == []
+    assert "caller's cell.yaml (commander/lab)" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag", [[], ["--approval-policy", "never"]], ids=["no-flag", "flag"])
+@pytest.mark.parametrize("own", ["never", "on-request"])
+def test_handoff_refuses_the_cells_own_approval_policy(own, flag, monkeypatch, capsys):
+    """Under a hand-off the cell's own yaml never sets its policy, even to the default."""
+    _write_cell("codex", role="codex", approval_policy=own)
+    calls = _capture_only(monkeypatch)
+
+    rc = run_spawn(["codex", *flag, HANDOFF, "--dry-run", "--no-banner"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert calls == []
+    assert "caller's cell.yaml (commander/lab)" in captured.err
+
+
+@pytest.mark.parametrize(("policy", "expected"), [(None, "on-request"), ("never", "never")])
+def test_handoff_policy_reaches_the_codex_argv(policy, expected, monkeypatch):
+    path, _role = _write_cell("codex", role="codex")
+    cell = load_cell(path)
+    spawn._take_handoff_approval(cell, policy, True)
+    monkeypatch.setattr(spawn, "_newest_codex_session_for_cwd", lambda cwd: None)
+    argv = spawn._build_codex_argv(cell, [])
+    assert argv.count("-a") == 1
+    assert argv[argv.index("-a") + 1] == expected
+
+
+def test_handoff_refuses_a_non_codex_cell_given_a_policy(monkeypatch, capsys):
+    _write_cell("opencode", role="opencode")
+    calls = _capture_only(monkeypatch)
+
+    rc = run_spawn(["opencode", "--approval-policy", "never", HANDOFF, "--dry-run", "--no-banner"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert calls == []
+    assert "apply only to provider codex" in captured.err
+
+
+@pytest.mark.parametrize(
+    ("flag", "own", "expected_pane", "expected"),
+    [
+        (["--approval-policy", "never"], None, ["--approval-policy", "never"], "never"),
+        ([], "never", [], "never"),
+        ([], None, [], "on-request"),
+    ],
+    ids=["flag", "own-key", "neither"],
+)
+def test_outside_tmux_wrap_hands_the_flag_to_the_pane(
+    flag, own, expected_pane, expected, monkeypatch, capsys,
+):
+    """O1 (#8163): a same-user spawn outside tmux re-enters spawn in a new pane.
+
+    The flag must reach that pane; the cell's own key is left for the pane to
+    re-read, since flag + own key refuses. Then replay the pane command.
+    """
+    extra = {"approval_policy": own} if own else {}
+    _write_cell("codex", role="codex", **extra)
+    created = _arm_handoff_child(monkeypatch)
+    monkeypatch.setattr(spawn, "_newest_codex_session_for_cwd", lambda cwd: None)
+    monkeypatch.setattr(spawn.sys.stdout, "isatty", lambda: False, raising=False)
+
+    assert run_spawn(["codex", *flag, "--no-banner"]) == 0
+    assert created == [(None, expected_pane)]
+
+    calls = _capture_only(monkeypatch)
+    monkeypatch.setenv("TMUX", "/tmp/fake,1,0")
+    capsys.readouterr()
+    assert run_spawn(["codex", *created[0][1], "--dry-run", "--no-banner"]) == 0
+    assert calls == []
+    assert _codex_line(capsys.readouterr().out) == expected
