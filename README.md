@@ -536,8 +536,13 @@ For `provider: codex`, set `approvals_reviewer: auto_review` for Approve for me,
 or `approvals_reviewer: user` for manual approvals. Optionally set
 `codex_profile: gpt-lc` (ASCII letters, digits, underscores and hyphens; no
 leading hyphen). Both settings apply to fresh and resumed launches. Omitting
-them leaves the launch arguments unchanged. The sandbox and approval policy
-are unchanged.
+them leaves the launch arguments unchanged.
+
+A codex cell launches with `-a on-request`. Set `approval_policy: never` for a
+cell that runs unattended, where an approval prompt would stall it; the only
+other accepted value is `on-request`. Passing `-- -a never` does not work,
+because codex refuses a second `-a`. For a cell with `os_user`, put the key in
+the cell user's own cell.yaml: that is the file the hand-off reads.
 
 cell.yaml schema is **frozen at `schema_version: "v1"`**. v0.7 migrates the parser to `swarph-shared` as a symbol-relocation only — v0.6 cell.yaml files keep working unchanged. Breaking changes require a `schema_version: "v2"` bump and parallel-supported-version window per `swarph-mesh` DEPRECATIONS discipline.
 

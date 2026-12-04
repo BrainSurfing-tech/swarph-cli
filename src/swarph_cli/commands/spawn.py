@@ -106,7 +106,11 @@ _CODEX_EXTRA_LEAK_KEYS = (
 
 _CODEX_SANDBOX_VALUES = frozenset({"workspace-write", "read-only"})
 _CODEX_DEFAULT_SANDBOX = "workspace-write"
-_CODEX_APPROVAL = "on-request"
+_CODEX_DEFAULT_APPROVAL = "on-request"
+#: The values codex 0.172 accepts for ``-a``. A cell opts into ``never`` with
+#: ``approval_policy: never``; omitting it keeps on-request. Passthrough cannot
+#: do it: codex refuses a second ``-a``.
+_CODEX_APPROVAL_VALUES = ("on-request", "never")
 _CODEX_PRINT_ID_NOTE = "codex: fresh-session-per-spawn, no pinned id"
 
 
@@ -563,6 +567,13 @@ def _codex_sandbox(cell: Cell) -> str:
     return sandbox
 
 
+def _codex_approval(cell: Cell) -> str:
+    policy = cell.extra.get("approval_policy", _CODEX_DEFAULT_APPROVAL)
+    if policy not in _CODEX_APPROVAL_VALUES:
+        raise CellError("cell.yaml: approval_policy must be on-request or never.")
+    return policy
+
+
 def _spawn_env_base(cell: Cell) -> dict[str, str]:
     """The scrub, the spawn marker, and >>> THE CELL'S OWN IDENTITY <<<.
 
@@ -844,7 +855,7 @@ def _build_codex_argv(cell: Cell, passthrough: list[str]) -> list[str]:
         "-s",
         _codex_sandbox(cell),
         "-a",
-        _CODEX_APPROVAL,
+        _codex_approval(cell),
     ])
     if "approvals_reviewer" in cell.extra:
         reviewer = cell.extra["approvals_reviewer"]
@@ -3853,10 +3864,12 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
         print(f"swarph spawn: {exc}", file=sys.stderr)
         return 1
 
-    if cell.provider != "codex" and {"approvals_reviewer", "codex_profile"} & cell.extra.keys():
+    if cell.provider != "codex" and {
+        "approvals_reviewer", "codex_profile", "approval_policy",
+    } & cell.extra.keys():
         print(
-            "swarph spawn: cell.yaml: approvals_reviewer and codex_profile "
-            "apply only to provider codex.",
+            "swarph spawn: cell.yaml: approvals_reviewer, codex_profile and "
+            "approval_policy apply only to provider codex.",
             file=sys.stderr,
         )
         return 1

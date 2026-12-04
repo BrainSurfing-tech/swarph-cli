@@ -244,7 +244,32 @@ def test_codex_cell_flags(sid, settings, flags, codex_cell_yaml, monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("sid", [None, "uuid-x"], ids=["fresh", "resume"])
+@pytest.mark.parametrize("policy", ["on-request", "never"])
+def test_codex_cell_approval_policy(sid, policy, codex_cell_yaml, monkeypatch):
+    """The cell's approval_policy replaces the default -a value, once, on both paths.
+
+    codex refuses a second -a, so passing `-- -a never` through cannot work:
+    the policy has to come from cell.yaml or not at all.
+    """
+    from swarph_cli.commands import spawn
+
+    monkeypatch.setattr(spawn, "_newest_codex_session_for_cwd", lambda cwd: sid)
+    cell = load_cell(codex_cell_yaml(approval_policy=policy))
+    argv = _build_codex_argv(cell, [])
+    prefix = ["codex", "resume", sid] if sid else ["codex"]
+    assert argv == [*prefix, "-C", ".", "-s", "workspace-write", "-a", policy]
+    assert argv.count("-a") == 1
+
+
 @pytest.mark.parametrize(("key", "invalid", "allowed"), [
+    ("approval_policy", "untrusted", "on-request or never"),
+    ("approval_policy", "on-failure", "on-request or never"),
+    ("approval_policy", "Never", "on-request or never"),
+    ("approval_policy", "", "on-request or never"),
+    ("approval_policy", None, "on-request or never"),
+    ("approval_policy", False, "on-request or never"),
+    ("approval_policy", ["never"], "on-request or never"),
     ("approvals_reviewer", "never", "auto_review or user"),
     ("approvals_reviewer", None, "auto_review or user"),
     ("approvals_reviewer", ["auto_review"], "auto_review or user"),
@@ -270,6 +295,7 @@ def test_spawn_refuses_invalid_codex_cell_flags(key, invalid, allowed, codex_cel
     {"approvals_reviewer": "auto_review"},
     {"codex_profile": "gpt-lc"},
     {"approvals_reviewer": "auto_review", "codex_profile": "gpt-lc"},
+    {"approval_policy": "never"},
 ])
 def test_spawn_refuses_codex_keys_on_claude(
     mode, settings, fake_cell_yaml, isolated_xdg, monkeypatch, capsys,
