@@ -156,8 +156,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--approval-policy",
         default=None,
-        help="Internal. A codex approval_policy from the caller's cell.yaml, "
-        "carried across an os_user hand-off (#1934). Refused without one.",
+        help="codex only: the -a value for this launch (on-request or never). "
+        "An os_user hand-off passes the caller's cell.yaml value here and on to "
+        "the pane. Refused when the cell's own cell.yaml also sets approval_policy "
+        "(#1934).",
     )
     p.add_argument(
         "--no-starter",
@@ -583,15 +585,17 @@ def _codex_approval(cell: Cell) -> str:
 def _take_handoff_approval(cell: Cell, policy: Optional[str], handoff: bool) -> None:
     """Commander/lab set an os_user cell's approval_policy; the cell does not (#1934).
 
-    The caller's cell.yaml is the admin's file, and the outer spawn carries its
-    ``approval_policy`` across sudo as ``--approval-policy``. The cell's own
-    yaml sits in the cell's HOME where the cell can edit it, so under a
-    hand-off its ``approval_policy`` refuses rather than counts. This records
-    who chose the posture; it does not sandbox a cell that starts codex itself.
+    The caller's cell.yaml is the admin's file. The outer spawn validates its
+    ``approval_policy`` and passes it across sudo as ``--approval-policy``; the
+    hand-off child validates it again and hands it to the pane's spawn, which
+    is the process that launches codex. The cell's own yaml sits in the
+    cell's HOME where the cell can edit it, so it may not set the policy when
+    the flag is given or under a hand-off. This records who chose the
+    posture; it does not sandbox a cell that starts codex itself.
     """
-    if policy is not None and not handoff:
-        raise CellError("--approval-policy is passed only by an os_user hand-off.")
-    if not handoff:
+    if policy is not None and policy not in _CODEX_APPROVAL_VALUES:
+        raise CellError("--approval-policy must be on-request or never.")
+    if policy is None and not handoff:
         return
     if "approval_policy" in cell.extra:
         raise CellError(
@@ -3795,6 +3799,7 @@ def _pane_spawn_args(
     new_instance: bool,
     no_starter: bool,
     passthrough: Optional[list[str]],
+    approval_policy: Optional[str] = None,
 ) -> list[str]:
     """Flags the pane's ``swarph spawn`` must see. No hand-off marker.
 
@@ -3806,6 +3811,8 @@ def _pane_spawn_args(
         args.append("--new-instance")
     if no_starter:
         args.append("--no-starter")
+    if approval_policy is not None:
+        args.extend(["--approval-policy", approval_policy])
     if passthrough:
         args.append("--")
         args.extend(passthrough)
@@ -3819,6 +3826,7 @@ def _detached_handoff_start(
     new_instance: bool,
     no_starter: bool,
     passthrough: Optional[list[str]],
+    approval_policy: Optional[str] = None,
 ) -> int:
     """Create the session the outer sudo attach will use, and do not attach.
 
@@ -3845,6 +3853,7 @@ def _detached_handoff_start(
         new_instance=new_instance,
         no_starter=no_starter,
         passthrough=passthrough,
+        approval_policy=approval_policy,
     )
     if _tmux_has_session(tmux, session):
         return 0
@@ -3975,6 +3984,9 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
             new_instance=bool(args.new_instance),
             no_starter=bool(args.no_starter),
             passthrough=list(passthrough),
+            # Always explicit for codex, so the pane refuses the cell's own key
+            # too (#8160 F3); _take_handoff_approval already validated it (F2).
+            approval_policy=_codex_approval(cell) if cell.provider == "codex" else None,
         )
 
     membrane = MEMBRANES.get(cell.provider)
