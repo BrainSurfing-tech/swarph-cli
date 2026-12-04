@@ -113,6 +113,10 @@ mistral = ["mistralai>=1.0"]
 # hint when these are absent.
 gateway = [
     "fastapi>=0.115",
+    # card #1936: fastapi requires opentelemetry-api>=1.44 with no upper bound,
+    # and 1.46.0 breaks fastapi's telemetry hook (get_logger() TypeError under
+    # starlette's test client). Drop the cap once a release fixes the pair.
+    "opentelemetry-api<1.46",
     "uvicorn[standard]>=0.32",
     "pydantic>=2.9",
     "croniter>=6.2",
@@ -129,6 +133,10 @@ gateway = [
 # `pip install swarph-cli[service]` hint when these are absent.
 service = [
     "fastapi>=0.115",
+    # card #1936: fastapi requires opentelemetry-api>=1.44 with no upper bound,
+    # and 1.46.0 breaks fastapi's telemetry hook (get_logger() TypeError under
+    # starlette's test client). Drop the cap once a release fixes the pair.
+    "opentelemetry-api<1.46",
     "uvicorn[standard]>=0.32",
     "pydantic>=2.9",
 ]
