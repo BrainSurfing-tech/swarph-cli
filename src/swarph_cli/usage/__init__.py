@@ -33,13 +33,18 @@ PATH is ``/usr/bin:/bin``, so both schedule forms call swarph by the
 absolute path from ``command -v swarph``. On Lab-ovh that path is
 ``/home/ubuntu/.local/bin/swarph``. A reading is STALE only when its age
 is greater than ``stale_after_hours`` (6), so a 4h cadence stays inside
-the mark:
+the mark. A reading stamped in the future (negative age) is skew, never
+fresh.
 
     0 */4 * * * /home/ubuntu/.local/bin/swarph usage sync
 
 The user timer equivalent is OnCalendar=*-*-* 00/4:00:00 with:
 
     ExecStart=/home/ubuntu/.local/bin/swarph usage sync
+
+The roster push that ``sync`` performs writes as ONE service identity
+named ``quota-writer`` (service_push, quota fields only — never per-peer
+or operator credentials); minting it is a commander step.
 """
 
 from __future__ import annotations
@@ -347,7 +352,9 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
             )
             resets_at = parse_time(resets_iso)
             age_h = (moment - read_at).total_seconds() / 3600.0
-            stale = age_h > producer["stale_after_hours"]
+            # A reading stamped in the future (negative age) is skew, not
+            # current data: never fresh, whatever the cadence says.
+            stale = age_h < 0 or age_h > producer["stale_after_hours"]
             resets_in_h = ((resets_at - moment).total_seconds() / 3600.0
                            if resets_at else None)
             row = {

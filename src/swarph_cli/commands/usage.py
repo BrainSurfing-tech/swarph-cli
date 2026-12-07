@@ -30,6 +30,10 @@ The user timer equivalent is OnCalendar=*-*-* 00/4:00:00 with:
 
     ExecStart=/home/ubuntu/.local/bin/swarph usage sync
 
+The roster push that ``sync`` performs writes as ONE service identity
+named ``quota-writer`` (service_push, quota fields only — never per-peer
+or operator credentials); minting it is a commander step.
+
 Burn has no history store today: the table keeps a last-seen snapshot in
 the ``.usage-last-seen.json`` dotfile in the usage dir (excluded from the
 pool glob by name) and reports burn/hr = (used_now - used_prev) /
@@ -54,6 +58,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -78,6 +83,8 @@ from swarph_cli.usage import timeline as _timeline
 from swarph_cli.usage.codex import codex_sessions_dir, write_openai_json
 from swarph_cli.usage.opencode import opencode_usage_path, write_opencode_json
 from swarph_cli.usage import xai
+from swarph_cli import usage_roster
+from swarph_cli.commands.roster import _http_put_json
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -126,7 +133,9 @@ def _build_parser() -> argparse.ArgumentParser:
                         choices=("show", "sync", "timeline", "read-xai", "report-run"),
                         help="'show' prints the table (default); 'sync' runs "
                              "the Codex rollout reader into openai.json and "
-                             "the opencode Go reader into opencode.json; "
+                             "the opencode Go reader into opencode.json, then "
+                             "pushes fresh pool headlines to the roster as the "
+                             "quota-writer service identity; "
                              "'timeline' reads board-obligation history "
                              "(--card N, or --peer P --day YYYY-MM-DD); "
                              "'read-xai' refreshes the xAI API billing snapshot; "
@@ -157,6 +166,14 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="opencode Go usage file for 'sync' "
                              "(default: $SWARPH_OPENCODE_USAGE_FILE or "
                              "/var/lib/swarph-usage/opencode-go.json).")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="sync: preview the EXISTING usage files — print "
+                             "the pool-to-roster PUTs this sync would perform "
+                             "and perform ZERO writes of any kind (no HTTP "
+                             "writes and no openai/opencode file writes). A "
+                             "real run first refreshes the openai/opencode "
+                             "readings, so its writes may differ from this "
+                             "preview.")
     parser.add_argument("--team-id", help="read-xai: xAI API team UUID.")
     parser.add_argument("--key-file", type=Path,
                         help="read-xai: private 0600 Billing-read management key file.")
@@ -196,27 +213,124 @@ def _run_show(args) -> int:
 
 def _run_sync(args) -> int:
     usage_dir = _usage_dir(args.state_root)
-    sessions = codex_sessions_dir(args.codex_sessions)
-    result = write_openai_json(sessions_dir=sessions, usage_dir=usage_dir)
-    if result is None:
-        print("swarph usage sync: no rate_limits event in any "
-              f"rollout under {sessions}; wrote nothing.")
+    if args.dry_run:
+        print("swarph usage sync: dry-run: previewing the EXISTING usage "
+              "files (a real run first refreshes the openai/opencode "
+              "readings, so its writes may differ); zero writes of any "
+              "kind.")
     else:
-        windows = ", ".join(
-            f"{name} {entry['used_percentage']:.1f}%"
-            for name, entry in sorted(result["windows"].items()))
-        print(f"swarph usage sync: wrote {result['path']} ({windows}).")
-    opencode_path = opencode_usage_path(args.opencode_file)
-    opencode = write_opencode_json(usage_file=opencode_path,
-                                   usage_dir=usage_dir)
-    if opencode is None:
-        print("swarph usage sync: no mappable opencode usage in "
-              f"{opencode_path}; wrote nothing for opencode.")
+        sessions = codex_sessions_dir(args.codex_sessions)
+        result = write_openai_json(sessions_dir=sessions, usage_dir=usage_dir)
+        if result is None:
+            print("swarph usage sync: no rate_limits event in any "
+                  f"rollout under {sessions}; wrote nothing.")
+        else:
+            windows = ", ".join(
+                f"{name} {entry['used_percentage']:.1f}%"
+                for name, entry in sorted(result["windows"].items()))
+            print(f"swarph usage sync: wrote {result['path']} ({windows}).")
+        opencode_path = opencode_usage_path(args.opencode_file)
+        opencode = write_opencode_json(usage_file=opencode_path,
+                                       usage_dir=usage_dir)
+        if opencode is None:
+            print("swarph usage sync: no mappable opencode usage in "
+                  f"{opencode_path}; wrote nothing for opencode.")
+        else:
+            windows = ", ".join(
+                f"{name} {entry['used_percentage']:.1f}%"
+                for name, entry in sorted(opencode["windows"].items()))
+            print(f"swarph usage sync: wrote {opencode['path']} ({windows}).")
+    return _run_roster_push(args, usage_dir, dry_run=args.dry_run)
+
+
+def _peer_path_segment(peer: str) -> str:
+    """URL-quote one roster path segment (card #1955 item 9).
+
+    Peer names are normally kebab-case, but the write path must not break
+    or misroute on a name carrying a reserved character: quote everything
+    (safe="") so the peer stays a single path segment.
+    """
+    return urllib.parse.quote(peer, safe="")
+
+
+def _run_roster_push(args, usage_dir, *, dry_run) -> int:
+    """Card #1955: push each fresh pool's headline to its cells' roster rows.
+
+    Exactly ONE PUT /roster/{peer} per peer across all pools (a peer in
+    several pools gets one merged write carrying every mapped fresh
+    window from all its pools — see usage_roster.plan_roster_writes for
+    the headline and tie-break), peer mapping from
+    each pool's own cells list only (never guessed, never from provider
+    names), written as the ONE quota-writer service identity (quota fields
+    only). The peer path segment is URL-quoted. Stale/missing/malformed
+    pools get zero writes and one skip line; other pools still sync.
+    Fail-open for a box with no push configured (no token or no gateway):
+    one skip line, exit 0, so the 4h file-sync cron never breaks. PUT
+    failures are loud (exit 1). --dry-run plans locally and performs ZERO
+    HTTP writes (no GET, no PUT — and no token needed).
+    """
+    try:
+        pool_map = load_pool_map(usage_dir)
+    except (OSError, ValueError) as exc:
+        print(f"swarph usage sync: pool map unreadable: {exc}", file=sys.stderr)
+        return 1
+    now = datetime.now(timezone.utc)
+    writes, skips = usage_roster.plan_roster_writes(
+        usage_dir=usage_dir, pool_map=pool_map, now=now)
+    for entry in skips:
+        print(f"swarph usage sync: pool {entry['pool']}: "
+              f"skipped ({entry['reason']}).")
+    if dry_run:
+        for item in writes:
+            print(f"swarph usage sync: dry-run: would PUT "
+                  f"/roster/{_peer_path_segment(item['peer'])} "
+                  f"{json.dumps(item['body'], sort_keys=True)}")
+        if not writes:
+            print("swarph usage sync: dry-run: no writes planned.")
+        return 0
+    try:
+        self_name = _resolve_self_name(args.self_name)
+        token = _resolve_token(self_name, args.token_file)
+    except RuntimeError as exc:
+        print(f"swarph usage sync: roster push skipped: {exc} (the push "
+              f"writes as the quota-writer service identity).",
+              file=sys.stderr)
+        return 0
+    gateway = (args.gateway or "").rstrip("/")
+    if not gateway:
+        print("swarph usage sync: roster push skipped: no gateway "
+              "(set MESH_GATEWAY_URL or pass --gateway). The push writes "
+              "as the quota-writer service identity.", file=sys.stderr)
+        return 0
+    failed = []
+    for item in writes:
+        try:
+            status, payload = _http_put_json(
+                f"{gateway}/roster/{_peer_path_segment(item['peer'])}",
+                item["body"], token)
+        except Exception as exc:  # never traceback out of the push loop
+            print(f"swarph usage sync: PUT /roster/{item['peer']}: "
+                  f"failed: {exc}", file=sys.stderr)
+            failed.append(item["peer"])
+            continue
+        if not (isinstance(status, int) and 200 <= status < 300):
+            detail = (payload.get("detail", payload)
+                      if isinstance(payload, dict) else payload)
+            print(f"swarph usage sync: PUT /roster/{item['peer']}: "
+                  f"gateway {status}: {detail}", file=sys.stderr)
+            failed.append(item["peer"])
+            continue
+        print(f"swarph usage sync: PUT /roster/{item['peer']} "
+              f"(pool {item['pool']}, "
+              f"used {item['body']['quota_used_pct']}%).")
+    if failed:
+        print("swarph usage sync: roster push failed for: "
+              f"{', '.join(failed)}", file=sys.stderr)
+        return 1
+    if writes:
+        print(f"swarph usage sync: roster push: {len(writes)} write(s).")
     else:
-        windows = ", ".join(
-            f"{name} {entry['used_percentage']:.1f}%"
-            for name, entry in sorted(opencode["windows"].items()))
-        print(f"swarph usage sync: wrote {opencode['path']} ({windows}).")
+        print("swarph usage sync: roster push: nothing fresh to push.")
     return 0
 
 
