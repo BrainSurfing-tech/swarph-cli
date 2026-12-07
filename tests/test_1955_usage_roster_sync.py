@@ -1,10 +1,16 @@
 """card #1955 — `swarph usage sync` feeds pools into the gateway roster.
 
 Fake gateway capturing PUTs, fixture usage dirs + pool maps. Fresh pools
-write every listed cell with the exact payload; stale-by-own-cadence,
+write every listed cell with the exact payload (one merged write per peer
+across pools, max headline wins, ties to the first pool); the peer path
+segment is URL-quoted; stale-by-own-cadence,
 missing, malformed, and spend-only pools write nothing (one skip line
 each) while other pools still sync; --dry-run prints the writes and
-performs none; mapping uses cells only.
+performs none; mapping uses cells only. Fresh windows with an unknown
+reset ride along with resets_at null (never dropped); expired-reset
+windows are carried too (the gateway excludes them). A future read_at is
+stale, never fresh. --dry-run says plainly it previews the EXISTING
+files. The push writes as the quota-writer service identity.
 """
 from __future__ import annotations
 
@@ -255,3 +261,231 @@ def test_dry_run_flag_registered():
     assert args.action == "sync" and args.dry_run is True
     args = usage_cmd._build_parser().parse_args(["sync"])
     assert args.dry_run is False
+
+
+# ── unknown / expired resets ride the sync path ────────────────────────
+
+def test_fresh_window_with_unknown_reset_reaches_roster(tmp_path):
+    """A fresh 99% window with no reset is never dropped: it reaches the
+    roster plan with resets_at null and becomes the headline."""
+    from swarph_cli.usage import load_pool_map
+    now = datetime.now(timezone.utc)
+    state_root = _fixture(tmp_path, pools=[
+        _pool("Myst", cells=["cell-m"], files=["m.json"]),
+    ], files={"m.json": {
+        "read_at": _iso(now - timedelta(minutes=5)),
+        "windows": {"w": (99.0, None)}}})
+    usage_dir = state_root / "usage"
+    pool_map = load_pool_map(usage_dir)
+    writes, skips = usage_roster.plan_roster_writes(
+        usage_dir=usage_dir, pool_map=pool_map, now=now)
+    assert skips == []
+    assert [w["peer"] for w in writes] == ["cell-m"]
+    body = writes[0]["body"]
+    assert body["quota_used_pct"] == 99.0
+    assert body["quota_windows"] == [{
+        "used_pct": 99.0, "resets_at": None, "as_of": body["quota_as_of"],
+        "stale_after_hours": 6.0}]
+
+
+def test_expired_reset_window_carried_gateway_excludes(tmp_path):
+    """Policy: an expired-reset window is CARRIED in the plan (the gateway
+    excludes expired resets itself when it reads the number)."""
+    from swarph_cli.usage import load_pool_map
+    now = datetime.now(timezone.utc)
+    state_root = _fixture(tmp_path, pools=[
+        _pool("Old", cells=["cell-o"], files=["o.json"]),
+    ], files={"o.json": {
+        "read_at": _iso(now - timedelta(minutes=5)),
+        "windows": {"w": (99.0, _iso(now - timedelta(hours=1)))}}})
+    usage_dir = state_root / "usage"
+    pool_map = load_pool_map(usage_dir)
+    writes, skips = usage_roster.plan_roster_writes(
+        usage_dir=usage_dir, pool_map=pool_map, now=now)
+    assert skips == []
+    assert writes[0]["body"]["quota_used_pct"] == 99.0
+    from swarph_cli.usage import parse_time
+    carried = parse_time(writes[0]["body"]["quota_windows"][0]["resets_at"])
+    assert carried is not None
+    assert abs((carried - (now - timedelta(hours=1))).total_seconds()) < 60
+
+
+# ── negative age is stale ──────────────────────────────────────────────
+
+def test_future_read_at_is_stale_never_fresh(tmp_path):
+    """A read_at in the future (negative age) is skew, not current data:
+    the row is stale and the pool is skipped, not pushed."""
+    from swarph_cli.usage import collect_rows, load_pool_map
+    now = datetime.now(timezone.utc)
+    state_root = _fixture(tmp_path, pools=[
+        _pool("Fut", cells=["cell-f"], files=["f.json"]),
+    ], files={"f.json": {
+        "read_at": _iso(now + timedelta(hours=1)),
+        "windows": {"w": (10.0, _iso(now + timedelta(days=7)))}}})
+    usage_dir = state_root / "usage"
+    pool_map = load_pool_map(usage_dir)
+    rows = collect_rows(usage_dir=usage_dir, pool_map=pool_map, now=now,
+                       snapshot={"readings": {}})
+    fut = [r for r in rows if r["pool"] == "Fut"]
+    assert len(fut) == 1
+    assert fut[0]["age_h"] < 0
+    assert fut[0]["stale"] is True
+    assert fut[0]["status"] == "stale"
+    writes, skips = usage_roster.plan_roster_writes(
+        usage_dir=usage_dir, pool_map=pool_map, now=now)
+    assert writes == []
+    assert len(skips) == 1 and "stale" in skips[0]["reason"]
+
+
+# ── dry-run parity wording ─────────────────────────────────────────────
+
+def test_dry_run_help_states_existing_preview():
+    text = usage_cmd._build_parser().format_help()
+    assert "EXISTING" in text
+    assert "refreshes" in text
+    assert "ZERO writes" in text
+
+
+def test_dry_run_output_states_existing_preview(tmp_path, capsys):
+    state_root, _pools = _standard(tmp_path)
+    rc = usage_cmd.run_usage(["sync", "--state-root", str(state_root),
+                              "--dry-run"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "EXISTING" in out
+    assert "may differ" in out
+
+
+# ── one service identity: quota-writer ─────────────────────────────────
+
+def test_sync_help_and_skip_name_quota_writer(tmp_path, capsys):
+    assert "quota-writer" in usage_cmd._build_parser().format_help()
+    state_root, _pools = _standard(tmp_path)
+    rc = usage_cmd.run_usage(["sync", "--state-root", str(state_root)])
+    assert rc == 0
+    assert "quota-writer" in capsys.readouterr().err
+
+
+# ── one write per peer across pools ─────────────────────────────────────
+
+def _two_pool_shared_peer(tmp_path, *, hi=90.0, lo=40.0):
+    now = datetime.now(timezone.utc)
+    future = _iso(now + timedelta(days=7))
+    pools = [
+        _pool("Hi", cells=["shared", "hi-only"], files=["hi.json"]),
+        _pool("Lo", cells=["shared", "lo-only"], files=["lo.json"]),
+    ]
+    state_root = _fixture(tmp_path, pools=pools, files={
+        "hi.json": {
+            "read_at": _iso(now - timedelta(minutes=5)),
+            "windows": {"w": (hi, future)}},
+        "lo.json": {
+            "read_at": _iso(now - timedelta(minutes=5)),
+            "windows": {"w": (lo, future)}},
+    })
+    return state_root
+
+
+def test_peer_in_two_pools_yields_single_max_write(tmp_path):
+    """A peer listed in several pools gets ONE roster write carrying the
+    max across its pools — never sequential overwrites."""
+    from swarph_cli.usage import load_pool_map
+    state_root = _two_pool_shared_peer(tmp_path)
+    usage_dir = state_root / "usage"
+    pool_map = load_pool_map(usage_dir)
+    writes, skips = usage_roster.plan_roster_writes(
+        usage_dir=usage_dir, pool_map=pool_map,
+        now=datetime.now(timezone.utc))
+    assert skips == []
+    by_peer = {w["peer"]: w for w in writes}
+    assert set(by_peer) == {"shared", "hi-only", "lo-only"}
+    merged = by_peer["shared"]
+    assert merged["body"]["quota_used_pct"] == 90.0
+    assert merged["pool"] == "Hi"
+    # The winning pool's payload composes the whole body.
+    assert by_peer["hi-only"]["body"] == merged["body"]
+    assert by_peer["lo-only"]["body"]["quota_used_pct"] == 40.0
+
+
+def test_merge_tie_prefers_first_pool_in_map_order(tmp_path):
+    """Equal headlines: the first pool in pool-map order wins (stated
+    tie-break, deterministic — never iteration order)."""
+    from swarph_cli.usage import load_pool_map
+    state_root = _two_pool_shared_peer(tmp_path, hi=50.0, lo=50.0)
+    usage_dir = state_root / "usage"
+    pool_map = load_pool_map(usage_dir)
+    writes, _skips = usage_roster.plan_roster_writes(
+        usage_dir=usage_dir, pool_map=pool_map,
+        now=datetime.now(timezone.utc))
+    by_peer = {w["peer"]: w for w in writes}
+    assert by_peer["shared"]["pool"] == "Hi"
+    assert by_peer["shared"]["body"]["quota_used_pct"] == 50.0
+
+
+def test_dry_run_prints_single_merged_write_per_peer(tmp_path, capsys):
+    """Dry-run prints the same single merged write per peer."""
+    state_root = _two_pool_shared_peer(tmp_path)
+    rc = usage_cmd.run_usage(["sync", "--state-root", str(state_root),
+                              "--dry-run"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert out.count("would PUT /roster/shared ") == 1
+    assert '"quota_used_pct": 90.0' in out
+
+
+def test_sync_pushes_single_merged_put_per_peer(tmp_path, monkeypatch):
+    """The real push also performs exactly one PUT per peer."""
+    state_root = _two_pool_shared_peer(tmp_path)
+    puts: list = []
+    rc = _run_sync(state_root, monkeypatch, puts)
+    assert rc == 0
+    urls = [u for u, _b, _t in puts]
+    assert sorted(urls) == [
+        "http://gw:8788/roster/hi-only",
+        "http://gw:8788/roster/lo-only",
+        "http://gw:8788/roster/shared",
+    ]
+    shared = [b for u, b, _t in puts if u.endswith("/roster/shared")]
+    assert len(shared) == 1 and shared[0]["quota_used_pct"] == 90.0
+
+
+# ── URL-quoted peer segment ─────────────────────────────────────────────
+
+def test_roster_push_url_quotes_peer_segment(tmp_path, monkeypatch):
+    """A peer name needing quoting stays one path segment on the wire."""
+    assert usage_cmd._peer_path_segment("cell a/b") == "cell%20a%2Fb"
+    assert usage_cmd._peer_path_segment("cell-a") == "cell-a"
+    now = datetime.now(timezone.utc)
+    future = _iso(now + timedelta(days=7))
+    state_root = _fixture(tmp_path, pools=[
+        _pool("Q", cells=["cell a/b"], files=["q.json"]),
+    ], files={"q.json": {
+        "read_at": _iso(now - timedelta(minutes=5)),
+        "windows": {"w": (10.0, future)}}})
+    puts: list = []
+    rc = _run_sync(state_root, monkeypatch, puts)
+    assert rc == 0
+    assert [u for u, _b, _t in puts] == [
+        "http://gw:8788/roster/cell%20a%2Fb"]
+
+
+# ── honest skip reasons ─────────────────────────────────────────────────
+
+def test_future_read_skip_names_clock_skew(tmp_path):
+    """A future-dated pool's single skip line names the clock skew, not a
+    cadence comparison against a negative age."""
+    from swarph_cli.usage import load_pool_map
+    now = datetime.now(timezone.utc)
+    state_root = _fixture(tmp_path, pools=[
+        _pool("Fut", cells=["cell-f"], files=["f.json"]),
+    ], files={"f.json": {
+        "read_at": _iso(now + timedelta(hours=1)),
+        "windows": {"w": (10.0, _iso(now + timedelta(days=7)))}}})
+    usage_dir = state_root / "usage"
+    pool_map = load_pool_map(usage_dir)
+    writes, skips = usage_roster.plan_roster_writes(
+        usage_dir=usage_dir, pool_map=pool_map, now=now)
+    assert writes == []
+    assert len(skips) == 1
+    assert "future" in skips[0]["reason"]
+    assert "stale by own cadence" not in skips[0]["reason"]
