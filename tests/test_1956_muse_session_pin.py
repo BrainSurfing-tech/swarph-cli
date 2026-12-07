@@ -23,6 +23,7 @@ The contract tested here:
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import types
 import uuid
@@ -297,6 +298,11 @@ def _assert_clean_pinned_refusal(capsys, cell_yaml_path):
     return captured
 
 
+@pytest.mark.skipif(
+    os.name != "posix",
+    reason="POSIX mode-bit traverse test; synthetic-EACCES twin covers "
+    "other platforms",
+)
 def test_pinned_eacces_parent_dir_is_refused_without_traceback(
     tmp_path, monkeypatch, capsys, isolated_xdg
 ):
@@ -305,11 +311,10 @@ def test_pinned_eacces_parent_dir_is_refused_without_traceback(
     No stat/open inside that directory can succeed for a non-root uid, so
     the old ``is_file()`` pre-check raised PermissionError straight out of
     ``_muse_session_exists`` — a traceback instead of the refusal. Skipped
-    for root, where permission bits do not apply (the monkeypatched test
-    below proves the escape is gone on every platform regardless of uid).
+    on non-POSIX platforms (os.geteuid does not exist there; the
+    monkeypatched test below proves the escape is gone on every platform
+    regardless of uid) and for root, where permission bits do not apply.
     """
-    import os
-
     if os.geteuid() == 0:
         pytest.skip("root bypasses permission bits; EACCES cannot trigger")
     _ = isolated_xdg
