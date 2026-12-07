@@ -799,12 +799,16 @@ def _muse_has_session_for(cwd: Path) -> bool:
     wrong costs continuity; getting it wrong in the other direction costs a hung
     pane that looks alive. Losing a resume is recoverable; a stalled cell is the
     deafness class this fleet keeps paying for.
+
+    There is deliberately NO ``is_file()`` pre-check: the guarded
+    ``mode=ro`` open below is the single probe, and a missing index fails
+    there into the same ``False``. A pre-check stat can itself raise
+    (``PermissionError`` from an untraversable parent directory), which
+    would escape as a traceback instead of resolving toward "no session".
     """
-    db = Path(os.path.expanduser(_MUSE_SESSION_INDEX))
-    if not db.is_file():
-        return False
     try:
         import sqlite3
+        db = Path(os.path.expanduser(_MUSE_SESSION_INDEX))
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
         try:
             row = con.execute(
@@ -835,12 +839,17 @@ def _muse_session_exists(session_id: str) -> bool:
     conversation and a fresh start would silently drop the pin, and both
     look like a working spawn. Cannot-evaluate must resolve toward the
     loud failure, not the recoverable one.
+
+    There is deliberately NO ``is_file()`` pre-check: the guarded
+    ``mode=ro`` open below is the single probe, and a missing index fails
+    there into the same ``False`` (and therefore the same refusal). A
+    pre-check stat can itself raise (``PermissionError`` from an
+    untraversable parent directory), which would escape as a traceback
+    instead of the designed one-line refusal.
     """
-    db = Path(os.path.expanduser(_MUSE_SESSION_INDEX))
-    if not db.is_file():
-        return False
     try:
         import sqlite3
+        db = Path(os.path.expanduser(_MUSE_SESSION_INDEX))
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
         try:
             row = con.execute(

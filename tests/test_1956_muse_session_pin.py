@@ -276,6 +276,120 @@ def test_run_spawn_dry_run_with_a_known_pin_succeeds(
     assert "--last" not in captured.err
 
 
+# --- 6. EACCES hardening (build #8400) ----------------------------------------
+
+def _assert_clean_pinned_refusal(capsys, cell_yaml_path):
+    """Shared pins for the EACCES refusal surface (both simulations below).
+
+    Returns the captured stderr. Asserts: rc is checked by callers; here the
+    refusal is ONE line (``swarph spawn: ...``), names the pin, never falls
+    back to ``--last``, and carries no traceback.
+    """
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert "Traceback" not in captured.out
+    refusal = [l for l in captured.err.splitlines() if "swarph spawn:" in l]
+    assert len(refusal) == 1
+    assert "not found in" in refusal[0]
+    assert PIN in refusal[0]
+    assert "--last" not in captured.err
+    assert "--last" not in captured.out
+    return captured
+
+
+def test_pinned_eacces_parent_dir_is_refused_without_traceback(
+    tmp_path, monkeypatch, capsys, isolated_xdg
+):
+    """REAL traverse-permission failure: the index lives under a 0o000 dir.
+
+    No stat/open inside that directory can succeed for a non-root uid, so
+    the old ``is_file()`` pre-check raised PermissionError straight out of
+    ``_muse_session_exists`` — a traceback instead of the refusal. Skipped
+    for root, where permission bits do not apply (the monkeypatched test
+    below proves the escape is gone on every platform regardless of uid).
+    """
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses permission bits; EACCES cannot trigger")
+    _ = isolated_xdg
+    locked = tmp_path / "no-traverse"
+    locked.mkdir(mode=0o000)
+    try:
+        monkeypatch.setattr(
+            spawn, "_MUSE_SESSION_INDEX", str(locked / "session-index.db")
+        )
+        membrane = spawn.MEMBRANES["muse"]
+
+        def _no_launch(*args, **kwargs):  # pragma: no cover - tripwire
+            raise AssertionError("refusal must return before launch")
+
+        monkeypatch.setattr(membrane, "launch", _no_launch)
+        cell_yaml = _muse_cell_yaml(tmp_path, session_id=PIN)
+        rc = run_spawn([str(cell_yaml)])
+    finally:
+        locked.chmod(0o700)
+    assert rc == 1
+    _assert_clean_pinned_refusal(capsys, cell_yaml)
+    # The no-pin direction under the same EACCES still fails toward fresh.
+    assert spawn._muse_has_session_for(tmp_path) is False
+
+
+def test_pinned_connect_eacces_is_refused_without_traceback(
+    tmp_path, monkeypatch, capsys, isolated_xdg
+):
+    """SYNTHETIC EACCES: the stat AND the sqlite open raise PermissionError.
+
+    Platform-independent twin of the 0o000-directory test above (which
+    root skips): proves no PermissionError escapes from EITHER helper,
+    pinned or not, and that the pinned run_spawn surface still refuses
+    cleanly with rc 1, no traceback, no ``--last`` fallback, no launch.
+    Against the pre-fix code this test fails with the raw PermissionError
+    escaping (the stat patch hits the unguarded ``is_file()`` pre-check).
+    """
+    _ = isolated_xdg
+    idx = _index(tmp_path, [PIN])  # built BEFORE the FS starts failing
+    monkeypatch.setattr(spawn, "_MUSE_SESSION_INDEX", str(idx))
+    # The stat half of the simulation: an untraversable parent makes even
+    # the existence probe raise EACCES on platforms where pathlib does not
+    # swallow it. The old ``is_file()`` pre-check sat OUTSIDE the try block,
+    # so this exact raise escaped as a traceback; the fixed code never
+    # stats, so the patch is inert there by construction.
+    real_is_file = Path.is_file
+
+    def _eacces_stat(self):
+        if str(self) == str(idx):
+            raise PermissionError(13, "Permission denied")
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", _eacces_stat)
+    # The open half: the guarded ``mode=ro`` open meets the same EACCES.
+    real_connect = sqlite3.connect
+
+    def _eacces_on_index(*args, **kwargs):
+        if args and str(idx) in str(args[0]):
+            raise PermissionError(13, "Permission denied")
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", _eacces_on_index)
+    # Both helpers fail closed instead of raising.
+    assert spawn._muse_session_exists(PIN) is False
+    assert spawn._muse_has_session_for(tmp_path) is False
+    # Pinned argv construction refuses (no PermissionError escapes).
+    with pytest.raises(CellError, match="not found in"):
+        _build_muse_argv(_cell(tmp_path, PIN), False, [])
+    # End to end: rc 1, one-line refusal, no traceback, no launch.
+    membrane = spawn.MEMBRANES["muse"]
+
+    def _no_launch(*args, **kwargs):  # pragma: no cover - tripwire
+        raise AssertionError("refusal must return before launch")
+
+    monkeypatch.setattr(membrane, "launch", _no_launch)
+    cell_yaml = _muse_cell_yaml(tmp_path, session_id=PIN)
+    assert run_spawn([str(cell_yaml)]) == 1
+    _assert_clean_pinned_refusal(capsys, cell_yaml)
+
+
 @pytest.fixture
 def isolated_xdg(tmp_path, monkeypatch):
     config_root = tmp_path / "config"
