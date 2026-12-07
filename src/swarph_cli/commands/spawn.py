@@ -799,12 +799,16 @@ def _muse_has_session_for(cwd: Path) -> bool:
     wrong costs continuity; getting it wrong in the other direction costs a hung
     pane that looks alive. Losing a resume is recoverable; a stalled cell is the
     deafness class this fleet keeps paying for.
+
+    There is deliberately NO ``is_file()`` pre-check: the guarded
+    ``mode=ro`` open below is the single probe, and a missing index fails
+    there into the same ``False``. A pre-check stat can itself raise
+    (``PermissionError`` from an untraversable parent directory), which
+    would escape as a traceback instead of resolving toward "no session".
     """
-    db = Path(os.path.expanduser(_MUSE_SESSION_INDEX))
-    if not db.is_file():
-        return False
     try:
         import sqlite3
+        db = Path(os.path.expanduser(_MUSE_SESSION_INDEX))
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
         try:
             row = con.execute(
@@ -818,6 +822,47 @@ def _muse_has_session_for(cwd: Path) -> bool:
         # sqlite3 raises a family of errors (locked, corrupt, missing table).
         # None of them mean "resume is safe", and all of them mean the same
         # thing to the caller.
+        return False
+
+
+def _muse_session_exists(session_id: str) -> bool:
+    """Is this UUID present in muse's own session index?
+
+    The pinned counterpart to :func:`_muse_has_session_for`: that one asks
+    "any session for THIS WORKSPACE" (drives ``--last`` vs fresh); this one
+    asks "THIS EXACT UUID" (drives pinned-``resume <uuid>`` vs REFUSE).
+
+    Same read-only discipline (``mode=ro`` URI, never written) and same
+    failure direction reasoning — except the direction FLIPS. Here a
+    missing, locked, or schema-changed index yields False, and the caller
+    REFUSES rather than falling back: ``--last`` would resume the wrong
+    conversation and a fresh start would silently drop the pin, and both
+    look like a working spawn. Cannot-evaluate must resolve toward the
+    loud failure, not the recoverable one.
+
+    There is deliberately NO ``is_file()`` pre-check: the guarded
+    ``mode=ro`` open below is the single probe, and a missing index fails
+    there into the same ``False`` (and therefore the same refusal). A
+    pre-check stat can itself raise (``PermissionError`` from an
+    untraversable parent directory), which would escape as a traceback
+    instead of the designed one-line refusal.
+    """
+    try:
+        import sqlite3
+        db = Path(os.path.expanduser(_MUSE_SESSION_INDEX))
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
+        try:
+            row = con.execute(
+                "SELECT 1 FROM sessions WHERE session_id = ? LIMIT 1",
+                (session_id,),
+            ).fetchone()
+        finally:
+            con.close()
+        return row is not None
+    except Exception:
+        # sqlite3 raises a family of errors (locked, corrupt, missing table).
+        # None of them mean "the pinned session is safe to resume", and all
+        # of them mean the same thing to the caller: refuse.
         return False
 
 
@@ -847,6 +892,27 @@ def _build_muse_argv(cell: Cell, no_starter: bool, passthrough: list[str]) -> li
     ``--yolo``. When the sandbox works, delete the flag and the test that
     pins it; do not "complete the pattern" by weakening approval to match.
     """
+    pinned = getattr(cell, "session_id", None)
+    if pinned:
+        # >>> CELL.YAML-PINNED UUID (card #1956). <<< Replaces ONLY "--last"
+        # with the pinned uuid: every other argument, root option, and the
+        # approval posture stays exactly as the --last resume path. The pin
+        # must exist in muse's OWN index first — a missing or unreadable
+        # index is indistinguishable from "no such session", so both REFUSE
+        # (CellError, surfaced by run_spawn as a spawn refusal). NEVER fall
+        # back to --last or a fresh session here: either would silently run
+        # the wrong conversation while looking like a working pinned resume.
+        if not _muse_session_exists(pinned):
+            raise CellError(
+                f"cell.yaml: pinned session_id {pinned!r} was not found in "
+                f"the muse session index ({_MUSE_SESSION_INDEX}) — the "
+                "index is missing, unreadable, or holds no such session. "
+                "Refusing to resume a different session or start a fresh "
+                "one: fix the pinned UUID, or remove session_id from "
+                "cell.yaml for discovery-based resume."
+            )
+        return ["muse", "--disable-sandbox", "resume", pinned, *passthrough]
+
     if _muse_has_session_for(cell.cwd):
         # >>> RESUME HAS NO PROMPT SLOT, AND THAT IS A REAL LIMITATION, NOT AN
         # OVERSIGHT. <<< `muse resume` accepts only --last / <uuid>; there is
@@ -3289,9 +3355,14 @@ class MuseMembrane(ClaudeMembrane):
         passthrough: list[str],
         effective_role: Optional[str],
     ) -> list[str]:
-        # session_id is accepted and IGNORED: muse cannot pin one at creation.
-        # Silently ignoring a caller-supplied id would be worse than not taking
-        # it, so the reason is stated here rather than implied by absence.
+        # session_id is the claude-style sidecar value from
+        # load_or_create_session_id (a minted UUID when cell.yaml pins
+        # nothing) — muse must NOT consume it as a resume target, since muse
+        # resolves resume against its OWN session index. The ONLY pin muse
+        # honours is cell.session_id, read directly by _build_muse_argv
+        # (card #1956: verified present in the muse index, else refused).
+        # When cell.session_id is unset the sidecar UUID stays what it
+        # always was for muse: flow-through for --print-id / lineage only.
         return _build_muse_argv(cell, no_starter, passthrough)
 
     def resolve_binary(self) -> Optional[str]:
