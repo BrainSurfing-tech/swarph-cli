@@ -257,8 +257,9 @@ def _run_roster_push(args, usage_dir, *, dry_run) -> int:
     """Card #1955: push each fresh pool's headline to its cells' roster rows.
 
     Exactly ONE PUT /roster/{peer} per peer across all pools (a peer in
-    several pools gets the max-headline pool's merged payload — see
-    usage_roster.plan_roster_writes for the tie-break), peer mapping from
+    several pools gets one merged write carrying every mapped fresh
+    window from all its pools — see usage_roster.plan_roster_writes for
+    the headline and tie-break), peer mapping from
     each pool's own cells list only (never guessed, never from provider
     names), written as the ONE quota-writer service identity (quota fields
     only). The peer path segment is URL-quoted. Stale/missing/malformed

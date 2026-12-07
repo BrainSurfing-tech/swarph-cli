@@ -402,8 +402,13 @@ def test_peer_in_two_pools_yields_single_max_write(tmp_path):
     merged = by_peer["shared"]
     assert merged["body"]["quota_used_pct"] == 90.0
     assert merged["pool"] == "Hi"
-    # The winning pool's payload composes the whole body.
-    assert by_peer["hi-only"]["body"] == merged["body"]
+    # The single merged write carries EVERY mapped fresh window from ALL
+    # the peer's pools (pool-map order), not just the winning pool's.
+    assert [w["used_pct"] for w in merged["body"]["quota_windows"]] == [
+        90.0, 40.0]
+    # Single-pool peers keep exactly their own pool's windows.
+    assert [w["used_pct"]
+            for w in by_peer["hi-only"]["body"]["quota_windows"]] == [90.0]
     assert by_peer["lo-only"]["body"]["quota_used_pct"] == 40.0
 
 
@@ -489,3 +494,103 @@ def test_future_read_skip_names_clock_skew(tmp_path):
     assert len(skips) == 1
     assert "future" in skips[0]["reason"]
     assert "stale by own cadence" not in skips[0]["reason"]
+
+
+# ── merged multi-pool write: every pool's windows ride one PUT ──────────
+
+def test_shared_peer_merged_write_carries_every_pool_window(tmp_path):
+    """Item 1: a peer in two pools gets ONE write carrying EVERY mapped
+    fresh window from ALL its pools — each window keeps its own pool's
+    as_of and stale_after_hours. The headline is the max across the
+    merged windows; quota_as_of is the max window's own read_at; the
+    winning pool names the write (ties: first pool in map order)."""
+    from swarph_cli.usage import load_pool_map
+    now = datetime.now(timezone.utc)
+    future = _iso(now + timedelta(days=7))
+    read_a = _iso(now - timedelta(minutes=5))
+    read_b = _iso(now - timedelta(minutes=10))
+    pools = [
+        _pool("PoolA", cells=["shared", "a-only"], files=["a.json"],
+              stale_after_hours=6),
+        _pool("PoolB", cells=["shared", "b-only"], files=["b.json"],
+              stale_after_hours=12),
+    ]
+    state_root = _fixture(tmp_path, pools=pools, files={
+        "a.json": {"read_at": read_a, "windows": {"w": (90.0, future)}},
+        "b.json": {"read_at": read_b,
+                   "windows": {"v": (40.0, future), "w": (97.0, future)}},
+    })
+    usage_dir = state_root / "usage"
+    pool_map = load_pool_map(usage_dir)
+    writes, skips = usage_roster.plan_roster_writes(
+        usage_dir=usage_dir, pool_map=pool_map, now=now)
+    assert skips == []
+    by_peer = {w["peer"]: w for w in writes}
+    assert set(by_peer) == {"shared", "a-only", "b-only"}
+    merged = by_peer["shared"]
+    assert merged["pool"] == "PoolB"
+    body = merged["body"]
+    assert body["quota_used_pct"] == 97.0
+    from swarph_cli.usage import parse_time
+    as_ofs = [w["as_of"] for w in body["quota_windows"]]
+    # Each window keeps its own pool's read_at (normalised by collect_rows):
+    # PoolA's window differs from PoolB's, and both parse back to the inputs.
+    assert as_ofs[0] != as_ofs[1]
+    assert abs((parse_time(as_ofs[0]) - parse_time(read_a)).total_seconds()) < 60
+    assert abs((parse_time(as_ofs[1]) - parse_time(read_b)).total_seconds()) < 60
+    # quota_as_of is the max window's own read_at.
+    assert body["quota_as_of"] == as_ofs[2]
+    assert [(w["used_pct"], w["stale_after_hours"])
+            for w in body["quota_windows"]] == [
+        (90.0, 6.0),
+        (40.0, 12.0),
+        (97.0, 12.0),
+    ]
+    # Single-pool peers keep exactly their own pool's windows.
+    assert [(w["used_pct"], w["stale_after_hours"])
+            for w in by_peer["a-only"]["body"]["quota_windows"]] == [
+        (90.0, 6.0)]
+    assert by_peer["b-only"]["body"]["quota_used_pct"] == 97.0
+
+
+def test_shared_peer_expired_max_still_carries_current_window(tmp_path):
+    """Item 1's motivating case: pool A's headline 99 window is
+    expired-reset while pool B's 97 is current — the single merged write
+    carries BOTH pools' windows (the gateway excludes the expired one
+    itself), so the brake still sees the live 97."""
+    from swarph_cli.usage import load_pool_map
+    now = datetime.now(timezone.utc)
+    expired = _iso(now - timedelta(hours=1))
+    future = _iso(now + timedelta(days=7))
+    read_a = _iso(now - timedelta(minutes=5))
+    read_b = _iso(now - timedelta(minutes=10))
+    pools = [
+        _pool("ExpA", cells=["shared"], files=["a.json"],
+              stale_after_hours=6),
+        _pool("CurB", cells=["shared"], files=["b.json"],
+              stale_after_hours=6),
+    ]
+    state_root = _fixture(tmp_path, pools=pools, files={
+        "a.json": {"read_at": read_a, "windows": {"old": (99.0, expired)}},
+        "b.json": {"read_at": read_b, "windows": {"cur": (97.0, future)}},
+    })
+    usage_dir = state_root / "usage"
+    pool_map = load_pool_map(usage_dir)
+    writes, skips = usage_roster.plan_roster_writes(
+        usage_dir=usage_dir, pool_map=pool_map, now=now)
+    assert skips == []
+    assert len(writes) == 1
+    body = writes[0]["body"]
+    assert writes[0]["peer"] == "shared"
+    from swarph_cli.usage import parse_time
+    # Both pools' windows ride the one PUT, in pool-map order.
+    assert [w["used_pct"] for w in body["quota_windows"]] == [99.0, 97.0]
+    assert abs((parse_time(body["quota_windows"][0]["resets_at"])
+                - parse_time(expired)).total_seconds()) < 60
+    assert abs((parse_time(body["quota_windows"][1]["resets_at"])
+                - parse_time(future)).total_seconds()) < 60
+    # Headline is the max across the carried windows, as_of its read_at.
+    assert body["quota_used_pct"] == 99.0
+    assert body["quota_as_of"] == body["quota_windows"][0]["as_of"]
+    assert abs((parse_time(body["quota_as_of"])
+                - parse_time(read_a)).total_seconds()) < 60

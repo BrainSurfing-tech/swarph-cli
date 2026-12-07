@@ -4,24 +4,23 @@ Planning half of ``swarph usage sync``'s pool-to-roster push (the command
 layer in ``commands/usage.py`` performs the PUTs). For each pool with a
 usable reading FRESH by its own ``stale_after_hours`` at sync time, plan
 one roster PUT per cell — merged to exactly ONE write per peer across
-all pools (a peer in several pools gets the max-headline pool's payload;
-ties go to the first pool in pool-map order)::
+all pools (a peer in several pools gets ONE write carrying EVERY mapped
+fresh window from ALL its pools; ties go to the first pool in
+pool-map order)::
 
     PUT {gateway}/roster/{peer}
-    {"quota_used_pct": <pool headline>,
-     "quota_as_of": <the reading's read_at>,
+    {"quota_used_pct": <max over the merged windows>,
+     "quota_as_of": <the max window's read_at>,
      "quota_windows": [{"used_pct", "resets_at", "as_of", "stale_after_hours"}]}
 
 Headline: the pool table shows one row per pool+window, so the single
 scalar the roster needs is the tightest window — the MAXIMUM used_pct
-across the pool's fresh percentage windows (the binding constraint, the
-same window the gateway's runway rank treats as tightest).
-
-``quota_as_of`` is the headline window's own ``read_at``; every window
-entry carries its own ``read_at`` as ``as_of`` (identical in the normal
-one-file-per-pool case) plus the pool's resolved ``stale_after_hours``
-cadence, which the gateway enforces with its 48h cap. A fresh window
-with an unknown reset is carried with ``resets_at`` null (never dropped):
+across ALL the peer's pools' fresh percentage windows (the binding
+constraint, the same window the gateway's runway rank treats as
+tightest). Every carried window keeps its OWN pool's ``read_at`` as
+``as_of`` and its own pool's resolved ``stale_after_hours`` cadence,
+which the gateway enforces with its 48h cap. A fresh window with an
+unknown reset is carried with ``resets_at`` null (never dropped):
 the gateway counts it as known usage. A fresh window whose reset already
 passed is carried too — the gateway excludes expired resets itself.
 
@@ -71,13 +70,15 @@ def plan_roster_writes(*, usage_dir, pool_map, now) -> tuple:
 
     ``writes`` is [{peer, pool, body}] with body the exact PUT payload —
     exactly ONE write per peer across all pools: a peer listed in several
-    pools gets the single merged write carrying the max across its pools
-    (headline/quota_as_of/quota_windows composed from the winning pool's
-    payload, the pool whose headline is the max; ties go to the first
-    pool in pool-map order). Never sequential overwrites where the last
-    pool wins by iteration order. ``skips`` is [{pool, reason}], one entry
-    per pool that yields nothing. Pure: no network, no token, no clock
-    reads (``now`` is passed in).
+    pools gets the single merged write carrying EVERY mapped fresh window
+    from ALL its pools (each window keeps its own pool's read_at as
+    ``as_of`` and its own pool's ``stale_after_hours``); the headline is
+    the max used_pct across those merged windows and ``quota_as_of`` is
+    the max window's own read_at (first pool in pool-map order wins ties,
+    here and for the ``pool`` name). Never sequential overwrites where
+    the last pool wins by iteration order. ``skips`` is [{pool, reason}],
+    one entry per pool that yields nothing. Pure: no network, no token,
+    no clock reads (``now`` is passed in).
     """
     usage_dir = Path(usage_dir)
     rows = collect_rows(usage_dir=usage_dir, pool_map=pool_map, now=now,
@@ -100,19 +101,13 @@ def plan_roster_writes(*, usage_dir, pool_map, now) -> tuple:
                  and _finite_pct(r.get("used_pct"))
                  and r.get("read_at")]
         if fresh:
-            headline = max(fresh, key=lambda r: float(r["used_pct"]))
             windows = [{
                 "used_pct": float(r["used_pct"]),
                 "resets_at": r["resets_at"],
                 "as_of": r["read_at"],
                 "stale_after_hours": float(r.get("stale_after_hours")),
             } for r in sorted(fresh, key=lambda r: str(r.get("window")))]
-            body = {
-                "quota_used_pct": float(headline["used_pct"]),
-                "quota_as_of": headline["read_at"],
-                "quota_windows": windows,
-            }
-            planned.append((name, cells, body))
+            planned.append((name, cells, windows))
             continue
         # No fresh percentage window: name exactly why, then move on —
         # other pools still sync.
@@ -145,16 +140,35 @@ def plan_roster_writes(*, usage_dir, pool_map, now) -> tuple:
             skips.append({"pool": name, "reason": "malformed JSON in pool file"})
         else:
             skips.append({"pool": name, "reason": "missing pool file"})
-    # One merged write per peer: the winning pool is the max headline,
+    # One merged write per peer: EVERY mapped fresh window from ALL the
+    # peer's pools rides the single PUT (pool-map order, window-name order
+    # within a pool); the headline is the max across them, quota_as_of is
+    # the max window's own read_at. The winning pool names the write;
     # ties keep the first pool in pool-map order (strict > to replace).
     # Dicts preserve first-seen insertion order, so output order is the
     # peer's first appearance across pools in map order.
     per_peer: dict = {}
-    for name, cells, body in planned:
+    for name, cells, windows in planned:
         for peer in cells:
-            current = per_peer.get(peer)
-            if current is None or (
-                    body["quota_used_pct"]
-                    > current["body"]["quota_used_pct"]):
-                per_peer[peer] = {"peer": peer, "pool": name, "body": body}
-    return list(per_peer.values()), skips
+            entry = per_peer.get(peer)
+            if entry is None:
+                entry = per_peer[peer] = {"peer": peer, "windows": []}
+            for window in windows:
+                entry["windows"].append((name, window))
+    writes = []
+    for peer, entry in per_peer.items():
+        merged = entry["windows"]
+        win_name, headline = merged[0]
+        for name, window in merged[1:]:
+            if window["used_pct"] > headline["used_pct"]:
+                win_name, headline = name, window
+        writes.append({
+            "peer": peer,
+            "pool": win_name,
+            "body": {
+                "quota_used_pct": float(headline["used_pct"]),
+                "quota_as_of": headline["as_of"],
+                "quota_windows": [window for _name, window in merged],
+            },
+        })
+    return writes, skips
