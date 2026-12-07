@@ -11,6 +11,7 @@ use ``cards move`` to advance).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -689,10 +690,15 @@ def _card_say_payload(from_node: str, to_node: str, kind: str, content: str,
     }
 
 
+class _GuardedPostUnavailable(Exception):
+    """The gateway does not support safe retries of card posts."""
+
+
 def _run_cards_say(gw: str, token: str, self_name: str, card_id: int,
                    content: str, kind: str, to_node: Optional[str], aj: bool, *,
                    opt_out: bool = False, verb: str = "say",
-                   pre_post_check: Callable[[], str | None] | None = None) -> int:
+                   pre_post_check: Callable[[], str | None] | None = None,
+                   card_snapshot=None, idempotency_key=None) -> int:
     """Post `content` onto a card's thread (shared by `say` + `dev-extract`).
 
     Factored out of the `say` block without behavior change: fetch the card,
@@ -702,7 +708,8 @@ def _run_cards_say(gw: str, token: str, self_name: str, card_id: int,
     posts through this so both verbs keep ONE recipient/redaction path.
     Its pre-post check runs only after the recipient is resolved.
     """
-    st, card = _http_get_json(f"{gw}/board/cards/{card_id}", token)
+    st, card = ((200, card_snapshot) if card_snapshot is not None else
+                _http_get_json(f"{gw}/board/cards/{card_id}", token))
     if st != 200:
         print(f"swarph board cards {verb}: cannot read card #{card_id}: "
               f"{card.get('detail', card)}", file=sys.stderr)
@@ -734,7 +741,16 @@ def _run_cards_say(gw: str, token: str, self_name: str, card_id: int,
             print(f"swarph board cards {verb}: {refusal}; nothing posted",
                   file=sys.stderr)
             return 1
-    st, d = _post_json(f"{gw}/messages", payload, token)
+    url = f"{gw}/messages"
+    if idempotency_key is not None:
+        # A distinct route feature-detects safely: old gateways may ignore
+        # unknown JSON fields on /messages and would post without a guard.
+        url = f"{gw}/board/cards/{card_id}/posts"
+        payload.update(idempotency_key=idempotency_key,
+                       expected_project_id=card["project_id"])
+    st, d = _post_json(url, payload, token)
+    if idempotency_key is not None and st in (404, 405):
+        raise _GuardedPostUnavailable
     # A 403 here carries the gateway's explanation that attaching PUBLISHES
     # to everyone who can read the card, now and in future, so it needs an
     # explicit `propose` grant. `_out` passes `detail` through whole; it does
@@ -1717,6 +1733,191 @@ def _resolve_project(gw: str, token: str, value) -> tuple[Optional[int], Optiona
     return (pid, None) if pid is not None else (None, f"unknown project slug {value!r}")
 
 
+def _run_dev_extract(args, gw, token, self_name, aj, *, snapshot=None):
+    # card #1396 (#559 phase 2). Name-token source: --symbol, else
+    # the card's own title+body; --path selects by file path.
+    # Post target: --card (via the shared `say` path) unless
+    # --print-only (print nothing-posted) or no --card (print only).
+    from swarph_cli.commands import dev_extract as _de_mod
+    card = snapshot
+    gw_unreachable = False
+    if args.card is not None and snapshot is None:
+        try:
+            st, card = _http_get_json(
+                f"{gw}/board/cards/{args.card}", token)
+        except Exception as exc:
+            st, card = 0, {"detail": str(exc)}
+        if st == 0:
+            gw_unreachable = True
+        if st != 200:
+            if not args.symbol and not args.path:
+                _why = ("gateway unreachable"
+                        if gw_unreachable else
+                        f"cannot read card #{args.card}: "
+                        f"{card.get('detail', card)}")
+                print(f"swarph board cards dev-extract: {_why}",
+                      file=sys.stderr)
+                return 1
+            card = None
+    explicit = list(args.symbol or [])
+    mined = _de_mod.extract_card_tokens(card) if card else []
+    tokens = explicit + [t for t in mined if t not in explicit]
+    paths = list(args.path or [])
+    no_tokens_note = None
+    if not tokens and not paths:
+        if card is None:
+            print("swarph board cards dev-extract: no --symbol/--path "
+                  "and no readable --card to mine tokens from",
+                  file=sys.stderr)
+            return 2
+        # card #1410: a READABLE card with no minable tokens is a
+        # normal (empty) extract, not an error — exit 0 with its own
+        # plain line. A truly UNREADABLE card keeps the error path
+        # above (exit 1, cannot read card).
+        no_tokens_note = f"card #{args.card}: no symbols to look up"
+    # card #1410: the card's board project slug resolves the same
+    # way as every other card-artifact project read (card row
+    # carries project_id; the slug lives on GET /board/projects,
+    # matched by id). Unresolvable -> None -> public only.
+    proj_slug = None
+    if card:
+        try:
+            _pst, _pdata = _http_get_json(
+                f"{gw.rstrip('/')}/board/projects", token)
+            _rows = (_pdata if isinstance(_pdata, list)
+                     else (_pdata or {}).get("projects", []))
+            if _pst and 200 <= _pst < 300:
+                proj_slug = _de_mod.card_project_slug(card, _rows)
+        except Exception:
+            proj_slug = None
+    # card #1410 rework: entitlement resolves ONCE per run — the
+    # runner's OWN direct execute grant on the card's project
+    # (GET /peers/{peer}/grants, direct row only), or public only.
+    # Anything POSTED carries public rows only, whoever runs it.
+    runner_name, runner_source = _resolve_self_with_source(
+        args.self_name)
+    entitled, _lvl, _via, _state = (False, None, None, "unavailable")
+    if card is not None and proj_slug:
+        entitled, _lvl, _via, _state = _dev_extract_entitlement(
+            gw, token, runner_name, proj_slug)
+    privacy_line = _dev_extract_privacy_line(
+        card, proj_slug, entitled, _lvl, _via, _state,
+        runner=runner_name, source=runner_source,
+        gw_unreachable=gw_unreachable)
+    posting = args.card is not None and not args.print_only
+    post_safe = posting
+    ex = _de_mod.build_extract(
+        tokens=tokens, index_path=args.index,
+        fed_report=args.fed_report, structurizr_ws=args.structurizr_ws,
+        card=card, paths=paths, project_slug=proj_slug,
+        entitled=(entitled and not post_safe))
+    bibliography = None
+    if card is not None:
+        from swarph_cli.commands import dev_bibliography as bib
+
+        def read_source(path):
+            try:
+                status, data = _http_get_json(f"{gw.rstrip('/')}{path}", token)
+            except (OSError, ValueError):
+                raise bib.Unavailable("gateway reply unreadable") from None
+            if status != 200:
+                raise bib.Unavailable(f"gateway HTTP {status}" if status
+                                      else "gateway unreachable")
+            return data
+
+        thread_url = _thread_url("", args.card, limit=bib.HISTORY_LIMIT)
+        bibliography = bib.collect(card, read_source, thread_url, post_safe=post_safe,
+                                   targets=[*explicit, *paths], automatic=snapshot is not None)
+        ex["bibliography"] = bibliography
+    if getattr(args, "json", False):
+        # card #1396: redact WITHHELD registry entries (no private
+        # paths/index times in machine-readable output). The
+        # no-tokens notice goes to stderr so stdout stays parseable —
+        # and so does the privacy line. A posting-shaped run
+        # (--card without --print-only) builds post-safe: the
+        # withheld set is count-only even in --json.
+        if no_tokens_note:
+            print(no_tokens_note, file=sys.stderr)
+        print(privacy_line, file=sys.stderr)
+        payload = _de_mod.redact_for_json(ex, post_safe=post_safe)
+        if bibliography is not None:
+            payload = bib.redact_json(payload)
+        print(json.dumps(payload, indent=2, default=str))
+        return 0
+    if posting and not (bibliography and bibliography["version"] is not None):
+        reason = (bibliography["version_unavailable"] if bibliography
+                  else "card unavailable")
+        print(f"dev-extract: cannot verify bibliography version: {reason}; "
+              "nothing posted", file=sys.stderr)
+        return 1
+    body = _de_mod.render(ex, max_lines=args.max_lines,
+                          post_safe=post_safe, citations=bibliography is not None,
+                          as_of=bibliography["as_of"] if bibliography else None)
+    if bibliography is not None:
+        body = bib.render(body, bibliography)
+    if args.print_only or args.card is None:
+        if no_tokens_note:
+            print(no_tokens_note)
+        print(privacy_line)
+        print(body, end="")
+        return 0
+
+    def check_version():
+        # Old, unkeyed headings predate the gateway's uniqueness index.
+        # New concurrent posts are arbitrated by the keyed POST, not this GET.
+        try:
+            version = bibliography["version"]
+            if "body_version" not in card:
+                bib.next_version(read_source, thread_url, expected=version)
+            elif bib.has_edition(read_source, thread_url, version):
+                raise _EditionAlreadyPosted
+        except bib.Unavailable as exc:
+            return f"cannot verify bibliography version: {exc}"
+        return None
+
+    print(privacy_line)
+    try:
+        return _run_cards_say(
+            gw, token, self_name, args.card, body, "fyi",
+            args.to_node, aj, opt_out=getattr(args, "no_redact", False),
+            verb="dev-extract", pre_post_check=check_version, card_snapshot=card,
+            idempotency_key=f"bibliography:v{bibliography['version']}")
+    except _EditionAlreadyPosted:
+        print(f"bibliography v{bibliography['version']} already posted")
+        return 0
+    except _GuardedPostUnavailable:
+        if snapshot is not None:
+            raise
+        print("dev-extract: guarded card posts unavailable; nothing posted", file=sys.stderr)
+        return 1
+
+
+class _EditionAlreadyPosted(Exception):
+    pass
+
+
+def _auto_bibliography(card, gw, token, self_name):
+    """The card is already committed. Never change its exit status or JSON stdout."""
+    reason = "could not collect or post bibliography"
+    try:
+        from swarph_cli.commands import dev_extract
+        if (type(card.get("body_version")) is not int or card["body_version"] < 1
+                or not all(k in card for k in ("id", "project_id", "title", "body", "thread_uuid"))):
+            reason = "gateway returned no versioned card snapshot"
+        else:
+            args = dev_extract.build_parser().parse_args(["--card", str(card["id"])])
+            args.to_node, args.self_name = None, self_name
+            with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+                if _run_dev_extract(args, gw, token, self_name, False, snapshot=card) == 0:
+                    return
+    except _GuardedPostUnavailable:
+        reason = "gateway does not support guarded card posts"
+    except Exception:
+        # Do not echo source text, paths, or HTTP error bodies into the card write's output.
+        pass
+    print(f"swarph board: card saved; bibliography skipped: {reason}", file=sys.stderr)
+
+
 def run_board(argv: list[str]) -> int:
     # `merge-check` is dispatched BEFORE token resolution on purpose: it reads a card
     # JSON and queries gh, and needs no gateway token. Requiring one would make the
@@ -1961,6 +2162,8 @@ def run_board(argv: list[str]) -> int:
                 self_name, pid, title, body=body, ai2=args.ai2,
                 priority=args.priority, labels=getattr(args, "labels", None),
                 due_at=args.due, opt_out=getattr(args, "no_redact", False)), token)
+            if st and 200 <= st < 300:
+                _auto_bibliography(d, gw, token, self_name)
             return _out(st, d, lambda x: f"created card #{x.get('id')} [{x.get('stage')}] (stage defaults to proposed — use `cards move` to advance)", aj)
         if args.command == "label":
             # READ the current set before replacing it. If the GET fails we must
@@ -2036,6 +2239,9 @@ def run_board(argv: list[str]) -> int:
                       f"replaced text would exist nowhere (#596)", file=sys.stderr)
                 return 1
             st, d = _patch_json(f"{gw}/board/cards/{args.id}", {**patch, **expected}, token)
+            if (st and 200 <= st < 300 and "body" in patch
+                    and d.get("body_changed", patch["body"] != cur.get("body"))):
+                _auto_bibliography(d, gw, token, self_name)
             # Surface body_version: it is the latch every verdict stamp keys on
             # (#199), so an edit that re-opens reviewed work is visible in the
             # success line, not only in a later audit.
@@ -2115,148 +2321,7 @@ def run_board(argv: list[str]) -> int:
                 gw, token, self_name, args.id, content, args.kind,
                 args.to_node, aj, opt_out=getattr(args, "no_redact", False))
         if args.command == "dev-extract":
-            # card #1396 (#559 phase 2). Name-token source: --symbol, else
-            # the card's own title+body; --path selects by file path.
-            # Post target: --card (via the shared `say` path) unless
-            # --print-only (print nothing-posted) or no --card (print only).
-            from swarph_cli.commands import dev_extract as _de_mod
-            card = None
-            gw_unreachable = False
-            if args.card is not None:
-                try:
-                    st, card = _http_get_json(
-                        f"{gw}/board/cards/{args.card}", token)
-                except Exception as exc:
-                    st, card = 0, {"detail": str(exc)}
-                if st == 0:
-                    gw_unreachable = True
-                if st != 200:
-                    if not args.symbol and not args.path:
-                        _why = ("gateway unreachable"
-                                if gw_unreachable else
-                                f"cannot read card #{args.card}: "
-                                f"{card.get('detail', card)}")
-                        print(f"swarph board cards dev-extract: {_why}",
-                              file=sys.stderr)
-                        return 1
-                    card = None
-            explicit = list(args.symbol or [])
-            mined = _de_mod.extract_card_tokens(card) if card else []
-            tokens = explicit + [t for t in mined if t not in explicit]
-            paths = list(args.path or [])
-            no_tokens_note = None
-            if not tokens and not paths:
-                if card is None:
-                    print("swarph board cards dev-extract: no --symbol/--path "
-                          "and no readable --card to mine tokens from",
-                          file=sys.stderr)
-                    return 2
-                # card #1410: a READABLE card with no minable tokens is a
-                # normal (empty) extract, not an error — exit 0 with its own
-                # plain line. A truly UNREADABLE card keeps the error path
-                # above (exit 1, cannot read card).
-                no_tokens_note = f"card #{args.card}: no symbols to look up"
-            # card #1410: the card's board project slug resolves the same
-            # way as every other card-artifact project read (card row
-            # carries project_id; the slug lives on GET /board/projects,
-            # matched by id). Unresolvable -> None -> public only.
-            proj_slug = None
-            if card:
-                try:
-                    _pst, _pdata = _http_get_json(
-                        f"{gw.rstrip('/')}/board/projects", token)
-                    _rows = (_pdata if isinstance(_pdata, list)
-                             else (_pdata or {}).get("projects", []))
-                    if _pst and 200 <= _pst < 300:
-                        proj_slug = _de_mod.card_project_slug(card, _rows)
-                except Exception:
-                    proj_slug = None
-            # card #1410 rework: entitlement resolves ONCE per run — the
-            # runner's OWN direct execute grant on the card's project
-            # (GET /peers/{peer}/grants, direct row only), or public only.
-            # Anything POSTED carries public rows only, whoever runs it.
-            runner_name, runner_source = _resolve_self_with_source(
-                args.self_name)
-            entitled, _lvl, _via, _state = (False, None, None, "unavailable")
-            if card is not None and proj_slug:
-                entitled, _lvl, _via, _state = _dev_extract_entitlement(
-                    gw, token, runner_name, proj_slug)
-            privacy_line = _dev_extract_privacy_line(
-                card, proj_slug, entitled, _lvl, _via, _state,
-                runner=runner_name, source=runner_source,
-                gw_unreachable=gw_unreachable)
-            posting = args.card is not None and not args.print_only
-            post_safe = posting
-            ex = _de_mod.build_extract(
-                tokens=tokens, index_path=args.index,
-                fed_report=args.fed_report, structurizr_ws=args.structurizr_ws,
-                card=card, paths=paths, project_slug=proj_slug,
-                entitled=(entitled and not post_safe))
-            bibliography = None
-            if card is not None:
-                from swarph_cli.commands import dev_bibliography as bib
-
-                def read_source(path):
-                    try:
-                        status, data = _http_get_json(f"{gw.rstrip('/')}{path}", token)
-                    except (OSError, ValueError):
-                        raise bib.Unavailable("gateway reply unreadable") from None
-                    if status != 200:
-                        raise bib.Unavailable(f"gateway HTTP {status}" if status
-                                              else "gateway unreachable")
-                    return data
-
-                thread_url = _thread_url("", args.card, limit=bib.HISTORY_LIMIT)
-                bibliography = bib.collect(card, read_source, thread_url, post_safe=post_safe)
-                ex["bibliography"] = bibliography
-            if getattr(args, "json", False):
-                # card #1396: redact WITHHELD registry entries (no private
-                # paths/index times in machine-readable output). The
-                # no-tokens notice goes to stderr so stdout stays parseable —
-                # and so does the privacy line. A posting-shaped run
-                # (--card without --print-only) builds post-safe: the
-                # withheld set is count-only even in --json.
-                if no_tokens_note:
-                    print(no_tokens_note, file=sys.stderr)
-                print(privacy_line, file=sys.stderr)
-                payload = _de_mod.redact_for_json(ex, post_safe=post_safe)
-                if bibliography is not None:
-                    payload = bib.redact_json(payload)
-                print(json.dumps(payload, indent=2, default=str))
-                return 0
-            if posting and not (bibliography and bibliography["version"] is not None):
-                reason = (bibliography["version_unavailable"] if bibliography
-                          else "card unavailable")
-                print(f"dev-extract: cannot verify bibliography version: {reason}; "
-                      "nothing posted", file=sys.stderr)
-                return 1
-            body = _de_mod.render(ex, max_lines=args.max_lines,
-                                  post_safe=post_safe, citations=bibliography is not None,
-                                  as_of=bibliography["as_of"] if bibliography else None)
-            if bibliography is not None:
-                body = bib.render(body, bibliography)
-            if args.print_only or args.card is None:
-                if no_tokens_note:
-                    print(no_tokens_note)
-                print(privacy_line)
-                print(body, end="")
-                return 0
-
-            def check_version():
-                # shortcut: if both final reads finish before either POST, both
-                # can insert: POST has no expected-version check. Upgrade when
-                # the gateway can enforce that precondition atomically.
-                try:
-                    bib.next_version(read_source, thread_url, expected=bibliography["version"])
-                except bib.Unavailable as exc:
-                    return f"cannot verify bibliography version: {exc}"
-                return None
-
-            print(privacy_line)
-            return _run_cards_say(
-                gw, token, self_name, args.card, body, "fyi",
-                args.to_node, aj, opt_out=getattr(args, "no_redact", False),
-                verb="dev-extract", pre_post_check=check_version)
+            return _run_dev_extract(args, gw, token, self_name, aj)
         if args.command == "ready":
             st, d = _patch_json(f"{gw}/board/cards/{args.id}", {"actor": self_name, "move_ready": not args.clear, **expected}, token)
             return _out(st, d, lambda x: f"card #{x.get('id')} move_ready -> {x.get('move_ready')}", aj)

@@ -1007,9 +1007,8 @@ def render(ex: dict, max_lines: int = DEFAULT_MAX_LINES,
     if idx.get("status") != "ok":
         _detail = (idx.get("status") or "unavailable").partition(
             "unavailable:")[2].strip() or idx.get("status", "unavailable")
-        head.append(f"index unavailable: {_detail}")
-        if as_of:
-            head.append(f"codegraph as of {as_of} (check time)")
+        checked = f" (codegraph as of {as_of}, check time)" if as_of else ""
+        head.append(f"index unavailable: {_detail}{checked}")
     else:
         head.append("## codegraph half (index.db, READ-ONLY)")
         if as_of:

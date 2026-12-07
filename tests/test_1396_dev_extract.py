@@ -1530,7 +1530,7 @@ def _fake_board_env(monkeypatch, *, grants, grants_status=200,
 
     `grants` is the `grants` list of GET /peers/lab-ovh/grants (or an
     exception via `grants_exc`, a status via `grants_status`, a card fetch
-    status via `card_status`). POST /messages is captured, never sent.
+    status via `card_status`). Guarded card POSTs are captured, never sent.
     """
     from swarph_cli.commands import board as board_mod
     _card = {"id": 7, "project_id": 6, "title": "t",
@@ -1560,7 +1560,7 @@ def _fake_board_env(monkeypatch, *, grants, grants_status=200,
         raise AssertionError(url)
 
     def _fake_post(url, body, tok, **k):
-        if url.endswith("/messages"):
+        if url.endswith("/board/cards/7/posts"):
             posted["body"] = body
             return 200, {"id": 4242}
         raise AssertionError(url)
@@ -2200,26 +2200,22 @@ def bibliography(idx, fed, tmp_path, monkeypatch):
 
     timeline_file = tmp_path / "timeline.md"
     monkeypatch.setenv("SWARPH_TIMELINE", str(timeline_file))
-    monkeypatch.setattr(bib, "DESKS", tmp_path / "daily")
     timeline_file.write_text(
         "- 2026-11-02T10:00Z · **worker** · prior · → [[prior]]\n"
         "- 2026-11-03T13:00Z · **worker** · decision · → [[choice]]\n"
         "- 2026-11-04T00:00Z · **worker** · future · → [[future]]\n", encoding="utf-8")
-    run = bib.DESKS / "2026-11-04"
-    run.mkdir(parents=True)
-    (run / "annotated.jsonl").write_text("\n".join(json.dumps(row) for row in (
-        {"record": "manifest", "generated_at": "2026-11-04T00:15:00Z"},
-        *({"id": ident, "from": "desk", "kind": "fyi", "created_at": at,
-           "thread_id": thread, "content": "DO NOT PUBLISH THIS DESK TEXT",
-           "annotations": {"cards": [{"token": f"#{card}", "status": "resolved"}]}}
-          for ident, at, thread, card in [
-              (11, "2026-11-03T11:59:59Z", "target", 7),
-              (12, "2026-11-03T12:00:00Z", "unrelated", 7),
-              (13, "2026-11-03T13:00:00Z", "target", 701),
-              (14, "2026-11-03T13:00:00Z", "unrelated", 701),
-              (15, "2026-11-03T15:00:01Z", "target", 7),
-          ]),
-    )), encoding="utf-8")
+    thread_rows = [
+        {"id": ident, "from_node": "desk", "kind": "fyi", "created_at": at,
+         "thread_id": thread, "content": "DO NOT PUBLISH THIS DESK TEXT",
+         "annotations": {"cards": [{"token": f"#{card}", "status": "resolved"}]}}
+        for ident, at, thread, card in [
+            (11, "2026-11-03T11:59:59Z", "target", 7),
+            (12, "2026-11-03T12:00:00Z", "unrelated", 7),
+            (13, "2026-11-03T13:00:00Z", "target", 701),
+            (14, "2026-11-03T13:00:00Z", "unrelated", 701),
+            (15, "2026-11-03T15:00:01Z", "target", 7),
+        ]
+    ]
     argv = _print_only_argv(idx, fed)
     card = {"id": 7, "project_id": 6, "title": "sample subject",
             "body": "fix chat_sync", "created_at": "2026-11-03T12:00:00Z",
@@ -2232,7 +2228,7 @@ def bibliography(idx, fed, tmp_path, monkeypatch):
 
     def get(url, token, **kwargs):
         if url.endswith("/board/cards/7/thread?limit=1000"):
-            return 200, {"messages": posts}
+            return 200, {"messages": [*posts, *thread_rows]}
         if url.endswith("/board/cards"):
             return 200, {"cards": [
                 {"id": 8, "project_id": 6, "title": "linked", "stage": "build",
@@ -2251,9 +2247,8 @@ def test_bibliography_lifetime_and_card_match(bibliography, capsys):
     bib, board, argv, _, _ = bibliography
     assert board.run_board(argv) == 0
     body = capsys.readouterr().out
-    assert "dm:12 — desk fyi 2026-11-03T12:00:00Z" in body
     assert "dm:13 — desk fyi 2026-11-03T13:00:00Z" in body
-    for absent in ("dm:11", "dm:14", "dm:15", "DO NOT PUBLISH"):
+    for absent in ("dm:11", "dm:12", "dm:14", "dm:15", "DO NOT PUBLISH"):
         assert absent not in body
     assert "tl:2026-11-03/choice" in body
     assert "/prior" not in body and "/future" not in body

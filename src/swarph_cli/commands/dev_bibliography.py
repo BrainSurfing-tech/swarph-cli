@@ -3,13 +3,12 @@
 import json
 import re
 from datetime import datetime, timezone
-from pathlib import Path
 
 from swarph_cli.commands import timeline
+from swarph_cli.commands.codegraph import _tokens
 from swarph_cli.commands.dev_extract import ROW_LIMIT, _one_line, _parse_instant
 from swarph_cli.redact import redact_text
 
-DESKS = None  # Resolve HOME at invocation time, as timeline does.
 HISTORY_LIMIT = 1000
 _HEADING = re.compile(r"(?:# )?bibliography v[1-9][0-9]*")
 _CARD_LINK = re.compile(r"(?:^|\s)(?:card:)?#([0-9]+)\b|/board/cards/([0-9]+)\b")
@@ -32,13 +31,26 @@ def _rows(payload, key):
     return payload[key]
 
 
-def next_version(read, thread_url, *, expected=None):
+def _history(read, thread_url):
     posts = _rows(read(thread_url), "messages")
     if len(posts) >= HISTORY_LIMIT:
         raise Unavailable("card thread reached the gateway history limit")
     if any(not isinstance(post.get("content"), str) for post in posts):
         raise Unavailable("card thread has unreadable message content")
-    headings = [post["content"].partition("\n")[0].strip() for post in posts]
+    return posts
+
+
+def _headings(posts):
+    return [post["content"].partition("\n")[0].strip() for post in posts]
+
+
+def has_edition(read, thread_url, version):
+    heading = f"bibliography v{version}"
+    return any(line in (heading, f"# {heading}") for line in _headings(_history(read, thread_url)))
+
+
+def next_version(read, thread_url, *, expected=None):
+    headings = _headings(_history(read, thread_url))
     version = 1 + sum(bool(_HEADING.fullmatch(line)) for line in headings)
     if expected is not None:
         heading = f"bibliography v{expected}"
@@ -66,22 +78,28 @@ def _links(card):
             if isinstance(value, str) for left, right in _CARD_LINK.findall(value)}
 
 
-def _board_section(card, read, as_of, post_safe):
+def _board_section(card, read, as_of, post_safe, terms):
     withheld = set()
 
     def entries():
         links = _links(card)
+        ranked = []
         for row in _rows(read("/board/cards"), "cards"):
             ident = row.get("id")
             if type(ident) is not int or ident == card["id"]:
                 continue
-            if ident not in links and card["id"] not in _links(row):
-                continue
-            other_project = row.get("project_id") != card.get("project_id")
-            # Count before the entry cap; the audience lacks the runner's other grants.
+            linked = ident in links or card["id"] in _links(row)
+            other_project = (card.get("project_id") is None
+                             or row.get("project_id") != card["project_id"])
+            # A hidden title/body must not influence public ranks or counts.
             if post_safe and other_project:
-                withheld.add(ident)
+                if linked:
+                    withheld.add(ident)
                 continue
+            score = len(terms.intersection(_tokens(f"{row.get('title') or ''} {row.get('body') or ''}")))
+            if linked or score:
+                ranked.append((linked, score, ident, row, other_project))
+        for _, _, ident, row, other_project in sorted(ranked, key=lambda r: r[:3], reverse=True):
             obligations = row.get("open_obligations")
             if obligations is None:
                 opened = "unavailable"
@@ -101,56 +119,41 @@ def _board_section(card, read, as_of, post_safe):
     return section
 
 
-def _timeline_entries(lifetime):
+def _timeline_entries(lifetime, terms, *, relevant_only):
     try:
         entries = timeline.load_entries(timeline._timeline_path())
     except FileNotFoundError:
         raise Unavailable("timeline file is missing") from None
     start, end = lifetime
+    ranked = []
     for entry in reversed(entries):
-        if start <= entry.ts <= end:
-            when = entry.ts.astimezone(timezone.utc)
-            if entry.links:
-                key = f"tl:{when.date()}/{entry.links[0]}"
-            else:
-                key = f"tl:{when.strftime('%Y-%m-%dT%H:%MZ')}/{entry.cell}"
-            yield key, _clean(entry.text)
+        if entry.ts > end:
+            continue
+        score = len(terms.intersection(_tokens(entry.text)))
+        # Older context matters to a new card; unrelated history before it doesn't.
+        if score or (not relevant_only and start <= entry.ts):
+            ranked.append((score, entry))
+    for _, entry in sorted(ranked, key=lambda r: r[0], reverse=True):
+        when = entry.ts.astimezone(timezone.utc)
+        if entry.links:
+            key = f"tl:{when.date()}/{entry.links[0]}"
+        else:
+            key = f"tl:{when.strftime('%Y-%m-%dT%H:%MZ')}/{entry.cell}"
+        yield key, _clean(entry.text)
 
 
-def _matches_card(row, card):
-    thread = card.get("thread_uuid")
-    coordinate = f"#{card['id']}"
-    return (bool(thread and row.get("thread_id") == thread)
-            or any(annot.get("status") == "resolved"
-                   and annot.get("token") == coordinate
-                   for annot in (row.get("annotations") or {}).get("cards", [])))
-
-
-def _thread_entries(card, lifetime):
+def _thread_entries(card, lifetime, posts):
     start, end = lifetime
-    root = DESKS or Path.home() / "secretary-consumer" / "runs" / "daily"
-    runs = sorted(root.glob("*/annotated.jsonl"), reverse=True)
-    if not runs:
-        raise Unavailable("no annotated secretary desks")
-    for run in runs:
-        with run.open(encoding="utf-8") as stream:
-            for line in stream:
-                if not line.strip():
-                    continue
-                row = json.loads(line)
-                if row.get("record") == "manifest":
-                    generated = _parse_instant(row.get("generated_at"))
-                    if generated:
-                        # An end-of-day desk can include messages from earlier days.
-                        if generated < start:
-                            break
-                    continue
-                when = _parse_instant(row.get("created_at"))
-                ident = row.get("id")
-                if (when is not None and start <= when <= end and type(ident) is int
-                        and _matches_card(row, card)):
-                    yield (f"dm:{ident}", f"{_clean(row.get('from') or '?', 64)} "
-                           f"{_clean(row.get('kind') or '?', 24)} {_clean(row['created_at'], 40)}")
+    thread = card.get("thread_uuid")
+    if not thread:
+        raise Unavailable("card thread UUID unavailable")
+    for row in reversed(posts):
+        when = _parse_instant(row.get("created_at"))
+        ident = row.get("id")
+        if (row.get("thread_id") == thread and when is not None
+                and start <= when <= end and type(ident) is int):
+            yield (f"dm:{ident}", f"{_clean(row.get('from_node') or '?', 64)} "
+                   f"{_clean(row.get('kind') or '?', 24)} {_clean(row['created_at'], 40)}")
 
 
 def _memory_results(query):
@@ -189,10 +192,11 @@ def _section(name, as_of, find):
             "merged_count": merged, "omitted_count": len(seen) - len(entries)}
 
 
-def collect(card, read, thread_url, *, post_safe=False):
+def collect(card, read, thread_url, *, post_safe=False, targets=(), automatic=False):
     now = datetime.now(timezone.utc)
     as_of = now.isoformat(timespec="seconds")
     lifetime = _lifetime(card, now)
+    terms = set(_tokens(" ".join([card.get("title") or "", card.get("body") or "", *targets])))
 
     def dated(find):
         if lifetime is None:
@@ -200,14 +204,28 @@ def collect(card, read, thread_url, *, post_safe=False):
         return find()
 
     try:
-        version, reason = next_version(read, thread_url), None
+        posts = _history(read, thread_url)
+        if "body_version" not in card:
+            version = 1 + sum(bool(_HEADING.fullmatch(line)) for line in _headings(posts))
+        else:
+            version = card["body_version"]
+            if type(version) is not int or version < 1:
+                raise Unavailable("invalid card body version")
+        reason = None
     except Unavailable as exc:
         version, reason = None, str(exc)
+
+    def thread_entries():
+        if reason:
+            raise Unavailable(reason)
+        return dated(lambda: _thread_entries(card, lifetime, posts))
+
     return {"version": version, "version_unavailable": reason, "as_of": as_of, "sections": [
         _section("semantic", as_of, lambda: _semantic_entries(card)),
-        _section("timeline", as_of, lambda: dated(lambda: _timeline_entries(lifetime))),
-        _board_section(card, read, as_of, post_safe),
-        _section("thread", as_of, lambda: dated(lambda: _thread_entries(card, lifetime))),
+        _section("timeline", as_of, lambda: dated(
+            lambda: _timeline_entries(lifetime, terms, relevant_only=automatic))),
+        _board_section(card, read, as_of, post_safe, terms),
+        _section("thread", as_of, thread_entries),
     ]}
 
 
@@ -235,10 +253,11 @@ def render(extract, bibliography):
         extract = "\n".join(out) + "\ncut: legacy extract exceeded the post budget\n"
     lines = [header, "", extract.rstrip()]
     for section in bibliography["sections"]:
-        lines += ["", f"## {section['name']} (as of {section['as_of']})"]
         if section.get("unavailable"):
-            lines.append(f"unavailable: {section['unavailable']}")
-        elif not section["entries"]:
+            lines.append(f"{section['name']} (as of {section['as_of']}): unavailable: {section['unavailable']}")
+            continue
+        lines += ["", f"## {section['name']} (as of {section['as_of']})"]
+        if not section["entries"]:
             lines.append("floor: 0 entries in the available source")
         else:
             for entry in section["entries"]:
