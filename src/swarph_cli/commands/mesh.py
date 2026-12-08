@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Optional
 
 from .. import tokens
+from .. import _credential_args
 from ._content import ContentError, add_content_args, resolve_content
 from ._display import sanitize_terminal
 from swarph_cli.gateway_default import GatewayNotConfigured, env_gateway
@@ -74,12 +75,14 @@ _BACKOFF_5XX_SECONDS = 300
 _DEFAULT_WAKE_MIN_INTERVAL_S = 60
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+def _build_parser(parser_type=argparse.ArgumentParser) -> argparse.ArgumentParser:
+    p = parser_type(
         prog="swarph mesh",
         description="Provider-agnostic mesh DM commands.",
     )
     sub = p.add_subparsers(dest="command", required=True)
+    for verb in ("rotate", "whoami"):
+        sub.add_parser(verb, help=f"operator: {verb} using a private credential file")
 
     send = sub.add_parser("send", help="send a mesh DM")
     send.add_argument("to", help="recipient peer name")
@@ -5701,9 +5704,13 @@ def _run_wait(args: argparse.Namespace) -> int:
 
 
 def run_mesh(argv: list[str]) -> int:
-    parser = _build_parser()
+    if argv and argv[0] in _credential_args.VERBS:
+        from .peer_rotate import run
+        return run(argv)
     try:
-        args = parser.parse_args(argv)
+        args = _credential_args.parse_for_dispatch(_build_parser, argv)
+        if args is None:
+            return 2
         if args.command == "send":
             return _run_send(args)
         if args.command == "reply":
@@ -5727,7 +5734,9 @@ def run_mesh(argv: list[str]) -> int:
             return _run_sidecar(args)
         if args.command == "wait":
             return _run_wait(args)
-        parser.error(f"unknown command: {args.command}")
+        if args.command in _credential_args.VERBS:
+            return _credential_args.refuse()
+        _build_parser().error(f"unknown command: {args.command}")
     except RuntimeError as exc:
         print(f"swarph mesh: {exc}", file=sys.stderr)
         return 2
