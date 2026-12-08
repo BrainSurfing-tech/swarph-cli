@@ -80,6 +80,8 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Provider-agnostic mesh DM commands.",
     )
     sub = p.add_subparsers(dest="command", required=True)
+    for verb in ("rotate", "whoami"):
+        sub.add_parser(verb, help=f"operator: {verb} using a private credential file")
 
     send = sub.add_parser("send", help="send a mesh DM")
     send.add_argument("to", help="recipient peer name")
@@ -5701,6 +5703,9 @@ def _run_wait(args: argparse.Namespace) -> int:
 
 
 def run_mesh(argv: list[str]) -> int:
+    if argv[:1] in (["rotate"], ["whoami"]):
+        from .peer_rotate import run
+        return run(argv)
     parser = _build_parser()
     try:
         args = parser.parse_args(argv)
