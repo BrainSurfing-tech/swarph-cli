@@ -1,5 +1,4 @@
 """Commander-operated rotation. A lost response must never be retried automatically."""
-import argparse
 from contextlib import contextmanager, ExitStack
 import os
 import re
@@ -7,17 +6,12 @@ import stat
 import sys
 
 from .join import _gateway, _request
+from .._credential_args import CredentialArgumentError, CredentialParser
 from ..gateway_default import env_gateway
 
 
 class Refused(Exception):
     """Fixed public diagnostic; never populate from a transport or OS exception."""
-
-
-class Parser(argparse.ArgumentParser):
-    def error(self, message):
-        # argparse normally repeats unrecognized argv, which may contain a credential.
-        raise Refused("invalid arguments: --token-file FILE required; argv credentials refused")
 
 
 @contextmanager
@@ -128,7 +122,7 @@ def _rotate(args, url, operator):
 
 def run(argv):
     verb = argv[0]
-    p = Parser(prog=f"swarph mesh {verb}", allow_abbrev=False)
+    p = CredentialParser(prog=f"swarph mesh {verb}", allow_abbrev=False)
     p.add_argument("--token-file", required=True)
     p.add_argument("--gateway", default=env_gateway())
     if verb == "rotate":
@@ -149,7 +143,7 @@ def run(argv):
         peer, gen = _identity(url, token)
         print(f"{peer} generation {gen}")
         return 0
-    except Refused as exc:
+    except (Refused, CredentialArgumentError) as exc:
         print(str(exc), file=sys.stderr)
     except Exception:
         print("private file or gateway unavailable; operation refused", file=sys.stderr)

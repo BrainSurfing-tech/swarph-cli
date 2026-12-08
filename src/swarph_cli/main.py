@@ -20,6 +20,7 @@ report"``) — the collision is rare and the verb takes precedence.
 from __future__ import annotations
 
 import argparse
+from . import _credential_args
 import asyncio
 import json
 import os
@@ -172,8 +173,8 @@ def _verbs_block(width: int = 78) -> str:
     ) + "\n"
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+def _build_parser(parser_type=argparse.ArgumentParser) -> argparse.ArgumentParser:
+    p = parser_type(
         prog="swarph",
         description=(
             "swarph — the mesh CLI: spawn and run agent cells, talk to the mesh, "
@@ -414,10 +415,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     # Real one-shot prompts are sentences; `--` is the escape hatch for the rare
     # single-word prompt (`swarph -- inbox`).
     if argv and _looks_like_a_mistyped_verb(argv[0]):
+        if not _credential_args.VERBS.isdisjoint(argv):
+            return _credential_args.refuse()
         return _reject_unknown_verb(argv[0])
 
-    parser = _build_parser()
-    args = parser.parse_args(argv)
+    args = _credential_args.parse_for_dispatch(_build_parser, argv)
+    if args is None:
+        return 2
 
     if args.prompt is None:
         return _print_banner()

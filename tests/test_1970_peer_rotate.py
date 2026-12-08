@@ -7,11 +7,53 @@ from types import SimpleNamespace
 import pytest
 
 from swarph_cli.commands import mesh, peer_rotate as pr
+from swarph_cli import main as entry
 
 OP = "fixture-operator-credential"
+MARKER = "fixture-sensitive-arg-7359"
 NEW = "fixture-rotated-credential"
 ARGS = ["rotate", "test-peer", "--expected-gen", "2", "--out", "/output/private/new",
         "--token-file", "/input/private/key", "--gateway", "https://fixture.invalid"]
+
+
+@pytest.mark.parametrize("argv", [
+    ["mesh", "--json", "whoami", "--token", MARKER],
+    ["mesh", "-q", "whoami", MARKER],
+    ["mesh", "rotate", "test-peer", "--unknown-token", MARKER],
+    ["mesh", "whoami", "--token-file", "unused", MARKER],
+    ["mesh", "--as", MARKER, "whoami"],
+    ["mesh", "send", "whoami", "--kind", "answer", "--content", "ok", "--bad", MARKER],
+    ["--json", "mesh", "whoami", "--token", MARKER],
+    ["--temperature", MARKER, "rotate"],
+    [MARKER, "mesh", "whoami"],
+])
+def test_dispatch_refuses_without_echo(argv, capsys, caplog, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected dispatch")
+    for module, name in [(entry, "_run_one_shot"), (mesh, "_run_send"),
+                         (pr, "_credential"), (pr, "_request")]:
+        monkeypatch.setattr(module, name, unexpected)
+    assert entry.main(argv) == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err == "invalid arguments: --token-file FILE required; argv credentials refused\n"
+    assert MARKER not in caplog.text
+
+
+@pytest.mark.parametrize("payload", ["whoami", "rotate", "please rotate it"])
+def test_valid_payload_not_intercepted(payload, monkeypatch):
+    sent = []
+    def fake_send(args):
+        sent.append(args.content)
+        return 0
+    async def fake_prompt(args):
+        sent.append(args.prompt)
+        return 0
+    monkeypatch.setattr(mesh, "_run_send", fake_send)
+    monkeypatch.setattr(entry, "_run_one_shot", fake_prompt)
+    assert entry.main(["mesh", "send", "peer", "--kind", "answer", "--content", payload]) == 0
+    assert entry.main(["--", payload]) == 0
+    assert sent == [payload, payload]
 
 
 @pytest.fixture
