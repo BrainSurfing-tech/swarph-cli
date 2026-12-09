@@ -1383,6 +1383,40 @@ def test_grok_env_scrubs_real_redirect_vars_and_keeps_mesh_token(
     assert env["SWARPH_SPAWN"] == "1"
 
 
+@pytest.mark.parametrize("explicit_base", [False, True])
+def test_grok_python_user_base_survives_isolated_home(
+    explicit_base, fake_grok_cell_yaml, monkeypatch, tmp_path
+):
+    import site
+    import subprocess
+    import sys
+    from swarph_cli.commands import spawn
+
+    monkeypatch.setattr(spawn, "_link_grok_auth", lambda path: None)
+    if explicit_base:
+        monkeypatch.setenv("PYTHONUSERBASE", str(tmp_path / "custom-user-base"))
+        monkeypatch.setattr(site, "USER_BASE", None)
+        monkeypatch.setattr(site, "USER_SITE", None)
+    else:
+        monkeypatch.delenv("PYTHONUSERBASE", raising=False)
+    base = site.getuserbase()
+    cell = load_cell(fake_grok_cell_yaml)
+    env = spawn._grok_env(cell)
+    actual_base = env.get("PYTHONUSERBASE")
+    assert actual_base == site.USER_BASE
+    assert env["HOME"] == str(cell.cwd / ".grok-cell")
+
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    env.pop("PYTHONPATH", None)
+    child = subprocess.check_output(
+        [sys.executable, "-c",
+         "import json, site; print(json.dumps([site.getuserbase(), site.getusersitepackages()]))"],
+        env={**env, "HOME": str(empty_home)}, text=True,
+    )
+    assert json.loads(child) == [base, site.getusersitepackages()]
+
+
 def test_grok_env_symlinks_auth_into_dot_grok(fake_grok_cell_yaml, monkeypatch, tmp_path):
     # B2: grok reads $HOME/.grok/auth.json — the link MUST be in the .grok subdir,
     # not at $HOME/auth.json (strace-verified). HOME is isolated to the cell.
