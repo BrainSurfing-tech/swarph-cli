@@ -1,6 +1,7 @@
 import json
 import os
 import stat
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -38,11 +39,16 @@ def report(root, capsys, rows, pool="OpenAI"):
     return json.loads(capsys.readouterr().out)
 
 
+def covered(root, start_hour, pct):
+    start = datetime(2026, 1, 1, start_hour, tzinfo=timezone.utc)
+    reset = (start + timedelta(hours=5)).isoformat()
+    for i in range(10):
+        assert reading(root, pct(i), (start + timedelta(minutes=30*i)).isoformat(), reset) == 0
+
+
 def test_hit_time_clean_window_and_mixed_step_rates(tmp_path, capsys):
-    end = "2026-01-01T05:00:00Z"
-    for pct, at, reset in [(75, "01:00", end), (100, "04:00", end),
-                           (30, "08:00", "2026-01-01T10:00:00Z")]:
-        assert reading(tmp_path, pct, f"2026-01-01T{at}:00Z", reset) == 0
+    covered(tmp_path, 0, lambda i: 75 if i < 8 else 100)
+    covered(tmp_path, 5, lambda i: 30)
     def closed(i, step, start, stop, outcome):
         return dict(id=i, step=step, closed_by="gpt-ops", close_outcome=outcome,
                     taken_at=f"2026-01-01T{start}:00Z", closed_at=f"2026-01-01T{stop}:00Z")
@@ -83,7 +89,7 @@ def test_provider_flag_and_shared_closer_without_a_percent(tmp_path, capsys, fla
                 closed_at="2026-01-02T03:00:00Z")
     current, first = report(tmp_path, capsys, [work], "Grok subscription")
     assert current["membership"] == "SHARED"
-    assert current["coverage"] == "INCOMPLETE" and current["cap_hit"] == "yes"
+    assert current["coverage"] == "INCOMPLETE" and current["cap_hit"] == "unknown"
     assert current["hit_at"] == "2026-01-02T01:00:00Z" and current["seconds_to_hit"] == 3600
     assert current["steps"]["other"] == dict(by_outcome={"pass": 1}, held_seconds=None,
                                              allocated_pct=None, rows_per_10pct=None)
@@ -116,3 +122,68 @@ def test_rerecord_from_two_processes_adds_one_line(tmp_path):
     assert all(p.returncode == 0 for p in children)
     assert sorted(results) == ["0 readings added", "1 readings added"]
     assert len(next((tmp_path / "usage/history").glob("*.jsonl")).read_bytes().splitlines()) == 2
+
+
+def test_single_step_rate_and_coverage_boundary(tmp_path, capsys):
+    end = "2026-01-01T05:00:00Z"
+    row = dict(id=1, closed_by="gpt-ops", step="build", close_outcome="pass",
+               taken_at="2026-01-01T02:00:00Z", closed_at="2026-01-01T03:00:00Z")
+    reading(tmp_path, 2, "2026-01-01T00:01:00Z", end)
+    sparse, = report(tmp_path, capsys, [row])
+    assert (sparse["coverage"], sparse["cap_hit"], sparse["steps"]["build"]["rows_per_10pct"]) == (
+        "INCOMPLETE", "unknown", None)
+    covered(tmp_path, 0, lambda i: 20)
+    full, = report(tmp_path, capsys, [row])
+    assert (full["coverage"], full["attribution"], full["steps"]["build"]["rows_per_10pct"]) == (
+        "COMPLETE", "ESTIMATE", 0.5)
+    assert full["steps"]["build"]["rate_label"] == "ESTIMATE"
+
+
+@pytest.mark.parametrize("localized", [False, True])
+def test_bad_history_counted_without_echo_rewrite_or_invented_coverage(tmp_path, capsys, localized):
+    covered(tmp_path, 0, lambda i: 20)
+    covered(tmp_path, 5, lambda i: 30)
+    history, = (tmp_path / "usage/history").glob("*.jsonl")
+    valid = history.read_bytes()
+    bad = (json.dumps(dict(pool="OpenAI", window="5h", used_pct="private-marker",
+                           read_at="2026-01-01T01:00:00Z", resets_at="2026-01-01T05:00:00Z")).encode()
+           if localized else b"private-marker\xff")
+    history.write_bytes(valid + bad)
+    assert reading(tmp_path, 10, "2026-01-01T01:01:00Z", "2026-01-01T05:00:00Z") == 0
+    assert history.read_bytes().startswith(valid + bad + b"\n{")
+    recorded = capsys.readouterr()
+    assert "skipped 1 malformed" in recorded.err and "private-marker" not in recorded.err + recorded.out
+    assert run_usage(["capacity", "--pool", "OpenAI", "--state-root", str(tmp_path),
+                      "--obligations-file", str(_empty_export(tmp_path)), "--json"]) == 0
+    result = capsys.readouterr()
+    assert "skipped 1 malformed" in result.err and "private-marker" not in result.err + result.out
+    later, earlier = json.loads(result.out)
+    assert earlier["coverage"] == "INCOMPLETE" and earlier["cap_hit"] == "unknown"
+    assert later["coverage"] == ("COMPLETE" if localized else "INCOMPLETE")
+
+
+def _empty_export(root):
+    path = root / "obligations.json"
+    path.write_text('{"obligations":[]}')
+    return path
+
+
+@pytest.mark.parametrize("count,truncated,rc", [(0, False, 0), (1, True, 1), (1000, False, 1)])
+def test_fetch_scoped_to_closed_holder_and_rejects_partial_data(tmp_path, monkeypatch, capsys,
+                                                               count, truncated, rc):
+    from urllib.parse import parse_qs, urlsplit
+    from swarph_cli.commands import usage
+
+    covered(tmp_path, 0, lambda i: 20)
+    capsys.readouterr()
+    seen = []
+    def fetch(url, token):
+        seen.append(parse_qs(urlsplit(url).query))
+        return 200, {"obligations": [{"id": i} for i in range(count)], "truncated": truncated}
+    monkeypatch.setattr(usage, "_resolve_token", lambda *_: "fixture")
+    monkeypatch.setattr(usage, "_http_get_json", fetch)
+    assert run_usage(["capacity", "--pool", "OpenAI", "--as", "fixture", "--state-root",
+                      str(tmp_path), "--json"]) == rc
+    assert seen == [{"holder": ["gpt-ops"], "status": ["closed"], "limit": ["1000"]}]
+    period, = json.loads(capsys.readouterr().out)
+    assert period["steps"] == (None if rc else {})

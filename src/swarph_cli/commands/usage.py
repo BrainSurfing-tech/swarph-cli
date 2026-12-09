@@ -439,20 +439,45 @@ def run_usage(argv) -> int:
         from swarph_cli.usage.capacity import completed, render
         if args.windows is not None and args.windows < 1:
             parser.error("--windows must be positive")
+        def checked_rows(data):
+            batch = data["obligations"]
+            if not isinstance(batch, list) or not all(isinstance(r, dict) and type(r.get("id")) is int
+                                                      for r in batch):
+                raise ValueError
+            return batch
+
+        failed = False
         try:
             if args.obligations_file is not None:
-                data = json.loads(args.obligations_file.read_bytes())
+                rows = checked_rows(json.loads(args.obligations_file.read_bytes()))
             else:
                 token = _resolve_token(_resolve_self_name(args.self_name), args.token_file)
-                status, data = _http_get_json(_obligations_list_url(args.gateway.rstrip("/")), token)
-                if not status or not 200 <= status < 300:
-                    raise ValueError
-            rows = data["obligations"]
-            if not isinstance(rows, list) or not all(isinstance(r, dict) and "id" in r for r in rows):
-                raise ValueError
+                cache = {}
+
+                def rows(cells):
+                    nonlocal failed
+                    result = []
+                    for cell in cells:
+                        if cell not in cache:
+                            url = _obligations_list_url(args.gateway, status="closed", holder=cell)
+                            try:
+                                status, data = _http_get_json(url + "&limit=1000", token)
+                                if not status or not 200 <= status < 300 or data.get("truncated", False):
+                                    raise ValueError
+                                batch = checked_rows(data)
+                                if len(batch) >= 1000:
+                                    raise ValueError
+                                cache[cell] = batch
+                            except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
+                                cache[cell] = None
+                        if cache[cell] is None:
+                            failed = True
+                            return None
+                        result.extend(cache[cell])
+                    return result
         except (OSError, ValueError, RuntimeError, KeyError, TypeError):
             rows = None
-            print("capacity: obligations unavailable; no work counts inferred", file=sys.stderr)
+            failed = True
         directory = _usage_dir(args.state_root)
         try:
             periods = completed(directory, load_pool_map(directory), rows, now=datetime.now(timezone.utc),
@@ -464,7 +489,9 @@ def run_usage(argv) -> int:
             print(json.dumps(periods, indent=2, allow_nan=False))
         else:
             render(periods)
-        return int(rows is None)
+        if failed:
+            print("capacity: obligations unavailable for affected pools; no partial counts", file=sys.stderr)
+        return int(failed)
     if args.action == "record":
         from swarph_cli.usage.capacity import record
         directory = _usage_dir(args.state_root)

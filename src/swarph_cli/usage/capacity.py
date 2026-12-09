@@ -3,6 +3,7 @@ import json
 import math
 import os
 import stat
+import sys
 from collections import defaultdict
 from datetime import timedelta
 
@@ -63,6 +64,41 @@ def _readings(doc):
         yield w, pct, end, limited
 
 
+def _history(handle, pool):
+    rows, bad_windows, bad_times = [], set(), set()
+    skipped = 0
+    terminated = True
+    for line in handle.buffer:
+        terminated = line.endswith(b"\n")
+        key = at = None
+        try:
+            row = json.loads(line.decode("utf-8"))
+            if not isinstance(row, dict) or row.get("pool") != pool:
+                raise ValueError
+            window = row.get("window")
+            end = parse_time(row.get("resets_at"))
+            at = parse_time(row.get("read_at"))
+            if isinstance(window, str) and window and end:
+                key = (window, end)
+            pct = row["used_pct"]
+            if (not isinstance(window, str) or not window or not at
+                    or (row.get("resets_at") is not None and not end)
+                    or (pct is not None and (type(pct) not in (int, float)
+                                             or not math.isfinite(pct) or pct < 0))
+                    or (row.get("limited") is not None and type(row["limited"]) is not bool)):
+                raise ValueError
+            rows.append(row)
+        except (ValueError, KeyError, OverflowError, RecursionError):
+            skipped += 1
+            if key is not None or at is None:
+                bad_windows.add(key)  # None: no window can be ruled out.
+            else:
+                bad_times.add(at)
+    if skipped:
+        print(f"usage: {pool}: skipped {skipped} malformed history line(s)", file=sys.stderr)
+    return rows, bad_windows, bad_times, terminated
+
+
 def record(directory, mapping, now):
     history = directory / "history"
     if history.is_symlink():
@@ -92,11 +128,15 @@ def record(directory, mapping, now):
         with _regular(history / (name + ".jsonl"), "a+") as out:
             _lock(out, True)
             out.seek(0)
-            seen = {(r["window"], r["read_at"]) for r in map(json.loads, out)}
+            rows, _, _, terminated = _history(out, name)
+            seen = {(r["window"], parse_time(r["read_at"])) for r in rows}
             for row in pending:
-                key = (row["window"], row["read_at"])
+                key = (row["window"], parse_time(row["read_at"]))
                 if key in seen:
                     continue
+                if not terminated:
+                    out.write("\n")
+                    terminated = True
                 out.write(json.dumps(row, allow_nan=False) + "\n")
                 seen.add(key)
                 added += 1
@@ -152,7 +192,9 @@ def _work(rows, cells, shared, start, end, pct):
             allocation = pct * b["held_seconds"] / total if pct is not None and total else None
         b["allocated_pct"] = allocation
         b["rows_per_10pct"] = sum(b["by_outcome"].values()) * 10 / allocation if allocation else None
-    return steps, "ESTIMATE" if mixed else "single-step" if steps else "no closed rows", shared_work
+        if b["rows_per_10pct"] is not None:
+            b["rate_label"] = "ESTIMATE"
+    return steps, "ESTIMATE" if steps else "no closed rows", shared_work
 
 
 def completed(directory, mapping, rows, *, now, pool_name=None, windows=None):
@@ -176,13 +218,15 @@ def completed(directory, mapping, rows, *, now, pool_name=None, windows=None):
         try:
             with _regular(history / (name + ".jsonl"), "r") as f:
                 _lock(f, False)
-                for sample in map(json.loads, f):
+                samples, bad_windows, bad_times, _ = _history(f, name)
+                for sample in samples:
                     end, read = parse_time(sample["resets_at"]), parse_time(sample["read_at"])
                     if sample["pool"] == name and end and read and read < end <= now:
                         groups[sample["window"], end].append((read, sample))
         except FileNotFoundError:
             continue
         stale = timedelta(hours=pool.get("stale_after_hours", mapping["stale_after_hours"]))
+        pool_rows = rows(pool.get("cells", [])) if groups and callable(rows) else rows
         prior = {}
         periods = []
         for (window, end), samples in sorted(groups.items(), key=lambda item: (item[0][1], item[0][0])):
@@ -193,15 +237,19 @@ def completed(directory, mapping, rows, *, now, pool_name=None, windows=None):
             if not samples:
                 continue
             stamps = ([start] if start else []) + [t for t, _ in samples] + [end]
-            incomplete = start is None or any(b - a > stale for a, b in zip(stamps, stamps[1:]))
+            incomplete = (start is None or None in bad_windows or (window, end) in bad_windows
+                          or any(start <= t < end for t in bad_times)
+                          or any(b - a > min(stale, (end - start) / 10)
+                                 for a, b in zip(stamps, stamps[1:])))
             hit = next((t for t, s in samples if s.get("limited") is True or
                         (s["used_pct"] is not None and s["used_pct"] >= 100)), None)
             pct = max((s["used_pct"] for _, s in samples if s["used_pct"] is not None), default=None)
             observable = all(s["used_pct"] is not None or s.get("limited") is not None for _, s in samples)
-            steps, attribution, overlap = _work(rows, pool.get("cells", []), shared, start, end, pct)
+            steps, attribution, overlap = _work(pool_rows, pool.get("cells", []), shared, start, end,
+                                                None if incomplete else pct)
             periods.append(dict(pool=name, window=window, starts_at=_iso(start), resets_at=_iso(end),
                                 coverage="INCOMPLETE" if incomplete else "COMPLETE", used_pct=pct,
-                                cap_hit="yes" if hit else "unknown" if incomplete or not observable else "no",
+                                cap_hit="unknown" if incomplete else "yes" if hit else "no" if observable else "unknown",
                                 hit_at=_iso(hit), seconds_to_hit=(hit-start).total_seconds() if hit and start else None,
                                 membership="SHARED" if overlap else "not shared" if steps is not None else "unavailable",
                                 attribution=attribution, steps=steps))
@@ -219,6 +267,6 @@ def render(periods):
               f"work={p['attribution']}; membership={p['membership']}")
         for step, b in sorted((p["steps"] or {}).items()):
             print(f"  {step}: closed by outcome={b['by_outcome']}; held seconds={show(b['held_seconds'])}; "
-                  f"allocated %={show(b['allocated_pct'])}; rows per 10%={show(b['rows_per_10pct'])}")
+                  f"allocated %={show(b['allocated_pct'])}; rows per 10% (ESTIMATE)={show(b['rows_per_10pct'])}")
     if not periods:
         print("No completed windows in recorded history.")
