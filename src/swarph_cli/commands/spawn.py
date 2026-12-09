@@ -794,6 +794,17 @@ def _muse_has_session_for(cwd: Path) -> bool:
     "most recent session in this workspace" against, so this asks the same
     question the CLI will.
 
+    ONLY RETAINED SESSIONS COUNT (``prompt_count > 0``). muse writes an index
+    row when a session is CREATED, prompts or none, but `--last` resolves over
+    sessions it RETAINED — and a zero-prompt stub is not one. Existence-only
+    counting bricked meta-muse after the #1940 cutover moved its cwd
+    (2026-12-08): the new workspace held only a stub, this said "resume",
+    and muse exited 1 with "no retained sessions found for this workspace"
+    on every spawn. A stub must read as "no session": the cell starts fresh,
+    and its first prompt makes that session retained for the next spawn.
+    (The pinned-UUID path keeps existence-only semantics — muse DOES resume
+    a stub by explicit UUID; verified by hand 2026-12-08.)
+
     FAILS TOWARD "NO SESSION", DELIBERATELY. A missing, locked, or
     schema-changed index yields False, and the cell starts FRESH. Getting that
     wrong costs continuity; getting it wrong in the other direction costs a hung
@@ -812,7 +823,8 @@ def _muse_has_session_for(cwd: Path) -> bool:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
         try:
             row = con.execute(
-                "SELECT 1 FROM sessions WHERE workspace_root = ? LIMIT 1",
+                "SELECT 1 FROM sessions WHERE workspace_root = ?"
+                " AND prompt_count > 0 LIMIT 1",
                 (str(cwd),),
             ).fetchone()
         finally:
