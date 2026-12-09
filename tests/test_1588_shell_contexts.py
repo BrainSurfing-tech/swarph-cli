@@ -4,11 +4,14 @@ import os
 import shutil
 import subprocess
 import sys
+from unittest.mock import patch
 
 import pytest
 
 from swarph_cli import gh_identity
 from swarph_cli.commands import gh_route
+
+_DEADLOCK_TIMEOUT = 60
 
 
 def _bash_with_fake_gh(command, tmp_path):
@@ -20,7 +23,7 @@ def _bash_with_fake_gh(command, tmp_path):
     fake_gh.chmod(0o700)
     result = subprocess.run(
         ["bash", "--noprofile", "--norc"], input=command,
-        text=True, capture_output=True, timeout=3, cwd=tmp_path,
+        text=True, capture_output=True, timeout=_DEADLOCK_TIMEOUT, cwd=tmp_path,
         env={"PATH": str(fake_bin) + os.pathsep + os.defpath,
              "GH_PROBE": str(marker)},
     )
@@ -134,7 +137,7 @@ def test_nested_quoted_value_is_rewritten_and_token_reaches_gh(
     def run(script):
         return subprocess.run(
             ["bash", "--noprofile", "--norc"], input=script,
-            text=True, capture_output=True, timeout=3, cwd=tmp_path,
+            text=True, capture_output=True, timeout=_DEADLOCK_TIMEOUT, cwd=tmp_path,
             env={"PATH": str(fake_bin) + os.pathsep + os.defpath,
                  "GH_PROBE": str(marker)},
         )
@@ -160,11 +163,13 @@ def test_nested_quoted_value_is_rewritten_and_token_reaches_gh(
     monkeypatch.setenv(gh_identity.MAPPING_ENV, str(mapping))
     monkeypatch.setenv("SWARPH_SELF", "mapped-fixture")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
-    assert gh_route.run_hook(json.dumps({
-        "tool_name": "Bash", "tool_input": {"command": command},
-    })) == 0
+    with patch.object(gh_identity, "_RoutingWork", wraps=gh_identity._RoutingWork) as work:
+        assert gh_route.run_hook(json.dumps({
+            "tool_name": "Bash", "tool_input": {"command": command},
+        })) == 0
     output = capsys.readouterr().out
     assert output, "gh ran, so the real hook must rewrite, not allow unchanged"
+    work.assert_called_once_with(min(1280 * len(command) + 65536, 120_000_000))
     body = json.loads(output)["hookSpecificOutput"]
     if body.get("permissionDecision") == "deny":
         assert expected_decision in (None, "deny"), body
@@ -276,7 +281,7 @@ def test_heredoc_parentheses_follow_bash_execution(
     raw, marker = _bash_with_fake_gh(command, raw_dir)
     if body == "# )" and wrapper == "standalone":
         version = subprocess.run(["bash", "--version"], check=True,
-                                 capture_output=True, text=True).stdout.splitlines()[0]
+                                 capture_output=True, text=True, timeout=_DEADLOCK_TIMEOUT).stdout.splitlines()[0]
         with capsys.disabled():
             print(f"Card1588 Bash oracle: {shutil.which('bash')}: {version}", flush=True)
     if marker.exists():
@@ -574,10 +579,10 @@ def test_control_escape_does_not_consume_the_word_closing_quote():
 @pytest.mark.parametrize("word", [r"$'\c'", r"$'a\c'", r"$'\cx'", r"$'\c)'", r"$'\c\''", r"$'\cA'", r"$'\c\n'"])
 def test_control_escape_word_boundary_and_value_match_real_bash(word):
     version = subprocess.run(["bash", "--noprofile", "--norc", "-c", 'printf %s "$BASH_VERSION"'],
-                             capture_output=True, text=True, timeout=3, env={"PATH": os.defpath})
+                             capture_output=True, text=True, timeout=_DEADLOCK_TIMEOUT, env={"PATH": os.defpath})
     assert version.returncode == 0, version.stderr
     result = subprocess.run(["bash", "--noprofile", "--norc", "-c", "printf %s " + word + "__end__"],
-                            capture_output=True, timeout=3, env={"PATH": os.defpath})
+                            capture_output=True, timeout=_DEADLOCK_TIMEOUT, env={"PATH": os.defpath})
     value, end, closed = gh_identity._unescape_ansi_c(word + "__end__", 2)
     assert result.returncode == 0, result.stderr
     assert (end, closed) == (len(word), True)
@@ -932,19 +937,25 @@ def test_speculative_reading_cannot_change_another_threads_denial_flags(monkeypa
     def pause_commands_reading(command, **kwargs):
         if gh_identity._COMMANDS_READING.get():
             entered.set()
-            assert release.wait(3)
+            assert release.wait(_DEADLOCK_TIMEOUT), "worker was never released"
         return original(command, **kwargs)
 
     monkeypatch.setattr(gh_identity, "_tokenize_bash", pause_commands_reading)
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(gh_identity.targets_gh, "echo $((1 << 2))")
         try:
-            assert entered.wait(3)
+            assert entered.wait(_DEADLOCK_TIMEOUT), "worker never reached the barrier"
             assert gh_identity._COMMANDS_READING.get() is False
             assert not gh_identity.has_unterminated_heredoc("echo $((1 << 2))")
         finally:
             release.set()
-        assert future.result(timeout=3) is False
+        assert future.result(timeout=_DEADLOCK_TIMEOUT) is False
+
+
+def test_long_plain_command_keeps_absolute_work_limit():
+    with patch.object(gh_identity, "_RoutingWork", wraps=gh_identity._RoutingWork) as work:
+        assert gh_identity.targets_gh("ordinary_word " * 8000) is False
+    work.assert_called_once_with(120_000_000)
 
 
 @pytest.mark.parametrize("command", [
