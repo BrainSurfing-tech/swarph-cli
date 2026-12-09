@@ -531,10 +531,13 @@ def test_restore_order_live_before_archive_and_interrupted_walk_recovery(tmp_pat
     write_order: list[str] = []
     real_atomic = ms.atomic_write_checkpoint_file
 
+    class _SimulatedInterruptedRestore(RuntimeError):
+        pass
+
     def tracking_writer(path: Path, content: str) -> None:
         write_order.append(path.name)
         if path.name == arch1 and write_order.count(arch1) == 1:
-            raise OSError("simulated interruption on first archive")
+            raise _SimulatedInterruptedRestore("simulated interruption on first archive")
         real_atomic(path, content)
 
     # Reverse os.walk file order so archives come BEFORE checkpoints.md
@@ -549,7 +552,7 @@ def test_restore_order_live_before_archive_and_interrupted_walk_recovery(tmp_pat
     monkeypatch.setattr(os, "walk", reversed_walk)
 
     with patch("subprocess.run", return_value=MagicMock(returncode=0)):
-        with pytest.raises(OSError, match="simulated interruption"):
+        with pytest.raises(_SimulatedInterruptedRestore, match="simulated interruption"):
             perform_restore(cell)
 
     # checkpoints.md was restored FIRST before any archive!
@@ -910,7 +913,7 @@ def test_assisted_memory_false_rotates_locally_and_empty_guard_skips_sync_and_ro
     assert not (repo_dir / "checkpoints.md").exists()
 
 
-def test_symlinks_refused_for_checkpoints_and_restored_txt(tmp_path, monkeypatch):
+def test_symlinks_refused_for_checkpoints_and_restored_txt(tmp_path, monkeypatch, capsys):
     import swarph_cli.commands.memory_sync as ms
     from swarph_cli.checkpoints import (
         _read_text_nofollow,
@@ -981,7 +984,7 @@ def test_symlinks_refused_for_checkpoints_and_restored_txt(tmp_path, monkeypatch
     with pytest.raises(OSError):
         seed_from_session_log(cell_link)
 
-    # perform_restore fails closed if a destination archive path is a symlink
+    # perform_restore isolates symlink archive OSError, keeps target untouched, and logs refusal
     arch_name = "checkpoints.archive-20261209T040000Z-00.md"
     restore_cwd = tmp_path / "restore_cwd"
     restore_cwd.mkdir()
@@ -998,10 +1001,11 @@ def test_symlinks_refused_for_checkpoints_and_restored_txt(tmp_path, monkeypatch
         checkpoints={"enabled": True},
     )
     monkeypatch.setattr(ms, "get_memory_repo_path", lambda c: restore_repo)
+    capsys.readouterr()
     with patch("subprocess.run", return_value=MagicMock(returncode=0)):
-        with pytest.raises(OSError, match="Refusing symlink archive path"):
-            perform_restore(load_cell(p_restore))
+        assert perform_restore(load_cell(p_restore)) is None
     assert target.read_text(encoding="utf-8") == "outside secret\n"
+    assert "Refusing symlink archive path" in capsys.readouterr().err
 
 
 # ── 6. One-shot session_log.md seed ───────────────────────────────────────────
@@ -1075,3 +1079,279 @@ def test_one_shot_seed_from_session_log_and_antigravity_isolation(tmp_path, monk
     (cwd / "checkpoints.archive-20261202T000000Z-00.md").write_text("archived\n", encoding="utf-8")
     assert seed_from_session_log(cell) is None
     assert not (cwd / "checkpoints.md").exists()
+
+
+# ── 7. F1 Failure Isolation & F2 Stale View Cleanup ──────────────────────────
+
+def test_f1_memory_sync_isolates_symlinked_session_log_and_syncs_other_files(tmp_path, monkeypatch, capsys):
+    import swarph_cli.commands.memory_sync as ms
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("do-not-touch\n", encoding="utf-8")
+
+    # Case A1 (assisted_memory: false): symlinked session_log.md + rotatable checkpoints.md
+    cwd_a1 = tmp_path / "cwd_a1"
+    cwd_a1.mkdir()
+    try:
+        (cwd_a1 / "session_log.md").symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks not permitted in this environment")
+    (cwd_a1 / "checkpoints.md").write_text("\n".join(f"cp-{i}" for i in range(55)) + "\n", encoding="utf-8")
+    p_a1 = _write_cell_yaml(
+        tmp_path / "a1.yaml",
+        provider="codex",
+        cwd=cwd_a1,
+        assisted_memory={"enabled": False},
+        checkpoints={"enabled": True, "max_lines": 50},
+    )
+    assert run_memory_sync([str(p_a1)]) == 0
+    assert outside.read_text(encoding="utf-8") == "do-not-touch\n"
+    assert not (cwd_a1 / "checkpoints.md").exists()
+    assert len(list(cwd_a1.glob("checkpoints.archive-*.md"))) == 1
+    capsys.readouterr()
+
+    # Case A2 (assisted_memory: false): symlinked session_log.md without checkpoints.md -> logs refusal, returns 0
+    cwd_a2 = tmp_path / "cwd_a2"
+    cwd_a2.mkdir()
+    (cwd_a2 / "session_log.md").symlink_to(outside)
+    p_a2 = _write_cell_yaml(
+        tmp_path / "a2.yaml",
+        provider="codex",
+        cwd=cwd_a2,
+        assisted_memory={"enabled": False},
+        checkpoints={"enabled": True, "max_lines": 50},
+    )
+    assert run_memory_sync([str(p_a2)]) == 0
+    err_a2 = capsys.readouterr().err
+    assert "Refusing symlink session_log.md" in err_a2
+    assert outside.read_text(encoding="utf-8") == "do-not-touch\n"
+    assert not (cwd_a2 / "checkpoints.md").exists()
+
+    # Case A3 (assisted_memory: false): symlinked checkpoints.md itself -> logs refusal, returns 0
+    cwd_a3 = tmp_path / "cwd_a3"
+    cwd_a3.mkdir()
+    (cwd_a3 / "checkpoints.md").symlink_to(outside)
+    p_a3 = _write_cell_yaml(
+        tmp_path / "a3.yaml",
+        provider="codex",
+        cwd=cwd_a3,
+        assisted_memory={"enabled": False},
+        checkpoints={"enabled": True, "max_lines": 50},
+    )
+    assert run_memory_sync([str(p_a3)]) == 0
+    err_a3 = capsys.readouterr().err
+    assert "Refusing symlink checkpoints.md" in err_a3
+    assert outside.read_text(encoding="utf-8") == "do-not-touch\n"
+
+    # Case B (assisted_memory: true): symlinked session_log.md does NOT block AGENTS.md + CURRENT_TASK.md sync/commit
+    cwd_b = tmp_path / "cwd_b"
+    cwd_b.mkdir()
+    (cwd_b / "AGENTS.md").write_text("# Guard\n", encoding="utf-8")
+    (cwd_b / "CURRENT_TASK.md").write_text("Important task\n", encoding="utf-8")
+    (cwd_b / "session_log.md").symlink_to(outside)
+
+    repo_dir = tmp_path / "repo_b"
+    _init_git_repo(repo_dir)
+    (repo_dir / "README.md").write_text("init\n", encoding="utf-8")
+    _git_commit_all(repo_dir, "init")
+
+    p_b = _write_cell_yaml(
+        tmp_path / "b.yaml",
+        provider="codex",
+        cwd=cwd_b,
+        assisted_memory={"enabled": True, "repo": str(repo_dir)},
+        checkpoints={"enabled": True},
+    )
+    monkeypatch.setattr(ms, "get_memory_repo_path", lambda c: repo_dir)
+
+    real_run = subprocess.run
+
+    def spy_run(cmd, *args, **kwargs):
+        if "pull" in cmd or "push" in cmd:
+            return MagicMock(returncode=0)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", spy_run)
+    capsys.readouterr()
+    assert run_memory_sync([str(p_b)]) == 0
+    err_b = capsys.readouterr().err
+    assert "Refusing symlink session_log.md" in err_b
+    assert outside.read_text(encoding="utf-8") == "do-not-touch\n"
+    assert (repo_dir / "CURRENT_TASK.md").read_text(encoding="utf-8") == "Important task\n"
+    assert (repo_dir / "AGENTS.md").read_text(encoding="utf-8") == "# Guard\n"
+    assert not (repo_dir / "checkpoints.md").exists()
+    status_out = real_run(["git", "-C", str(repo_dir), "status", "--porcelain"], capture_output=True, text=True, check=True)
+    assert status_out.stdout.strip() == ""
+
+
+def test_f1_perform_restore_isolates_symlinked_cwd_and_checkpoint_state_preserves_current_task(tmp_path, monkeypatch, capsys):
+    import swarph_cli.commands.memory_sync as ms
+
+    monkeypatch.delenv("TMUX", raising=False)
+    fake_home = tmp_path / "home"
+    fake_home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg_config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg_state"))
+
+    # Case A: symlinked cell.cwd
+    real_cwd = tmp_path / "real_cwd"
+    real_cwd.mkdir()
+    link_cwd = tmp_path / "link_cwd"
+    try:
+        link_cwd.symlink_to(real_cwd)
+    except OSError:
+        pytest.skip("symlinks not permitted in this environment")
+
+    repo_a = tmp_path / "repo_a"
+    _init_git_repo(repo_a)
+    (repo_a / "CURRENT_TASK.md").write_text("Task from repo\n", encoding="utf-8")
+    (repo_a / "AGENTS.md").write_text("# Guard from repo\n", encoding="utf-8")
+    (repo_a / "checkpoints.md").write_text("repo-cp\n", encoding="utf-8")
+    _git_commit_all(repo_a, "seed repo a")
+
+    p_a = _write_cell_yaml(
+        tmp_path / "cell_a.yaml",
+        role="codex-sym",
+        provider="codex",
+        cwd=link_cwd,
+        assisted_memory={"enabled": True, "repo": str(repo_a)},
+        checkpoints={"enabled": True},
+    )
+    monkeypatch.setattr(ms, "get_memory_repo_path", lambda c: repo_a)
+
+    capsys.readouterr()
+    with patch("subprocess.run", return_value=MagicMock(returncode=0)):
+        restored_task = perform_restore(load_cell(p_a))
+    err_a = capsys.readouterr().err
+    assert restored_task == "Task from repo\n"
+    assert (link_cwd / "CURRENT_TASK.md").read_text(encoding="utf-8") == "Task from repo\n"
+    assert (link_cwd / "AGENTS.md").read_text(encoding="utf-8") == "# Guard from repo\n"
+    assert not (link_cwd / "checkpoints.md").exists()
+    assert "checkpoints restore skipped" in err_a
+
+    # Also verify run_spawn still injects CURRENT_TASK.md via CodexMembrane.apply_task_injection
+    monkeypatch.setattr("shutil.which", lambda name: f"/bin/fake-{name}" if name == "codex" else None)
+    monkeypatch.setattr(MEMBRANES["codex"], "resolve_binary", lambda: "/bin/fake-codex")
+    monkeypatch.setattr(MEMBRANES["codex"], "pre_launch", lambda *a, **kw: None)
+    captured_argv: list[list[str]] = []
+    monkeypatch.setattr(MEMBRANES["codex"], "launch", lambda cell, binary, argv: captured_argv.append(list(argv)) or 0)
+
+    with patch("subprocess.run", return_value=MagicMock(returncode=0)):
+        rc = run_spawn([str(p_a), "--no-banner"])
+    assert rc == 0
+    assert len(captured_argv) == 1
+    agents_text = (link_cwd / "AGENTS.md").read_text(encoding="utf-8")
+    assert "Your active task is in CURRENT_TASK.md" in agents_text
+    assert "Task from repo" in agents_text
+
+    # Case B: symlinked dest_archive in non-symlink cwd
+    cwd_b = tmp_path / "cwd_b"
+    cwd_b.mkdir()
+    outside = tmp_path / "outside_b.txt"
+    outside.write_text("outside-untouched\n", encoding="utf-8")
+    arch1 = "checkpoints.archive-20261201T000000Z-00.md"
+    arch2 = "checkpoints.archive-20261202T000000Z-00.md"
+    (cwd_b / arch1).symlink_to(outside)
+
+    repo_b = tmp_path / "repo_b"
+    _init_git_repo(repo_b)
+    (repo_b / "CURRENT_TASK.md").write_text("Task B\n", encoding="utf-8")
+    (repo_b / "checkpoints.md").write_text("live-b\n", encoding="utf-8")
+    (repo_b / arch1).write_text("arch1-from-repo\n", encoding="utf-8")
+    (repo_b / arch2).write_text("arch2-from-repo\n", encoding="utf-8")
+    _git_commit_all(repo_b, "seed repo b")
+
+    p_b = _write_cell_yaml(
+        tmp_path / "cell_b.yaml",
+        role="codex-arch",
+        provider="codex",
+        cwd=cwd_b,
+        assisted_memory={"enabled": True, "repo": str(repo_b)},
+        checkpoints={"enabled": True},
+    )
+    monkeypatch.setattr(ms, "get_memory_repo_path", lambda c: repo_b)
+
+    capsys.readouterr()
+    with patch("subprocess.run", return_value=MagicMock(returncode=0)):
+        restored_b = perform_restore(load_cell(p_b))
+    err_b = capsys.readouterr().err
+    assert restored_b == "Task B\n"
+    assert outside.read_text(encoding="utf-8") == "outside-untouched\n"
+    assert "Refusing symlink archive path" in err_b
+    assert (cwd_b / "CURRENT_TASK.md").read_text(encoding="utf-8") == "Task B\n"
+    assert (cwd_b / "checkpoints.md").read_text(encoding="utf-8") == "live-b\n"
+    assert (cwd_b / arch2).read_text(encoding="utf-8") == "arch2-from-repo\n"
+
+
+def test_f2_failed_prepare_clears_or_empties_stale_restored_view(tmp_path, monkeypatch, capsys):
+    import swarph_cli.checkpoints as cp
+
+    monkeypatch.delenv("TMUX", raising=False)
+    fake_home = tmp_path / "home"
+    fake_home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg_config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg_state"))
+
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside-secret\n", encoding="utf-8")
+    (cwd / "AGENTS.md").write_text("# Guard\n", encoding="utf-8")
+    (cwd / "checkpoints.md").write_text("old-stale-entry\n", encoding="utf-8")
+
+    p_yaml = _write_cell_yaml(
+        tmp_path / "cell.yaml",
+        role="codex-f2",
+        provider="codex",
+        cwd=cwd,
+        assisted_memory={"enabled": False},
+        checkpoints={"enabled": True},
+    )
+
+    monkeypatch.setattr("shutil.which", lambda name: "/bin/fake-codex" if name == "codex" else None)
+    monkeypatch.setattr(MEMBRANES["codex"], "resolve_binary", lambda: "/bin/fake-codex")
+    monkeypatch.setattr(MEMBRANES["codex"], "pre_launch", lambda *a, **kw: None)
+    monkeypatch.setattr(MEMBRANES["codex"], "launch", lambda *a, **kw: 0)
+
+    # Part 1: Initial good run writes .checkpoints.restored.txt with old-stale-entry
+    assert run_spawn([str(p_yaml), "--no-banner"]) == 0
+    restored = cwd / ".checkpoints.restored.txt"
+    assert restored.exists()
+    assert "old-stale-entry" in restored.read_text(encoding="utf-8")
+
+    # Replace checkpoints.md with a symlink to outside.txt -> second run_spawn writes valid empty frame
+    (cwd / "checkpoints.md").unlink()
+    try:
+        (cwd / "checkpoints.md").symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks not permitted in this environment")
+
+    capsys.readouterr()
+    assert run_spawn([str(p_yaml), "--no-banner"]) == 0
+    err_1 = capsys.readouterr().err
+    assert "checkpoints restore failed" in err_1
+    assert outside.read_text(encoding="utf-8") == "outside-secret\n"
+    assert restored.exists()
+    cleared_text = restored.read_text(encoding="utf-8")
+    assert "old-stale-entry" not in cleared_text
+    n_lines, n_bytes, truncated = _parse_frame_header(cleared_text)
+    assert n_lines == 0
+    assert n_bytes == len(cleared_text.encode("utf-8"))
+    assert truncated == "false"
+    assert _extract_frame_body(cleared_text) == []
+
+    # Part 2: prepare raises RuntimeError AND atomic_write_checkpoint_file raises OSError during cleanup -> unlinks stale file
+    (cwd / "checkpoints.md").unlink()
+    restored.write_text("old-stale-entry\n", encoding="utf-8")
+    monkeypatch.setattr(cp, "prepare_checkpoints_for_spawn_with_meta", MagicMock(side_effect=RuntimeError("boom")))
+    monkeypatch.setattr(cp, "atomic_write_checkpoint_file", MagicMock(side_effect=OSError("disk full")))
+
+    capsys.readouterr()
+    assert run_spawn([str(p_yaml), "--no-banner"]) == 0
+    err_2 = capsys.readouterr().err
+    assert "checkpoints restore failed" in err_2
+    assert not restored.exists()

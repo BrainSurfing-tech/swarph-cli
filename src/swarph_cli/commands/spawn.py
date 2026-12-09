@@ -4250,6 +4250,11 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
             )
     except Exception as exc:
         print(f"swarph spawn: checkpoints restore failed: {exc}", file=sys.stderr)
+        try:
+            from swarph_cli.checkpoints import clear_stale_restored_checkpoints
+            clear_stale_restored_checkpoints(cell)
+        except Exception as clear_exc:
+            print(f"swarph spawn: checkpoints cleanup failed: {clear_exc}", file=sys.stderr)
 
     # Capture hooks — AFTER the dry-run/print-id returns so a dry-run never
     # writes lineage or live-pin state, BEFORE exec so both exist while

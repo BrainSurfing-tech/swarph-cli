@@ -555,3 +555,31 @@ def prepare_checkpoints_for_spawn(cell: Cell) -> Optional[Path]:
     """Run seed, rotation, and hardened restore for spawn when checkpoints are enabled."""
     result = prepare_checkpoints_for_spawn_with_meta(cell)
     return result.path if result is not None else None
+
+
+def clear_stale_restored_checkpoints(cell: Cell) -> Optional[Path]:
+    """Overwrite ``.checkpoints.restored.txt`` with an empty DATA frame or unlink on error."""
+    cfg = get_checkpoints_config(cell)
+    if not cfg.enabled:
+        return None
+    if cell.cwd.is_symlink():
+        print_safe(
+            f"swarph checkpoints: refusing symlink cwd while clearing restored view: {cell.cwd}",
+            stream=sys.stderr,
+        )
+        return None
+    dest = cell.cwd / ".checkpoints.restored.txt"
+    try:
+        atomic_write_checkpoint_file(dest, _format_frame([], truncated=False))
+        return dest
+    except OSError:
+        try:
+            os.unlink(dest)
+        except FileNotFoundError:
+            pass
+        except OSError as unlink_exc:
+            print_safe(
+                f"swarph checkpoints: could not clear stale {dest}: {unlink_exc}",
+                stream=sys.stderr,
+            )
+        return None
