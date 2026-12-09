@@ -23,6 +23,7 @@ from swarph_cli.console_safe import print_safe
 from swarph_cli.redact import redact_text_forced
 
 _ARCHIVE_NAME_RE = re.compile(r"^checkpoints\.archive-\d{8}T\d{6}Z-\d{2}\.md$")
+CHECKPOINTS_SYNCED_MARKER = ".checkpoints.synced"
 _ALLOWED_CONFIG_KEYS = frozenset(
     {
         "enabled",
@@ -166,6 +167,67 @@ def has_any_checkpoint_file(cwd: Path) -> bool:
     _validate_checkpoint_dir(cwd)
     live = cwd / "checkpoints.md"
     return live.exists() or live.is_symlink() or bool(list_checkpoint_archives(cwd))
+
+
+def has_checkpoints_synced_marker(cwd: Path) -> bool:
+    """Return True if ``.checkpoints.synced`` is a regular file in ``cwd``, refusing symlinks."""
+    _validate_checkpoint_dir(cwd)
+    marker = cwd / CHECKPOINTS_SYNCED_MARKER
+    if marker.is_symlink():
+        raise OSError(f"Refusing symlink checkpoints synced marker: {marker}")
+    return marker.is_file()
+
+
+def write_checkpoints_synced_marker(cwd: Path) -> Path:
+    """Atomically write ``.checkpoints.synced`` (``0o600``) in ``cwd``."""
+    _validate_checkpoint_dir(cwd)
+    marker = cwd / CHECKPOINTS_SYNCED_MARKER
+    atomic_write_checkpoint_file(marker, "synced\n")
+    return marker
+
+
+def merge_unsynced_checkpoints(cell: Cell, repo_dir: Path) -> bool:
+    """Merge unseen ``repo_dir/checkpoints.md`` ahead of local ``checkpoints.md`` once."""
+    if not get_checkpoints_config(cell).enabled:
+        return True
+    _validate_checkpoint_dir(cell.cwd)
+    if has_checkpoints_synced_marker(cell.cwd):
+        return True
+
+    repo_live = repo_dir / "checkpoints.md"
+    local_live = cell.cwd / "checkpoints.md"
+    if local_live.is_symlink():
+        raise OSError(f"Refusing symlink checkpoints.md: {local_live}")
+    if not (repo_live.is_file() and not repo_live.is_symlink()) or not local_live.exists():
+        return True
+
+    with _try_checkpoints_lock(cell.cwd) as acquired:
+        if not acquired:
+            print_safe(
+                f"swarph checkpoints: lock held in {cell.cwd}; skipping unsynced merge",
+                stream=sys.stderr,
+            )
+            return False
+        if has_checkpoints_synced_marker(cell.cwd):
+            return True
+        if local_live.is_symlink():
+            raise OSError(f"Refusing symlink checkpoints.md: {local_live}")
+        if not (repo_live.is_file() and not repo_live.is_symlink()) or not local_live.exists():
+            return True
+
+        repo_text = _read_text_nofollow(repo_live)
+        local_text = _read_text_nofollow(local_live)
+        if repo_text and local_text:
+            sep = "" if repo_text.endswith("\n") else "\n"
+            merged = repo_text + sep + local_text
+        else:
+            merged = repo_text or local_text
+        if merged and not merged.endswith("\n"):
+            merged += "\n"
+
+        atomic_write_checkpoint_file(local_live, merged)
+        write_checkpoints_synced_marker(cell.cwd)
+        return True
 
 
 def _fsync_dir_posix(directory: Path) -> None:

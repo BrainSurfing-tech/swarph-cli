@@ -1355,3 +1355,244 @@ def test_f2_failed_prepare_clears_or_empties_stale_restored_view(tmp_path, monke
     err_2 = capsys.readouterr().err
     assert "checkpoints restore failed" in err_2
     assert not restored.exists()
+
+
+# ── 8. V1 Unsynced Restore Guard (.checkpoints.synced) & Merge-Before-Stage ──
+
+def _setup_bare_and_cloned_repo(
+    tmp_path: Path, name: str, files: dict[str, str]
+) -> tuple[Path, Path]:
+    bare_repo = tmp_path / f"{name}_origin.git"
+    subprocess.run(
+        ["git", "init", "--bare", "-b", "main", str(bare_repo)],
+        check=True,
+        capture_output=True,
+    )
+    seed_repo = tmp_path / f"{name}_seed"
+    _init_git_repo(seed_repo)
+    subprocess.run(
+        ["git", "-C", str(seed_repo), "remote", "add", "origin", str(bare_repo)],
+        check=True,
+        capture_output=True,
+    )
+    for rel_path, content in files.items():
+        dest = seed_repo / rel_path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content, encoding="utf-8")
+    _git_commit_all(seed_repo, f"seed {name}")
+    subprocess.run(
+        ["git", "-C", str(seed_repo), "push", "-u", "origin", "main"],
+        check=True,
+        capture_output=True,
+    )
+    repo_dir = tmp_path / f"{name}_repo"
+    subprocess.run(
+        ["git", "clone", str(bare_repo), str(repo_dir)],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "config", "user.email", "test@example.com"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "config", "user.name", "Test User"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "config", "commit.gpgsign", "false"],
+        check=True,
+        capture_output=True,
+    )
+    return bare_repo, repo_dir
+
+
+@pytest.mark.parametrize("provider", ["grok", "vibe"])
+def test_v1_offline_spawn_then_append_then_online_sync_merges_without_loss(
+    tmp_path, monkeypatch, provider
+):
+    import swarph_cli.commands.memory_sync as ms
+
+    bare_repo, repo_dir = _setup_bare_and_cloned_repo(
+        tmp_path,
+        f"v1_{provider}",
+        {"checkpoints.md": "repo-entry-1\nrepo-entry-2\n"},
+    )
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    assert not (cwd / "checkpoints.md").exists()
+    assert not (cwd / ".checkpoints.synced").exists()
+
+    p_yaml = _write_cell_yaml(
+        tmp_path / "cell.yaml",
+        role=f"v1-{provider}",
+        provider=provider,
+        cwd=cwd,
+        assisted_memory={"enabled": True, "repo": str(bare_repo)},
+        checkpoints={"enabled": True},
+    )
+    monkeypatch.setattr(ms, "get_memory_repo_path", lambda c: repo_dir)
+
+    # Step 1 (offline spawn): pull fails -> no checkpoints.md and no .checkpoints.synced
+    real_run = subprocess.run
+
+    def fail_pull(cmd, *args, **kwargs):
+        if "pull" in cmd:
+            raise subprocess.CalledProcessError(1, "git pull")
+        return real_run(cmd, *args, **kwargs)
+
+    with patch("subprocess.run", side_effect=fail_pull):
+        assert perform_restore(load_cell(p_yaml)) is None
+    assert not (cwd / "checkpoints.md").exists()
+    assert not (cwd / ".checkpoints.synced").exists()
+
+    # Step 2 (cell appends locally)
+    (cwd / "checkpoints.md").write_text("local-entry-3\n", encoding="utf-8")
+
+    # Step 3 (online run_memory_sync): merges repo + local, pushes, writes marker, never tracks marker
+    assert run_memory_sync([str(p_yaml)]) == 0
+    expected_lines = ["repo-entry-1", "repo-entry-2", "local-entry-3"]
+    assert (cwd / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_lines
+    assert (repo_dir / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_lines
+    marker = cwd / ".checkpoints.synced"
+    assert marker.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(marker.stat().st_mode) == 0o600
+    ls_files = subprocess.run(
+        ["git", "-C", str(repo_dir), "ls-files"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert ".checkpoints.synced" not in ls_files.stdout.splitlines()
+
+    # Step 4 (second online run_memory_sync): idempotent, no duplication
+    assert run_memory_sync([str(p_yaml)]) == 0
+    assert (cwd / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_lines
+    assert (repo_dir / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_lines
+
+
+def test_v1_codex_unchanged_and_marker_excluded_from_git_and_regexes(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import swarph_cli.checkpoints as cp
+    import swarph_cli.commands.memory_sync as ms
+
+    # Case A (codex unchanged): missing AGENTS.md guard skips sync and omits .checkpoints.synced
+    bare_codex, repo_codex = _setup_bare_and_cloned_repo(
+        tmp_path,
+        "codex_case_a",
+        {"checkpoints.md": "repo-entry-1\nrepo-entry-2\n"},
+    )
+    cwd_codex = tmp_path / "cwd_codex"
+    cwd_codex.mkdir()
+    p_codex = _write_cell_yaml(
+        tmp_path / "codex.yaml",
+        role="v1-codex",
+        provider="codex",
+        cwd=cwd_codex,
+        assisted_memory={"enabled": True, "repo": str(bare_codex)},
+        checkpoints={"enabled": True},
+    )
+    monkeypatch.setattr(ms, "get_memory_repo_path", lambda c: repo_codex)
+
+    real_run = subprocess.run
+
+    def fail_pull(cmd, *args, **kwargs):
+        if "pull" in cmd:
+            raise subprocess.CalledProcessError(1, "git pull")
+        return real_run(cmd, *args, **kwargs)
+
+    with patch("subprocess.run", side_effect=fail_pull):
+        assert perform_restore(load_cell(p_codex)) is None
+    assert not (cwd_codex / ".checkpoints.synced").exists()
+
+    (cwd_codex / "checkpoints.md").write_text("local-entry-3\n", encoding="utf-8")
+    assert run_memory_sync([str(p_codex)]) == 0
+    assert (repo_codex / "checkpoints.md").read_text(encoding="utf-8").splitlines() == [
+        "repo-entry-1",
+        "repo-entry-2",
+    ]
+    assert not (cwd_codex / ".checkpoints.synced").exists()
+
+    (cwd_codex / "AGENTS.md").write_text("# Guard\n", encoding="utf-8")
+    perform_restore(load_cell(p_codex))
+    marker_codex = cwd_codex / ".checkpoints.synced"
+    assert marker_codex.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(marker_codex.stat().st_mode) == 0o600
+
+    # Case B (regex & file-list exclusion)
+    cwd_excl = tmp_path / "cwd_excl"
+    cwd_excl.mkdir()
+    (cwd_excl / ".checkpoints.synced").write_text("synced\n", encoding="utf-8")
+    (cwd_excl / "AGENTS.md").write_text("# Guard\n", encoding="utf-8")
+    p_excl = _write_cell_yaml(
+        tmp_path / "excl.yaml",
+        role="v1-excl",
+        provider="codex",
+        cwd=cwd_excl,
+        assisted_memory={"enabled": True, "repo": str(bare_codex)},
+        checkpoints={"enabled": True},
+    )
+    assert cp.is_checkpoint_rel_path((".checkpoints.synced",)) is False
+    assert cp.list_checkpoint_archives(cwd_excl) == []
+    assert cp.has_any_checkpoint_file(cwd_excl) is False
+    assert ".checkpoints.synced" not in [
+        rel for rel, _ in ms._get_files_to_sync(load_cell(p_excl))
+    ]
+
+    # Case C (brand-new repo no duplication)
+    bare_new, repo_new = _setup_bare_and_cloned_repo(
+        tmp_path,
+        "new_repo_case_c",
+        {"README.md": "# Init\n"},
+    )
+    cwd_new = tmp_path / "cwd_new"
+    cwd_new.mkdir()
+    (cwd_new / "checkpoints.md").write_text("local-only\n", encoding="utf-8")
+    p_new = _write_cell_yaml(
+        tmp_path / "new.yaml",
+        role="v1-new",
+        provider="grok",
+        cwd=cwd_new,
+        assisted_memory={"enabled": True, "repo": str(bare_new)},
+        checkpoints={"enabled": True},
+    )
+    monkeypatch.setattr(ms, "get_memory_repo_path", lambda c: repo_new)
+    assert run_memory_sync([str(p_new)]) == 0
+    assert (cwd_new / ".checkpoints.synced").is_file()
+    assert (repo_new / "checkpoints.md").read_text(encoding="utf-8").splitlines() == ["local-only"]
+    assert run_memory_sync([str(p_new)]) == 0
+    assert (repo_new / "checkpoints.md").read_text(encoding="utf-8").splitlines() == ["local-only"]
+
+    # Case D (lock held during merge prevents overwrite)
+    bare_lock, repo_lock = _setup_bare_and_cloned_repo(
+        tmp_path,
+        "lock_case_d",
+        {"checkpoints.md": "repo-1\nrepo-2\n"},
+    )
+    cwd_lock = tmp_path / "cwd_lock"
+    cwd_lock.mkdir()
+    (cwd_lock / "checkpoints.md").write_text("local-only\n", encoding="utf-8")
+    p_lock = _write_cell_yaml(
+        tmp_path / "lock.yaml",
+        role="v1-lock",
+        provider="grok",
+        cwd=cwd_lock,
+        assisted_memory={"enabled": True, "repo": str(bare_lock)},
+        checkpoints={"enabled": True},
+    )
+    monkeypatch.setattr(ms, "get_memory_repo_path", lambda c: repo_lock)
+
+    @contextmanager
+    def _held_lock(cwd_arg: Path):
+        yield False
+
+    monkeypatch.setattr(cp, "_try_checkpoints_lock", _held_lock)
+    assert run_memory_sync([str(p_lock)]) == 0
+    assert (repo_lock / "checkpoints.md").read_text(encoding="utf-8") == "repo-1\nrepo-2\n"
+    assert (cwd_lock / "checkpoints.md").read_text(encoding="utf-8") == "local-only\n"
+    assert not (cwd_lock / ".checkpoints.synced").exists()
+

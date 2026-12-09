@@ -14,10 +14,13 @@ from swarph_cli.checkpoints import (
     atomic_write_checkpoint_file,
     get_checkpoints_config,
     has_any_checkpoint_file,
+    has_checkpoints_synced_marker,
     is_checkpoint_rel_path,
     list_checkpoint_archives,
+    merge_unsynced_checkpoints,
     rotate_checkpoints,
     seed_from_session_log,
+    write_checkpoints_synced_marker,
 )
 from swarph_cli.commands.spawn import MEMBRANES
 from swarph_cli.redact import redact_text_forced
@@ -151,6 +154,10 @@ def perform_restore(cell: Cell) -> Optional[str]:
                 except OSError as exc:
                     print(f"swarph spawn: checkpoint archive restore skipped ({archive_name}): {exc}", file=sys.stderr)
                     continue
+            try:
+                write_checkpoints_synced_marker(cell.cwd)
+            except OSError as exc:
+                print(f"swarph spawn: checkpoints synced marker skipped: {exc}", file=sys.stderr)
 
     current_task = cell.cwd / "CURRENT_TASK.md"
     if current_task.exists():
@@ -214,11 +221,31 @@ def run_memory_sync(argv: list[str]) -> int:
         return 0
 
     if cfg.enabled:
+        try:
+            merge_unsynced_checkpoints(cell, repo_dir)
+        except OSError as exc:
+            print(f"swarph memory-sync: checkpoints unsynced merge skipped: {exc}", file=sys.stderr)
         _run_checkpoint_maintenance(cell)
+        try:
+            merge_unsynced_checkpoints(cell, repo_dir)
+        except OSError as exc:
+            print(f"swarph memory-sync: checkpoints unsynced merge skipped: {exc}", file=sys.stderr)
 
     files_to_sync = _get_files_to_sync(cell)
     for rel_path, abs_path in files_to_sync:
         is_cp = cfg.enabled and is_checkpoint_rel_path((rel_path,))
+        if cfg.enabled and rel_path == "checkpoints.md":
+            try:
+                synced = has_checkpoints_synced_marker(cell.cwd)
+                if not synced and (repo_dir / "checkpoints.md").is_file():
+                    print(
+                        "swarph memory-sync: refusing to stage checkpoints.md over unseen repo copy",
+                        file=sys.stderr,
+                    )
+                    continue
+            except OSError as exc:
+                print(f"swarph memory-sync: checkpoints sync check skipped ({abs_path}): {exc}", file=sys.stderr)
+                continue
         dest = repo_dir / rel_path
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -248,6 +275,12 @@ def run_memory_sync(argv: list[str]) -> int:
                 print(f"swarph memory-sync: checkpoints sync skipped ({abs_path}): {exc}", file=sys.stderr)
                 continue
             raise
+        if cfg.enabled and rel_path == "checkpoints.md":
+            try:
+                if not has_checkpoints_synced_marker(cell.cwd):
+                    write_checkpoints_synced_marker(cell.cwd)
+            except OSError as exc:
+                print(f"swarph memory-sync: checkpoints synced marker skipped: {exc}", file=sys.stderr)
 
     if cfg.enabled:
         try:
