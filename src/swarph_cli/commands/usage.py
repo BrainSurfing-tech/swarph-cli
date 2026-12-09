@@ -176,7 +176,7 @@ def _build_parser() -> argparse.ArgumentParser:
                              "readings, so its writes may differ from this "
                              "preview.")
     parser.add_argument("--team-id", help="read-xai: xAI API team UUID.")
-    parser.add_argument("--export-file", help="read-grok: local billing export (default: usage/grok-billing.json).")
+    parser.add_argument("--export-file", help="read-grok: local billing export (default: <state-root>/usage-export/grok-billing.json).")
     parser.add_argument("--key-file", type=Path,
                         help="read-xai: private 0600 Billing-read management key file.")
     parser.add_argument("--provider", help="report-run: metered provider (xai-api).")

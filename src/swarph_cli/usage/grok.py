@@ -93,7 +93,8 @@ def _read_file(path):
 
 def ingest(directory, export_file=None):
     directory = Path(directory)
-    source = Path(export_file).expanduser() if export_file else directory / "grok-billing.json"
+    source = (Path(export_file).expanduser() if export_file
+              else directory.parent / "usage-export" / "grok-billing.json")
     target = directory / "grok.json"
     if os.path.abspath(source) == os.path.abspath(target):
         raise ValueError

@@ -22,7 +22,7 @@ def billing():
 
 
 def ingest(root, data):
-    directory = root / "usage"
+    directory = root / "usage-export"
     directory.mkdir(exist_ok=True)
     (directory / "grok-billing.json").write_text(json.dumps(data))
     return run_usage(["read-grok", "--state-root", str(root)])
@@ -148,6 +148,9 @@ def test_raw_export_is_never_used_as_a_generic_pool(tmp_path, capsys):
     doc.update(provider="muse", windows={"fake-window": {"used_percentage": 95}})
     doc["ignored"] = [{"user_id": "private-marker"}]
     assert ingest(tmp_path, doc) != 0
+    usage = tmp_path / "usage"
+    usage.mkdir(exist_ok=True)
+    (usage / "grok-billing.json").write_text(json.dumps(doc))
     assert run_usage(["show", "--state-root", str(tmp_path), "--json"]) == 0
     output = capsys.readouterr().out
     assert "private-marker" not in output and "fake-window" not in output
