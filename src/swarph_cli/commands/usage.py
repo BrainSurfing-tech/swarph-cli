@@ -14,8 +14,8 @@ and the opencode Go reader, writing ``usage/opencode.json`` from
 document's ``read_at`` is that file body's ``read_at``, not the file
 mtime and not the sync clock. A window with no finite numeric percent
 (missing, non-numeric, NaN, or Infinity) is omitted, never written as
-a fresh zero. Sync does not touch google.json (agy's statusline) or
-muse.json (the daily usage-muse-daily schedule).
+a fresh zero. Sync refreshes muse.json via `muse usage --json` when Muse
+is available; google.json is still written separately by agy's statusline.
 
 Keep ``openai.json`` under the 6h STALE mark by running sync on a user
 crontab or a user systemd timer. This package installs neither. Cron's

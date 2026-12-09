@@ -1,5 +1,6 @@
 import json
 import os
+import site
 import sys
 
 import pytest
@@ -11,6 +12,7 @@ from swarph_cli.commands.usage import run_usage
 def command(tmp_path, monkeypatch):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    monkeypatch.setattr(site, "getuserbase", lambda: str(tmp_path))
     monkeypatch.setenv("PATH", str(bin_dir))
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("MESH_GATEWAY_TOKEN", raising=False)
@@ -33,6 +35,32 @@ def command(tmp_path, monkeypatch):
                           str(tmp_path / "empty"), "--opencode-file", str(tmp_path / "missing"),
                           "--gateway", "", *extra])
     return sample, stub, sync, tmp_path / "usage/muse.json"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX cron PATH")
+@pytest.mark.parametrize("layout", ["regular", "missing", "not-executable", "outside-link", "outside-bin"])
+def test_cron_userbase_lookup(command, tmp_path, monkeypatch, capsys, layout):
+    sample, stub, sync, out = command
+    bin_dir = tmp_path / "bin"
+    exe = bin_dir / "muse"
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    # Model the scheduling host: neither system directory contains Muse.
+    monkeypatch.setattr("shutil.which", lambda _: None)
+    if layout != "missing":
+        stub(f"print({json.dumps(sample)!r})")
+    if layout == "not-executable":
+        exe.chmod(0o600)
+    elif layout == "outside-link":
+        exe.rename(tmp_path / "outside")
+        exe.symlink_to(tmp_path / "outside")
+    elif layout == "outside-bin":
+        bin_dir.rename(tmp_path / "outside")
+        bin_dir.symlink_to(tmp_path / "outside", target_is_directory=True)
+    assert sync() == 0
+    if layout == "regular":
+        assert json.loads(out.read_bytes())["windows"]["week"]["used_percentage"] == 40
+    else:
+        assert not out.exists() and "binary not found" in capsys.readouterr().out
 
 
 def test_distinct_subscription_windows(command):
@@ -72,6 +100,7 @@ def test_failed_read_keeps_prior_bytes(command, case, reason, monkeypatch, capsy
 def test_root_notes_are_quoted_and_dry_run_never_executes(command, tmp_path):
     sample, stub, sync, out = command
     sample.update(hint='a "quote"', reason="line\nnext")
+    sample["allowance"]["hint"] = "not a root note"
     invoked = tmp_path / "invoked"
     stub(f"from pathlib import Path; Path({str(invoked)!r}).touch()\nprint({json.dumps(sample)!r})")
     assert sync("--dry-run") == 0

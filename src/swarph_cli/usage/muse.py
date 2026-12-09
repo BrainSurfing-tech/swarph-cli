@@ -1,8 +1,11 @@
 """Refresh a subscription snapshot via Muse's own CLI, never its auth files."""
 import json
+import os
 import shutil
+import site
 import subprocess
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from .xai import _write_snapshot
 
@@ -18,6 +21,15 @@ def _stamp(value):
 
 def refresh(directory):
     binary = shutil.which("muse")
+    if not binary and (userbase := site.getuserbase()):
+        # Cron need not have the Python user bin on PATH.
+        try:
+            user_bin = Path(userbase).resolve(strict=True) / "bin"
+            candidate = (user_bin / "muse").resolve(strict=True)
+            if candidate.is_relative_to(user_bin) and candidate.is_file() and os.access(candidate, os.X_OK):
+                binary = str(candidate)
+        except (OSError, RuntimeError):
+            pass
     if not binary:
         return "Muse skipped (binary not found)"
     try:

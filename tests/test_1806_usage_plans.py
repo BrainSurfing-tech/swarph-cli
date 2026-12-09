@@ -65,7 +65,7 @@ def test_show_names_producers_even_when_a_reading_is_missing(tmp_path, capsys):
     grok = next(line for line in listing.splitlines() if line.startswith("Grok subscription"))
     muse = next(line for line in listing.splitlines() if line.startswith("Muse"))
     assert "local Grok billing export" in grok and "missing" in grok
-    assert "usage-muse-daily" in muse and "05:45Z" in muse
+    assert "swarph usage sync" in muse and "every 4h" in muse
     assert "NO LIVE PRODUCER" not in muse
     for producer in ("lab statusline", "~/.gemini/antigravity-cli/statusline.sh", "usage sync"):
         assert producer in listing
@@ -73,7 +73,7 @@ def test_show_names_producers_even_when_a_reading_is_missing(tmp_path, capsys):
     assert rows["Antigravity"]["producer"] == "~/.gemini/antigravity-cli/statusline.sh"
     assert rows["OpenAI"]["producer"] == rows["opencode"]["producer"] == "usage sync"
     assert rows["Claude"]["producer"] == "lab statusline"
-    assert rows["Muse"]["producer"] == "usage-muse-daily (meta-muse)"
+    assert rows["Muse"]["producer"] == "swarph usage sync"
     assert rows["Muse"]["producer_live"] is True
     assert rows["Grok subscription"]["producer"] == "local Grok billing export"
     assert rows["Grok subscription"]["stale_after_hours"] == 2
@@ -95,8 +95,8 @@ def test_legacy_claude_plan_stays_unknown(tmp_path, capsys):
     assert claude["burn_per_h"] == 5
 
 
-@pytest.mark.parametrize(("age_hours", "stale"), [(25, False), (26, False), (27, True)])
-def test_muse_uses_daily_cadence(tmp_path, capsys, monkeypatch, age_hours, stale):
+@pytest.mark.parametrize(("age_hours", "stale"), [(5, False), (6, False), (7, True)])
+def test_muse_uses_sync_cadence(tmp_path, capsys, monkeypatch, age_hours, stale):
     now = datetime(2026, 11, 29, 7, tzinfo=timezone.utc)
 
     class Clock(datetime):
@@ -118,13 +118,15 @@ def test_muse_uses_daily_cadence(tmp_path, capsys, monkeypatch, age_hours, stale
         })
     rows = {row["pool"]: row for row in json.loads(_show(tmp_path, capsys, as_json=True))["rows"]}
     assert rows["Muse"]["stale"] is stale
-    assert rows["Muse"]["stale_after_hours"] == 26
+    assert rows["Muse"]["stale_after_hours"] == 6
     for pool in ("OpenAI", "opencode", "Claude", "Antigravity"):
         assert rows[pool]["stale"]
         assert rows[pool]["stale_after_hours"] == 6
 
 
-def test_sync_records_owned_plans_without_touching_statusline_or_muse(tmp_path, capsys):
+def test_sync_preserves_statusline_and_absent_muse(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr("site.getuserbase", lambda: str(tmp_path))
     usage = tmp_path / "usage"
     google = usage / "google.json"
     _write(google, {
