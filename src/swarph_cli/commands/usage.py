@@ -214,10 +214,11 @@ def _run_show(args) -> int:
 
 
 def _run_sync(args) -> int:
+    from swarph_cli.usage import muse
     usage_dir = _usage_dir(args.state_root)
     if args.dry_run:
         print("swarph usage sync: dry-run: previewing the EXISTING usage "
-              "files (a real run first refreshes the openai/opencode "
+              "files (a real run first refreshes the openai/opencode and Muse "
               "readings, so its writes may differ); zero writes of any "
               "kind.")
     else:
@@ -242,6 +243,7 @@ def _run_sync(args) -> int:
                 f"{name} {entry['used_percentage']:.1f}%"
                 for name, entry in sorted(opencode["windows"].items()))
             print(f"swarph usage sync: wrote {opencode['path']} ({windows}).")
+        print("swarph usage sync:", muse.refresh(usage_dir))
     return _run_roster_push(args, usage_dir, dry_run=args.dry_run)
 
 
