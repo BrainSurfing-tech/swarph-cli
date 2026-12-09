@@ -14,8 +14,8 @@ and the opencode Go reader, writing ``usage/opencode.json`` from
 document's ``read_at`` is that file body's ``read_at``, not the file
 mtime and not the sync clock. A window with no finite numeric percent
 (missing, non-numeric, NaN, or Infinity) is omitted, never written as
-a fresh zero. Sync does not touch google.json (agy's statusline) or
-muse.json (the daily usage-muse-daily schedule).
+a fresh zero. Sync refreshes muse.json via `muse usage --json` when Muse
+is available; google.json is still written separately by agy's statusline.
 
 Keep ``openai.json`` under the 6h STALE mark by running sync on a user
 crontab or a user systemd timer. This package installs neither. Cron's
@@ -218,10 +218,11 @@ def _run_show(args) -> int:
 
 
 def _run_sync(args) -> int:
+    from swarph_cli.usage import muse
     usage_dir = _usage_dir(args.state_root)
     if args.dry_run:
         print("swarph usage sync: dry-run: previewing the EXISTING usage "
-              "files (a real run first refreshes the openai/opencode "
+              "files (a real run first refreshes the openai/opencode and Muse "
               "readings, so its writes may differ); zero writes of any "
               "kind.")
     else:
@@ -246,6 +247,7 @@ def _run_sync(args) -> int:
                 f"{name} {entry['used_percentage']:.1f}%"
                 for name, entry in sorted(opencode["windows"].items()))
             print(f"swarph usage sync: wrote {opencode['path']} ({windows}).")
+        print("swarph usage sync:", muse.refresh(usage_dir))
     return _run_roster_push(args, usage_dir, dry_run=args.dry_run)
 
 

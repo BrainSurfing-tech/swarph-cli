@@ -23,9 +23,9 @@
     },
     {
       "pool": "Muse",
-      "producer": "usage-muse-daily (meta-muse)",
-      "cadence": "daily 05:45Z",
-      "stale_after_hours": 26,
+      "producer": "swarph usage sync",
+      "cadence": "every 4h at :13",
+      "stale_after_hours": 6,
       "cells": ["meta-muse"],
       "files": ["muse.json"],
       "providers": ["muse"]
