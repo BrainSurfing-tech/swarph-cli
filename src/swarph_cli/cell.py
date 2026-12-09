@@ -285,6 +285,9 @@ def load_cell(path: Path) -> Cell:
             f"matching {PEER_NAME_RE.pattern} (no path separators, no shell "
             f"metacharacters); got {cell.role!r}"
         )
+    from swarph_cli.checkpoints import get_checkpoints_config
+
+    get_checkpoints_config(cell)
     cell.source_path = path
     return cell
 

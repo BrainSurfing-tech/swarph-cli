@@ -452,31 +452,8 @@ def _handle_opt_out(text: str, caller: str, opt_out_reason: str) -> None:
             pass
 
 
-def redact_text(
-    text: str | None,
-    *,
-    custom_rules=None,
-    opt_out: bool = False,
-    caller: str = "unknown",
-    opt_out_reason: str = "",
-) -> str | None:
-    """Redact secret shapes from text, replacing them with typed markers.
-
-    Returns the redacted string, or None if text is None.
-    If opt_out is True or SWARPH_REDACT_OPTOUT is set, records an audit event and returns text unchanged.
-    """
-    if text is None:
-        return None
-    if not isinstance(text, str):
-        return text
-
-    is_ctx_optout = _OPT_OUT_CTX.get()
-    is_env_optout = os.environ.get("SWARPH_REDACT_OPTOUT", "").strip().lower() in ("1", "true", "yes")
-    if opt_out or is_env_optout or is_ctx_optout:
-        if not is_ctx_optout or opt_out:
-            _handle_opt_out(text, caller, opt_out_reason)
-        return text
-
+def _apply_redaction_layers(text: str, *, custom_rules=None) -> str:
+    """Apply all redaction layers unconditionally to a non-None string."""
     out = text
 
     # Layer 1: Custom Rules
@@ -519,6 +496,53 @@ def redact_text(
     # The extra pass only replaces literal text between main's redaction
     # markers. It cannot preempt, overlap or relabel an earlier replacement.
     return _replace_glued_provider_keys(out)
+
+
+def redact_text_forced(
+    text: str | None,
+    *,
+    custom_rules=None,
+    caller: str = "unknown",
+) -> str | None:
+    """Redact secret shapes from text unconditionally.
+
+    Unlike :func:`redact_text`, this ignores both ``SWARPH_REDACT_OPTOUT``
+    and ``_OPT_OUT_CTX`` and exposes no opt-out parameter.
+    """
+    _ = caller
+    if text is None:
+        return None
+    if not isinstance(text, str):
+        return text
+    return _apply_redaction_layers(text, custom_rules=custom_rules)
+
+
+def redact_text(
+    text: str | None,
+    *,
+    custom_rules=None,
+    opt_out: bool = False,
+    caller: str = "unknown",
+    opt_out_reason: str = "",
+) -> str | None:
+    """Redact secret shapes from text, replacing them with typed markers.
+
+    Returns the redacted string, or None if text is None.
+    If opt_out is True or SWARPH_REDACT_OPTOUT is set, records an audit event and returns text unchanged.
+    """
+    if text is None:
+        return None
+    if not isinstance(text, str):
+        return text
+
+    is_ctx_optout = _OPT_OUT_CTX.get()
+    is_env_optout = os.environ.get("SWARPH_REDACT_OPTOUT", "").strip().lower() in ("1", "true", "yes")
+    if opt_out or is_env_optout or is_ctx_optout:
+        if not is_ctx_optout or opt_out:
+            _handle_opt_out(text, caller, opt_out_reason)
+        return text
+
+    return _apply_redaction_layers(text, custom_rules=custom_rules)
 
 
 def redact_value(
