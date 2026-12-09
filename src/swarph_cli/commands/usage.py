@@ -130,7 +130,7 @@ def _build_parser() -> argparse.ArgumentParser:
                     "crash.",
     )
     parser.add_argument("action", nargs="?", default="show",
-                        choices=("show", "sync", "timeline", "read-grok", "read-xai", "report-run"),
+                        choices=("show", "sync", "timeline", "read-grok", "read-xai", "report-run", "record", "capacity"),
                         help="'show' prints the table (default); 'sync' runs "
                              "the Codex rollout reader into openai.json and "
                              "the opencode Go reader into opencode.json, then "
@@ -140,7 +140,11 @@ def _build_parser() -> argparse.ArgumentParser:
                              "(--card N, or --peer P --day YYYY-MM-DD); "
                              "'read-grok' ingests a local credential-free billing export; "
                              "'read-xai' refreshes the xAI API billing snapshot; "
-                             "'report-run' appends an attribution entry.")
+                             "'report-run' appends an attribution entry; 'record' appends local quota readings; "
+                             "'capacity' reports work and usage for completed quota windows.")
+    parser.add_argument("--pool", help="capacity: include only this pool")
+    parser.add_argument("--windows", type=int, help="capacity: latest N completed windows per pool")
+    parser.add_argument("--obligations-file", type=Path, help="capacity: offline board obligations export")
     parser.add_argument("--json", action="store_true",
                         help="emit the same rows as JSON.")
     parser.add_argument("--card", type=int, default=None, metavar="N",
@@ -430,6 +434,71 @@ def run_usage(argv) -> int:
     """Entry point registered as the ``usage`` verb in main._VERB_HANDLERS."""
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.action == "capacity":
+        from swarph_cli.commands.board import _obligations_list_url
+        from swarph_cli.usage.capacity import completed, render
+        if args.windows is not None and args.windows < 1:
+            parser.error("--windows must be positive")
+        def checked_rows(data):
+            batch = data["obligations"]
+            if not isinstance(batch, list) or not all(isinstance(r, dict) and type(r.get("id")) is int
+                                                      for r in batch):
+                raise ValueError
+            return batch
+
+        failed = False
+        try:
+            if args.obligations_file is not None:
+                rows = checked_rows(json.loads(args.obligations_file.read_bytes()))
+            else:
+                token = _resolve_token(_resolve_self_name(args.self_name), args.token_file)
+                cache = {}
+
+                def rows(cells):
+                    nonlocal failed
+                    result = []
+                    for cell in cells:
+                        if cell not in cache:
+                            url = _obligations_list_url(args.gateway, status="closed", holder=cell)
+                            try:
+                                status, data = _http_get_json(url, token)
+                                if not status or not 200 <= status < 300 or data.get("truncated") is not False:
+                                    raise ValueError
+                                cache[cell] = checked_rows(data)
+                            except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
+                                cache[cell] = None
+                        if cache[cell] is None:
+                            failed = True
+                            return None
+                        result.extend(cache[cell])
+                    return result
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+            rows = None
+            failed = True
+        directory = _usage_dir(args.state_root)
+        try:
+            periods = completed(directory, load_pool_map(directory), rows, now=datetime.now(timezone.utc),
+                                pool_name=args.pool, windows=args.windows)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"capacity: invalid pool or history ({type(exc).__name__})", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(periods, indent=2, allow_nan=False))
+        else:
+            render(periods)
+        if failed:
+            print("capacity: obligations unavailable for affected pools; no partial counts", file=sys.stderr)
+        return int(failed)
+    if args.action == "record":
+        from swarph_cli.usage.capacity import record
+        directory = _usage_dir(args.state_root)
+        try:
+            n = record(directory, load_pool_map(directory), datetime.now(timezone.utc))
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            print(f"swarph usage record: invalid or unreadable usage data ({type(exc).__name__})", file=sys.stderr)
+            return 1
+        print(f"{n} readings added")
+        return 0
     if args.action == "read-grok":
         from swarph_cli.usage import grok
         try:
