@@ -658,6 +658,29 @@ def test_archive_guarded_git_rm_on_guardless_membrane(tmp_path, monkeypatch):
     assert not (repo_dir / "checkpoints.md").exists()
     assert (repo_dir / arch_containing).exists()
 
+    # Empty repo/checkpoints.md with no local live and no archives must NOT run git rm
+    repo_empty = tmp_path / "repo_empty"
+    _init_git_repo(repo_empty)
+    (repo_empty / "checkpoints.md").write_text("", encoding="utf-8")
+    _git_commit_all(repo_empty, "initial empty")
+
+    cwd_empty = tmp_path / "cwd_empty"
+    cwd_empty.mkdir()
+    p_empty = _write_cell_yaml(
+        tmp_path / "cell_empty.yaml",
+        role="test-cell-empty",
+        provider="grok",
+        cwd=cwd_empty,
+        assisted_memory={"enabled": True, "repo": str(repo_empty)},
+        checkpoints={"enabled": True},
+    )
+    repo_map = {"test-cell": repo_dir, "test-cell-empty": repo_empty}
+    monkeypatch.setattr(ms, "get_memory_repo_path", lambda c: repo_map[c.role])
+    calls.clear()
+    assert run_memory_sync([str(p_empty)]) == 0
+    assert not any("rm" in c and "checkpoints.md" in c for c in calls)
+    assert (repo_empty / "checkpoints.md").exists()
+
 
 def test_strict_one_part_routing_nested_memory_checkpoints_in_claude_repo(tmp_path, monkeypatch):
     import swarph_cli.commands.memory_sync as ms
@@ -1972,7 +1995,7 @@ def test_state_table_marker_free_reconciliation_rows(tmp_path, monkeypatch):
     ]
     assert not (cwd_r11 / ".checkpoints.synced").exists()
 
-    # Row 6: Partial tail/head overlap -> [a, b, c] + [b, c, d] == [a, b, c, d]
+    # Row 6: containment-only (R not contained in L -> R + L)
     bare_r6, repo_r6 = _setup_bare_and_cloned_repo(
         tmp_path,
         "row6",
@@ -1991,9 +2014,341 @@ def test_state_table_marker_free_reconciliation_rows(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(ms, "get_memory_repo_path", lambda c: repo_r6)
     assert run_memory_sync([str(p_r6)]) == 0
-    expected_r6 = ["a", "b", "c", "d"]
+    expected_r6 = ["a", "b", "c", "b", "c", "d"]
     assert (cwd_r6 / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_r6
     assert (repo_r6 / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_r6
     assert not (cwd_r6 / ".checkpoints.synced").exists()
+    assert run_memory_sync([str(p_r6)]) == 0
+    assert (cwd_r6 / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_r6
+    assert (repo_r6 / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_r6
+
+
+@pytest.mark.parametrize("provider", ["grok", "vibe"])
+def test_o1_offline_spawn_appends_matching_tail_line_preserves_all_entries(
+    tmp_path, monkeypatch, provider
+):
+    import swarph_cli.commands.memory_sync as ms
+
+    real_run = subprocess.run
+
+    def fail_pull(cmd, *args, **kwargs):
+        if "pull" in cmd:
+            raise subprocess.CalledProcessError(1, "git pull")
+        return real_run(cmd, *args, **kwargs)
+
+    # Variant 1
+    v1_dir = tmp_path / "variant1"
+    v1_dir.mkdir()
+    bare_repo, repo_dir = _setup_bare_and_cloned_repo(
+        v1_dir,
+        f"o1_v1_{provider}",
+        {"checkpoints.md": "old-1\nold-2\n"},
+    )
+    cwd = v1_dir / "cwd"
+    cwd.mkdir()
+    p_yaml = _write_cell_yaml(
+        v1_dir / "cell.yaml",
+        role=f"o1-v1-{provider}",
+        provider=provider,
+        cwd=cwd,
+        assisted_memory={"enabled": True, "repo": str(bare_repo)},
+        checkpoints={"enabled": True},
+    )
+
+    # Variant 2 (separate subdir/repo)
+    v2_dir = tmp_path / "variant2"
+    v2_dir.mkdir()
+    bare_repo_2, repo_dir_2 = _setup_bare_and_cloned_repo(
+        v2_dir,
+        f"o1_v2_{provider}",
+        {"checkpoints.md": "status: tests green\nstatus: tests green\n"},
+    )
+    cwd_2 = v2_dir / "cwd"
+    cwd_2.mkdir()
+    p_yaml_2 = _write_cell_yaml(
+        v2_dir / "cell.yaml",
+        role=f"o1-v2-{provider}",
+        provider=provider,
+        cwd=cwd_2,
+        assisted_memory={"enabled": True, "repo": str(bare_repo_2)},
+        checkpoints={"enabled": True},
+    )
+
+    repo_map = {
+        f"o1-v1-{provider}": repo_dir,
+        f"o1-v2-{provider}": repo_dir_2,
+    }
+    monkeypatch.setattr(ms, "get_memory_repo_path", lambda c: repo_map[c.role])
+
+    # Run Variant 1
+    with patch("subprocess.run", side_effect=fail_pull):
+        assert perform_restore(load_cell(p_yaml)) is None
+    (cwd / "checkpoints.md").write_text("old-2\nnew-9\n", encoding="utf-8")
+    assert run_memory_sync([str(p_yaml)]) == 0
+    expected_v1 = ["old-1", "old-2", "old-2", "new-9"]
+    assert (cwd / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_v1
+    assert (repo_dir / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_v1
+    origin_v1 = subprocess.run(
+        ["git", "-C", str(bare_repo), "show", "main:checkpoints.md"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert origin_v1.stdout.splitlines() == expected_v1
+    assert run_memory_sync([str(p_yaml)]) == 0
+    assert (cwd / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_v1
+    assert (repo_dir / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_v1
+    origin_v1_again = subprocess.run(
+        ["git", "-C", str(bare_repo), "show", "main:checkpoints.md"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert origin_v1_again.stdout.splitlines() == expected_v1
+
+    # Run Variant 2
+    with patch("subprocess.run", side_effect=fail_pull):
+        assert perform_restore(load_cell(p_yaml_2)) is None
+    (cwd_2 / "checkpoints.md").write_text("status: tests green\nnew-9\n", encoding="utf-8")
+    assert run_memory_sync([str(p_yaml_2)]) == 0
+    expected_v2 = ["status: tests green", "status: tests green", "status: tests green", "new-9"]
+    assert (cwd_2 / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_v2
+    assert (repo_dir_2 / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_v2
+    origin_v2 = subprocess.run(
+        ["git", "-C", str(bare_repo_2), "show", "main:checkpoints.md"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert origin_v2.stdout.splitlines() == expected_v2
+    assert run_memory_sync([str(p_yaml_2)]) == 0
+    assert (cwd_2 / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_v2
+    assert (repo_dir_2 / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_v2
+    origin_v2_again = subprocess.run(
+        ["git", "-C", str(bare_repo_2), "show", "main:checkpoints.md"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert origin_v2_again.stdout.splitlines() == expected_v2
+
+
+def test_o1_repeated_line_containment_is_contiguous_not_set(tmp_path, monkeypatch):
+    from swarph_cli.checkpoints import repo_checkpoints_contained_in_archives
+    import swarph_cli.commands.memory_sync as ms
+
+    # Subcase A (non-contiguous in live file)
+    dir_a = tmp_path / "sub_a"
+    dir_a.mkdir()
+    bare_a, repo_a = _setup_bare_and_cloned_repo(
+        dir_a,
+        "sub_a",
+        {"checkpoints.md": "dup\ndup\n"},
+    )
+    cwd_a = dir_a / "cwd"
+    cwd_a.mkdir()
+    (cwd_a / "checkpoints.md").write_text("dup\nother\ndup\n", encoding="utf-8")
+    p_a = _write_cell_yaml(
+        dir_a / "cell.yaml",
+        role="o1-sub-a",
+        provider="grok",
+        cwd=cwd_a,
+        assisted_memory={"enabled": True, "repo": str(bare_a)},
+        checkpoints={"enabled": True},
+    )
+
+    # Subcase B (contiguous non-prefix in live file)
+    dir_b = tmp_path / "sub_b"
+    dir_b.mkdir()
+    bare_b, repo_b = _setup_bare_and_cloned_repo(
+        dir_b,
+        "sub_b",
+        {"checkpoints.md": "dup\ndup\n"},
+    )
+    cwd_b = dir_b / "cwd"
+    cwd_b.mkdir()
+    (cwd_b / "checkpoints.md").write_text("prefix\ndup\ndup\nnext\n", encoding="utf-8")
+    p_b = _write_cell_yaml(
+        dir_b / "cell.yaml",
+        role="o1-sub-b",
+        provider="grok",
+        cwd=cwd_b,
+        assisted_memory={"enabled": True, "repo": str(bare_b)},
+        checkpoints={"enabled": True},
+    )
+
+    # Subcase C (archive repeated-line containment)
+    dir_c = tmp_path / "sub_c"
+    dir_c.mkdir()
+    bare_c, repo_c = _setup_bare_and_cloned_repo(
+        dir_c,
+        "sub_c",
+        {"checkpoints.md": "dup\ndup\n"},
+    )
+    cwd_c = dir_c / "cwd"
+    cwd_c.mkdir()
+    p_c = _write_cell_yaml(
+        dir_c / "cell.yaml",
+        role="o1-sub-c",
+        provider="grok",
+        cwd=cwd_c,
+        assisted_memory={"enabled": True, "repo": str(bare_c)},
+        checkpoints={"enabled": True},
+    )
+
+    repo_map = {
+        "o1-sub-a": repo_a,
+        "o1-sub-b": repo_b,
+        "o1-sub-c": repo_c,
+    }
+    monkeypatch.setattr(ms, "get_memory_repo_path", lambda c: repo_map[c.role])
+
+    # Verify Subcase A
+    assert run_memory_sync([str(p_a)]) == 0
+    expected_a = ["dup", "dup", "dup", "other", "dup"]
+    assert (cwd_a / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_a
+    assert (repo_a / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_a
+    assert run_memory_sync([str(p_a)]) == 0
+    assert (cwd_a / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_a
+    assert (repo_a / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_a
+
+    # Verify Subcase B
+    assert run_memory_sync([str(p_b)]) == 0
+    expected_b = ["prefix", "dup", "dup", "next"]
+    assert (cwd_b / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_b
+    assert (repo_b / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_b
+
+    # Verify Subcase C
+    assert not (cwd_c / "checkpoints.md").exists()
+    (cwd_c / "checkpoints.archive-20261202T000000Z-00.md").write_text(
+        "dup\nother\ndup\n", encoding="utf-8"
+    )
+    assert repo_checkpoints_contained_in_archives(cwd_c, repo_c) is False
+    assert run_memory_sync([str(p_c)]) == 0
+    assert (repo_c / "checkpoints.md").read_text(encoding="utf-8").splitlines() == ["dup", "dup"]
+
+    (cwd_c / "checkpoints.archive-20261202T000000Z-01.md").write_text(
+        "pre\ndup\ndup\npost\n", encoding="utf-8"
+    )
+    assert repo_checkpoints_contained_in_archives(cwd_c, repo_c) is True
+    assert run_memory_sync([str(p_c)]) == 0
+    assert not (repo_c / "checkpoints.md").exists()
+
+
+@pytest.mark.parametrize("provider", ["grok", "vibe"])
+def test_contained_in_local_steady_state_no_duplicate_on_restore_append_sync(
+    tmp_path, monkeypatch, provider
+):
+    import swarph_cli.commands.memory_sync as ms
+
+    bare_repo, repo_dir = _setup_bare_and_cloned_repo(
+        tmp_path,
+        f"steady_{provider}",
+        {"checkpoints.md": "old-1\nold-2\n"},
+    )
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    p_yaml = _write_cell_yaml(
+        tmp_path / "cell.yaml",
+        role=f"steady-{provider}",
+        provider=provider,
+        cwd=cwd,
+        assisted_memory={"enabled": True, "repo": str(bare_repo)},
+        checkpoints={"enabled": True},
+    )
+    monkeypatch.setattr(ms, "get_memory_repo_path", lambda c: repo_dir)
+
+    assert perform_restore(load_cell(p_yaml)) is None
+    assert (cwd / "checkpoints.md").read_text(encoding="utf-8").splitlines() == ["old-1", "old-2"]
+
+    for new_line, expected in [
+        ("new-1\n", ["old-1", "old-2", "new-1"]),
+        ("new-2\n", ["old-1", "old-2", "new-1", "new-2"]),
+        ("new-3\n", ["old-1", "old-2", "new-1", "new-2", "new-3"]),
+    ]:
+        (cwd / "checkpoints.md").write_text(
+            (cwd / "checkpoints.md").read_text(encoding="utf-8") + new_line,
+            encoding="utf-8",
+        )
+        assert run_memory_sync([str(p_yaml)]) == 0
+        assert (cwd / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected
+        assert (repo_dir / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected
+        origin_show = subprocess.run(
+            ["git", "-C", str(bare_repo), "show", "main:checkpoints.md"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert origin_show.stdout.splitlines() == expected
+
+
+def test_row12_contended_lock_refuses_then_uncontended_second_sync_completes_merge(
+    tmp_path, monkeypatch, capsys
+):
+    import swarph_cli.checkpoints as cp
+    import swarph_cli.commands.memory_sync as ms
+
+    bare_repo, repo_dir = _setup_bare_and_cloned_repo(
+        tmp_path,
+        "row12_contended",
+        {"checkpoints.md": "repo-1\nrepo-2\n"},
+    )
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    (cwd / "checkpoints.md").write_text("local-only\n", encoding="utf-8")
+    p_yaml = _write_cell_yaml(
+        tmp_path / "cell.yaml",
+        role="row12-contended",
+        provider="grok",
+        cwd=cwd,
+        assisted_memory={"enabled": True, "repo": str(bare_repo)},
+        checkpoints={"enabled": True},
+    )
+    monkeypatch.setattr(ms, "get_memory_repo_path", lambda c: repo_dir)
+
+    # Run 1 (contended)
+    with cp._try_checkpoints_lock(cwd) as held:
+        assert held
+        assert run_memory_sync([str(p_yaml)]) == 0
+    err1 = capsys.readouterr().err
+    assert "swarph memory-sync: refusing to stage checkpoints.md over unseen repo copy" in err1
+    assert "lock held" in err1
+    assert (repo_dir / "checkpoints.md").read_text(encoding="utf-8") == "repo-1\nrepo-2\n"
+    origin_r1 = subprocess.run(
+        ["git", "-C", str(bare_repo), "show", "main:checkpoints.md"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert origin_r1.stdout == "repo-1\nrepo-2\n"
+    assert (cwd / "checkpoints.md").read_text(encoding="utf-8") == "local-only\n"
+
+    # Run 2 (uncontended after exiting with)
+    assert run_memory_sync([str(p_yaml)]) == 0
+    err2 = capsys.readouterr().err
+    assert "refusing to stage" not in err2
+    assert "lock held" not in err2
+    expected = ["repo-1", "repo-2", "local-only"]
+    assert (cwd / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected
+    assert (repo_dir / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected
+    origin_r2 = subprocess.run(
+        ["git", "-C", str(bare_repo), "show", "main:checkpoints.md"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert origin_r2.stdout.splitlines() == expected
+
+    # Run 3 (idempotent)
+    assert run_memory_sync([str(p_yaml)]) == 0
+    assert (cwd / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected
+    assert (repo_dir / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected
+    origin_r3 = subprocess.run(
+        ["git", "-C", str(bare_repo), "show", "main:checkpoints.md"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert origin_r3.stdout.splitlines() == expected
 
 

@@ -277,7 +277,7 @@ def run_memory_sync(argv: list[str]) -> int:
             if (
                 not cp_live.exists()
                 and not cp_live.is_symlink()
-                and list_checkpoint_archives(cell.cwd)
+                and list_checkpoint_archives(cell.cwd)  # defence in depth: only git-rm after local rotation
                 and repo_checkpoints_contained_in_archives(cell.cwd, repo_dir)
             ):
                 subprocess.run(

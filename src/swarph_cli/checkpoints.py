@@ -183,15 +183,6 @@ def _is_contiguous_sublist(needle: list[str], haystack: list[str]) -> bool:
     return any(haystack[i : i + n] == needle for i in range(len(haystack) - n + 1))
 
 
-def _longest_tail_head_overlap(repo_lines: list[str], local_lines: list[str]) -> int:
-    """Return max ``k`` such that ``repo_lines[-k:] == local_lines[:k]``."""
-    max_k = min(len(repo_lines), len(local_lines))
-    for k in range(max_k, 0, -1):
-        if repo_lines[-k:] == local_lines[:k]:
-            return k
-    return 0
-
-
 def repo_checkpoints_contained_in_archives(cwd: Path, repo_dir: Path) -> bool:
     """Return True if redacted ``repo_dir/checkpoints.md`` is empty/absent or in a local archive."""
     _validate_checkpoint_dir(cwd)
@@ -233,7 +224,7 @@ def repo_checkpoints_contained_locally(cwd: Path, repo_dir: Path) -> bool:
 
 
 def reconcile_checkpoints_with_repo(cell: Cell, repo_dir: Path) -> bool:
-    """Reconcile ``repo_dir/checkpoints.md`` into local ``checkpoints.md`` without markers."""
+    """Reconcile ``repo_dir/checkpoints.md`` into local ``checkpoints.md`` (containment-only)."""
     if not get_checkpoints_config(cell).enabled:
         return True
     _validate_checkpoint_dir(cell.cwd)
@@ -276,8 +267,7 @@ def reconcile_checkpoints_with_repo(cell: Cell, repo_dir: Path) -> bool:
         if _is_contiguous_sublist(repo_lines, local_lines):
             return True
 
-        k = _longest_tail_head_overlap(repo_lines, local_lines)
-        merged = repo_lines + local_lines[k:]
+        merged = repo_lines + local_lines
         atomic_write_checkpoint_file(local_live, "\n".join(merged) + "\n")
         return True
 
