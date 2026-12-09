@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "comment": "Cell-to-pool map (card #1445 phase 1b; posts 103194-103202). DATA, not code: `swarph usage` loads this file, and editing the map (cells, files, providers, thresholds) must never require a code change. Pools confirmed by the commander 2026-11-22: the Claude account covers droplet too (post 103196); the Cursor reading covers grok-researcher, cursor-lin, friendly-coder and grok-bot (post 103198). opencode.json is written by the Go usage reader from /var/lib/swarph-usage/opencode-go.json (DM 104684); with no file the pool still shows missing. A usage-dir dotfile override (.pools.local.json, same shape) replaces this default when present.",
+  "comment": "Cell-to-pool map (card #1445 phase 1b; posts 103194-103202). DATA, not code: `swarph usage` loads this file, and editing the map (cells, files, providers, thresholds) must never require a code change. Pools confirmed by the commander 2026-11-22: the Claude account covers droplet too (post 103196); the shared Grok subscription is mapped independently of API attribution per #1877 post 118766. opencode.json is written by the Go usage reader from /var/lib/swarph-usage/opencode-go.json (DM 104684); with no file the pool still shows missing. A usage-dir dotfile override (.pools.local.json, same shape) replaces this default when present.",
   "stale_after_hours": 6,
   "pools": [
     {
@@ -31,12 +31,11 @@
       "providers": ["muse"]
     },
     {
-      "pool": "Cursor+SuperGrok",
-      "producer": "usage-cursor-daily (cursor-lin, retired)",
-      "producer_live": false,
-      "cells": ["grok-researcher", "cursor-lin", "friendly-coder", "grok-bot"],
-      "files": ["cursor.json"],
-      "providers": ["cursor+xai-supergrok"]
+      "pool": "Grok subscription",
+      "producer": "local Grok billing export",
+      "stale_after_hours": 2,
+      "cells": ["grok-researcher", "grok-bot", "friendly-coder", "cursor-win", "cursor-lin"],
+      "files": ["grok.json"]
     },
     {
       "pool": "xAI API",
