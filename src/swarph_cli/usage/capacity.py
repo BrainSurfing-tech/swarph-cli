@@ -1,0 +1,224 @@
+"""Observed quota history; no provider credentials or producer invocations."""
+import json
+import math
+import os
+import stat
+from collections import defaultdict
+from datetime import timedelta
+
+from . import _windows_from_document, parse_time, plan_from_document
+from .timeline import held_seconds, row_outcome
+
+
+def _name(value):
+    if not value or value in {".", ".."} or any(c in value for c in "/\\:\0"):
+        raise ValueError("invalid pool or snapshot basename")
+    return value
+
+
+def _regular(path, mode):
+    if path.is_symlink():
+        raise ValueError("symlink is not a usage file")
+    flags = os.O_RDWR | os.O_CREAT | os.O_APPEND if mode == "a+" else os.O_RDONLY
+    fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("usage file is not regular")
+        if mode == "a+" and os.name == "posix":
+            if info.st_uid != os.geteuid() or info.st_nlink != 1:
+                raise ValueError("unsafe history file")
+            os.fchmod(fd, 0o600)
+        return os.fdopen(fd, mode, encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _lock(handle, write):
+    if os.name == "nt":
+        import msvcrt
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK if write else msvcrt.LK_RLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+
+
+def _readings(doc):
+    entries = doc.get("windows", {})
+    if not isinstance(entries, dict):
+        raise ValueError("invalid usage windows")
+    parsed = {w: (pct, end) for w, pct, end, *_ in _windows_from_document(doc) or []}
+    for w, entry in entries.items():
+        if not isinstance(entry, dict):
+            continue
+        parsed.setdefault(w, (None, entry.get("resets_at")))
+    for w, (pct, end) in parsed.items():
+        entry = entries.get(w, {})
+        limited = (entry.get("reached") is True or entry.get("state") == "STATE_LIMITED"
+                   if "reached" in entry or "state" in entry else None)
+        if pct is not None and (not math.isfinite(pct) or pct < 0):
+            continue
+        yield w, pct, end, limited
+
+
+def record(directory, mapping, now):
+    history = directory / "history"
+    if history.is_symlink():
+        raise ValueError("symlinked history directory")
+    history.mkdir(parents=True, mode=0o700, exist_ok=True)
+    added = 0
+    for pool in mapping["pools"]:
+        name = _name(pool["pool"])
+        pending = []
+        for filename in pool.get("files", []):
+            try:
+                with _regular(directory / _name(filename), "r") as source:
+                    doc = json.load(source)
+            except FileNotFoundError:
+                continue
+            if not isinstance(doc, dict):
+                raise ValueError("invalid usage snapshot")
+            read = parse_time(doc.get("read_at"))
+            if not read or read > now:
+                continue
+            for window, pct, end, limited in _readings(doc):
+                pending.append(dict(ts=now.isoformat(), pool=name, window=window,
+                                    used_pct=pct, resets_at=end, read_at=read.isoformat(),
+                                    plan=plan_from_document(doc), limited=limited))
+        if not pending:
+            continue
+        with _regular(history / (name + ".jsonl"), "a+") as out:
+            _lock(out, True)
+            out.seek(0)
+            seen = {(r["window"], r["read_at"]) for r in map(json.loads, out)}
+            for row in pending:
+                key = (row["window"], row["read_at"])
+                if key in seen:
+                    continue
+                out.write(json.dumps(row, allow_nan=False) + "\n")
+                seen.add(key)
+                added += 1
+    return added
+
+
+def _iso(t):
+    return t.isoformat().replace("+00:00", "Z") if t else None
+
+
+def _start(window, end, previous):
+    duration = {"5h": 5, "week": 168, "weekly": 168, "7d": 168, "day": 24, "daily": 24}
+    if window.lower() in duration:
+        return end - timedelta(hours=duration[window.lower()])
+    if window.lower() in {"month", "monthly"} and end.day == 1:
+        return (end - timedelta(days=1)).replace(day=1)
+    return previous
+
+
+def _work(rows, cells, shared, start, end, pct):
+    if rows is None or start is None:
+        return None, "unavailable", False
+    steps = {}
+    seen = set()
+    shared_work = False
+    for row in rows:
+        closer = row.get("closed_by")
+        closed = parse_time(row.get("closed_at"))
+        if closer not in cells or not closed or not start <= closed < end:
+            continue
+        if row["id"] in seen:
+            continue
+        seen.add(row["id"])
+        shared_work |= closer in shared
+        step = row.get("step")
+        if step not in ("build", "validate", "plan-review", "spec-review"):
+            step = "other"
+        bucket = steps.setdefault(step, {"by_outcome": {}, "held_seconds": 0})
+        outcome = row_outcome(row)
+        counts = bucket["by_outcome"]
+        counts[outcome] = counts.get(outcome, 0) + 1
+        held = held_seconds(row)
+        if held is None or bucket["held_seconds"] is None:
+            bucket["held_seconds"] = None
+        else:
+            bucket["held_seconds"] += held
+    mixed = len(steps) > 1
+    total = (sum(b["held_seconds"] for b in steps.values())
+             if all(b["held_seconds"] is not None for b in steps.values()) else None)
+    for b in steps.values():
+        allocation = pct
+        if mixed:
+            allocation = pct * b["held_seconds"] / total if pct is not None and total else None
+        b["allocated_pct"] = allocation
+        b["rows_per_10pct"] = sum(b["by_outcome"].values()) * 10 / allocation if allocation else None
+    return steps, "ESTIMATE" if mixed else "single-step" if steps else "no closed rows", shared_work
+
+
+def completed(directory, mapping, rows, *, now, pool_name=None, windows=None):
+    pools = mapping["pools"]
+    if pool_name and pool_name.casefold() not in {p["pool"].casefold() for p in pools}:
+        raise ValueError("unknown pool")
+    memberships = defaultdict(set)
+    for pool in pools:
+        for cell in pool.get("cells", []):
+            memberships[cell].add(pool["pool"])
+    shared = {c for c, names in memberships.items() if len(names) > 1}
+    history = directory / "history"
+    if history.is_symlink():
+        raise ValueError("symlinked history directory")
+    result = []
+    for pool in pools:
+        name = _name(pool["pool"])
+        if pool_name and name.casefold() != pool_name.casefold():
+            continue
+        groups = defaultdict(list)
+        try:
+            with _regular(history / (name + ".jsonl"), "r") as f:
+                _lock(f, False)
+                for sample in map(json.loads, f):
+                    end, read = parse_time(sample["resets_at"]), parse_time(sample["read_at"])
+                    if sample["pool"] == name and end and read and read < end <= now:
+                        groups[sample["window"], end].append((read, sample))
+        except FileNotFoundError:
+            continue
+        stale = timedelta(hours=pool.get("stale_after_hours", mapping["stale_after_hours"]))
+        prior = {}
+        periods = []
+        for (window, end), samples in sorted(groups.items(), key=lambda item: (item[0][1], item[0][0])):
+            start = _start(window, end, prior.get(window))
+            prior[window] = end
+            samples = sorted(((t, s) for t, s in samples if not start or start <= t),
+                             key=lambda pair: pair[0])
+            if not samples:
+                continue
+            stamps = ([start] if start else []) + [t for t, _ in samples] + [end]
+            incomplete = start is None or any(b - a > stale for a, b in zip(stamps, stamps[1:]))
+            hit = next((t for t, s in samples if s.get("limited") is True or
+                        (s["used_pct"] is not None and s["used_pct"] >= 100)), None)
+            pct = max((s["used_pct"] for _, s in samples if s["used_pct"] is not None), default=None)
+            observable = all(s["used_pct"] is not None or s.get("limited") is not None for _, s in samples)
+            steps, attribution, overlap = _work(rows, pool.get("cells", []), shared, start, end, pct)
+            periods.append(dict(pool=name, window=window, starts_at=_iso(start), resets_at=_iso(end),
+                                coverage="INCOMPLETE" if incomplete else "COMPLETE", used_pct=pct,
+                                cap_hit="yes" if hit else "unknown" if incomplete or not observable else "no",
+                                hit_at=_iso(hit), seconds_to_hit=(hit-start).total_seconds() if hit and start else None,
+                                membership="SHARED" if overlap else "not shared" if steps is not None else "unavailable",
+                                attribution=attribution, steps=steps))
+        result.extend(list(reversed(periods))[:windows])
+    return result
+
+
+def render(periods):
+    def show(value):
+        return "unavailable" if value is None else str(value)
+    for p in periods:
+        print(f"{p['pool']} / {p['window']} ending {p['resets_at']} [{p['coverage']}]: "
+              f"observed consumed %={show(p['used_pct'])}; cap hit={p['cap_hit']}; "
+              f"first hit={show(p['hit_at'])}; seconds to hit={show(p['seconds_to_hit'])}; "
+              f"work={p['attribution']}; membership={p['membership']}")
+        for step, b in sorted((p["steps"] or {}).items()):
+            print(f"  {step}: closed by outcome={b['by_outcome']}; held seconds={show(b['held_seconds'])}; "
+                  f"allocated %={show(b['allocated_pct'])}; rows per 10%={show(b['rows_per_10pct'])}")
+    if not periods:
+        print("No completed windows in recorded history.")
