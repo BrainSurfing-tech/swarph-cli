@@ -168,9 +168,7 @@ def _empty_export(root):
     return path
 
 
-@pytest.mark.parametrize("count,truncated,rc", [(0, False, 0), (1, True, 1), (1000, False, 1)])
-def test_fetch_scoped_to_closed_holder_and_rejects_partial_data(tmp_path, monkeypatch, capsys,
-                                                               count, truncated, rc):
+def test_large_holder_fetch_keeps_work_without_a_limit(tmp_path, monkeypatch, capsys):
     from urllib.parse import parse_qs, urlsplit
     from swarph_cli.commands import usage
 
@@ -178,12 +176,19 @@ def test_fetch_scoped_to_closed_holder_and_rejects_partial_data(tmp_path, monkey
     capsys.readouterr()
     seen = []
     def fetch(url, token):
-        seen.append(parse_qs(urlsplit(url).query))
-        return 200, {"obligations": [{"id": i} for i in range(count)], "truncated": truncated}
+        query = parse_qs(urlsplit(url).query)
+        seen.append(query)
+        rows = [dict(id=i, holder="gpt-ops", closed_by="gpt-ops", close_outcome="pass",
+                     step="build", closed_at="2025-12-31T12:00:00Z") for i in range(1295)]
+        rows[-1].update(taken_at="2026-01-01T01:00:00Z", closed_at="2026-01-01T01:30:00Z")
+        return 200, {"obligations": rows, "truncated": False}
     monkeypatch.setattr(usage, "_resolve_token", lambda *_: "fixture")
     monkeypatch.setattr(usage, "_http_get_json", fetch)
     assert run_usage(["capacity", "--pool", "OpenAI", "--as", "fixture", "--state-root",
-                      str(tmp_path), "--json"]) == rc
-    assert seen == [{"holder": ["gpt-ops"], "status": ["closed"], "limit": ["1000"]}]
+                      str(tmp_path), "--json"]) == 0
+    assert seen == [{"holder": ["gpt-ops"], "status": ["closed"]}]
     period, = json.loads(capsys.readouterr().out)
-    assert period["steps"] == (None if rc else {})
+    build = period["steps"]["build"]
+    assert build["by_outcome"] == {"pass": 1}
+    assert build["held_seconds"] == 1800
+    assert (build["rows_per_10pct"], build["rate_label"]) == (0.5, "ESTIMATE")

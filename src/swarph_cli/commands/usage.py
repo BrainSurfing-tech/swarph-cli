@@ -461,13 +461,10 @@ def run_usage(argv) -> int:
                         if cell not in cache:
                             url = _obligations_list_url(args.gateway, status="closed", holder=cell)
                             try:
-                                status, data = _http_get_json(url + "&limit=1000", token)
-                                if not status or not 200 <= status < 300 or data.get("truncated", False):
+                                status, data = _http_get_json(url, token)
+                                if not status or not 200 <= status < 300:
                                     raise ValueError
-                                batch = checked_rows(data)
-                                if len(batch) >= 1000:
-                                    raise ValueError
-                                cache[cell] = batch
+                                cache[cell] = checked_rows(data)
                             except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
                                 cache[cell] = None
                         if cache[cell] is None:
