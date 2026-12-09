@@ -37,19 +37,31 @@ def _argv(cell, passthrough=None):
 _INDEX_SEQ = [0]
 
 
-def _index(tmp_path: Path, workspace_root: str | None) -> Path:
+def _index(tmp_path: Path, workspace_root: str | None, prompt_count: int = 1,
+           rows: list[tuple[str, int]] | None = None) -> Path:
     """A minimal stand-in for muse's own session index.
 
     A FRESH FILE PER CALL. The first version reused one path, so a test that
     built two indexes hit `table sessions already exists` — the helper carried
     state between the cases it was meant to isolate.
+
+    `prompt_count` defaults to a RETAINED session: muse's `--last` ignores
+    zero-prompt rows (see the stub test below), so a bare row must mean "a
+    session muse would actually resume" for the older tests to keep meaning
+    what they always meant. `rows` overrides both for multi-row indexes.
     """
     _INDEX_SEQ[0] += 1
     db = tmp_path / f"session-index-{_INDEX_SEQ[0]}.db"
     con = sqlite3.connect(db)
-    con.execute("CREATE TABLE sessions (session_id TEXT, workspace_root TEXT)")
-    if workspace_root is not None:
-        con.execute("INSERT INTO sessions VALUES ('sid-1', ?)", (workspace_root,))
+    con.execute(
+        "CREATE TABLE sessions (session_id TEXT, workspace_root TEXT, prompt_count INTEGER)"
+    )
+    if rows is None and workspace_root is not None:
+        rows = [(workspace_root, prompt_count)]
+    for i, (ws, pc) in enumerate(rows or []):
+        con.execute(
+            "INSERT INTO sessions VALUES (?, ?, ?)", (f"sid-{i}", ws, pc)
+        )
     con.commit()
     con.close()
     return db
@@ -94,6 +106,40 @@ def test_a_workspace_WITH_a_prior_session_resumes_it(tmp_path, monkeypatch):
     monkeypatch.setattr(spawn, "_MUSE_SESSION_INDEX", str(_index(tmp_path, str(tmp_path))))
     argv = _argv(_cell(tmp_path))
     assert argv == ["muse", "--disable-sandbox", "resume", "--last"]
+
+
+def test_a_workspace_with_only_a_ZERO_PROMPT_stub_starts_fresh(tmp_path, monkeypatch):
+    """>>> THE META-MUSE OUTAGE OF 2026-12-08. <<<
+
+    The #1940 cutover moved the cell's cwd; the new workspace held exactly
+    one index row — an empty session muse had created and never received a
+    prompt (``prompt_count = 0``). Existence-only counting chose
+    ``resume --last``, and muse exited 1 with "no retained sessions found
+    for this workspace": `--last` resolves over RETAINED sessions, and a
+    zero-prompt stub is not one. The pane died on arrival, every spawn.
+
+    A stub here must mean fresh. Once the fresh session takes its first
+    prompt it becomes retained and later spawns resume it — the stub row
+    stops mattering instead of bricking the cell.
+    """
+    monkeypatch.setattr(
+        spawn, "_MUSE_SESSION_INDEX",
+        str(_index(tmp_path, str(tmp_path), prompt_count=0)),
+    )
+    assert _argv(_cell(tmp_path)) == ["muse", "--disable-sandbox"]
+
+
+def test_a_stub_beside_a_retained_session_still_resumes(tmp_path, monkeypatch):
+    """>>> THE CONTROL. <<< The filter must ignore the stub, not the
+    workspace: a zero-prompt row next to a real one (the steady state after
+    the first post-move spawn) still resumes via `--last`."""
+    monkeypatch.setattr(
+        spawn, "_MUSE_SESSION_INDEX",
+        str(_index(tmp_path, None, rows=[(str(tmp_path), 0), (str(tmp_path), 3)])),
+    )
+    assert _argv(_cell(tmp_path)) == [
+        "muse", "--disable-sandbox", "resume", "--last",
+    ]
 
 
 def test_ANOTHER_workspaces_session_does_not_trigger_resume(tmp_path, monkeypatch):

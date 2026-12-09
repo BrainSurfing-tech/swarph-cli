@@ -47,15 +47,20 @@ def _index(tmp_path: Path, session_ids=()) -> Path:
     """A minimal stand-in for muse's own session index.
 
     Only the columns the code reads: ``sessions(session_id,
-    workspace_root)``. Fresh file per call so fixtures never share state.
+    workspace_root, prompt_count)``. Rows are RETAINED (prompt_count 1):
+    `--last` ignores zero-prompt stubs, so a bare row must mean a session
+    muse would actually resume. Fresh file per call so fixtures never
+    share state.
     """
     _SEQ[0] += 1
     db = tmp_path / f"pin-index-{_SEQ[0]}.db"
     con = sqlite3.connect(db)
-    con.execute("CREATE TABLE sessions (session_id TEXT, workspace_root TEXT)")
+    con.execute(
+        "CREATE TABLE sessions (session_id TEXT, workspace_root TEXT, prompt_count INTEGER)"
+    )
     for sid in session_ids:
         con.execute(
-            "INSERT INTO sessions VALUES (?, ?)", (sid, str(tmp_path))
+            "INSERT INTO sessions VALUES (?, ?, 1)", (sid, str(tmp_path))
         )
     con.commit()
     con.close()
