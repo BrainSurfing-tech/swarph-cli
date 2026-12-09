@@ -20,6 +20,8 @@ def _show(root, capsys, *, as_json=False):
 
 def test_plan_change_marks_the_pool_and_never_mixes_burn(tmp_path, capsys):
     path = tmp_path / "usage" / "cursor.json"
+    _write(path.parent / ".pools.local.json", {"pools": [
+        {"pool": "Cursor+SuperGrok", "files": ["cursor.json"]}]})
 
     def reading(hour, plan_key, plan, windows):
         _write(path, {
@@ -60,9 +62,9 @@ def test_show_names_producers_even_when_a_reading_is_missing(tmp_path, capsys):
         "windows": {"week": {"used_percentage": 80}},
     })
     listing = _show(tmp_path, capsys)
-    cursor = next(line for line in listing.splitlines() if line.startswith("Cursor+SuperGrok"))
+    grok = next(line for line in listing.splitlines() if line.startswith("Grok subscription"))
     muse = next(line for line in listing.splitlines() if line.startswith("Muse"))
-    assert "usage-cursor-daily" in cursor and "NO LIVE PRODUCER" in cursor
+    assert "local Grok billing export" in grok and "missing" in grok
     assert "usage-muse-daily" in muse and "05:45Z" in muse
     assert "NO LIVE PRODUCER" not in muse
     for producer in ("lab statusline", "~/.gemini/antigravity-cli/statusline.sh", "usage sync"):
@@ -73,8 +75,8 @@ def test_show_names_producers_even_when_a_reading_is_missing(tmp_path, capsys):
     assert rows["Claude"]["producer"] == "lab statusline"
     assert rows["Muse"]["producer"] == "usage-muse-daily (meta-muse)"
     assert rows["Muse"]["producer_live"] is True
-    assert rows["Cursor+SuperGrok"]["producer"] == "usage-cursor-daily (cursor-lin, retired)"
-    assert rows["Cursor+SuperGrok"]["producer_live"] is False
+    assert rows["Grok subscription"]["producer"] == "local Grok billing export"
+    assert rows["Grok subscription"]["stale_after_hours"] == 2
     assert rows["Muse"]["plan"] == "Muse fixture"
 
 

@@ -226,6 +226,10 @@ def test_google_quota_shape_converts_remaining_to_used(tmp_path):
 
 def test_cursor_float_percent_shown(tmp_path, capsys):
     usage_dir = _full_usage_dir(tmp_path)
+    # A site can keep its historical Cursor producer via a local map.
+    mapping = load_pool_map()
+    mapping["pools"].append({"pool": "Cursor+SuperGrok", "files": ["cursor.json"]})
+    (usage_dir / ".pools.local.json").write_text(json.dumps(mapping))
     rows = collect_rows(usage_dir=usage_dir, pool_map=load_pool_map(usage_dir),
                         now=NOW, snapshot={"readings": {}})
     cursor = [r for r in rows if r["pool"] == "Cursor+SuperGrok"][0]
@@ -302,7 +306,7 @@ def test_table_lists_all_seven_pools_in_map_order(tmp_path, capsys):
     rc = usage_cmd.run_usage(["--state-root", str(tmp_path)])
     assert rc == 0
     out = capsys.readouterr().out
-    pools = ["Claude", "Antigravity", "Muse", "Cursor+SuperGrok", "xAI API",
+    pools = ["Claude", "Antigravity", "Muse", "Grok subscription", "xAI API",
              "OpenAI", "opencode"]
     for pool in pools:
         assert pool in out
@@ -334,7 +338,10 @@ def test_pool_map_is_data_not_code(tmp_path):
     pool_map = load_pool_map()
     pools = {p["pool"]: p for p in pool_map["pools"]}
     assert set(pools) == {"Claude", "Antigravity", "Muse",
-                          "Cursor+SuperGrok", "xAI API", "OpenAI", "opencode"}
+                          "Grok subscription", "xAI API", "OpenAI", "opencode"}
+    assert set(pools["Grok subscription"]["cells"]) == {
+        "grok-researcher", "grok-bot", "friendly-coder", "cursor-win", "cursor-lin"}
+    assert pools["xAI API"]["cells"] == ["gridiron", "grok-researcher", "grok-bot", "grok-ovh"]
     assert pools["Claude"]["cells"] == ["lab-ovh", "science-claude",
                                        "drop-on-meta-edge", "gridiron",
                                        "droplet"]

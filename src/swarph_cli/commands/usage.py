@@ -130,7 +130,7 @@ def _build_parser() -> argparse.ArgumentParser:
                     "crash.",
     )
     parser.add_argument("action", nargs="?", default="show",
-                        choices=("show", "sync", "timeline", "read-xai", "report-run"),
+                        choices=("show", "sync", "timeline", "read-grok", "read-xai", "report-run"),
                         help="'show' prints the table (default); 'sync' runs "
                              "the Codex rollout reader into openai.json and "
                              "the opencode Go reader into opencode.json, then "
@@ -138,6 +138,7 @@ def _build_parser() -> argparse.ArgumentParser:
                              "quota-writer service identity; "
                              "'timeline' reads board-obligation history "
                              "(--card N, or --peer P --day YYYY-MM-DD); "
+                             "'read-grok' ingests a local credential-free billing export; "
                              "'read-xai' refreshes the xAI API billing snapshot; "
                              "'report-run' appends an attribution entry.")
     parser.add_argument("--json", action="store_true",
@@ -175,6 +176,7 @@ def _build_parser() -> argparse.ArgumentParser:
                              "readings, so its writes may differ from this "
                              "preview.")
     parser.add_argument("--team-id", help="read-xai: xAI API team UUID.")
+    parser.add_argument("--export-file", help="read-grok: local billing export (default: usage/grok-billing.json).")
     parser.add_argument("--key-file", type=Path,
                         help="read-xai: private 0600 Billing-read management key file.")
     parser.add_argument("--provider", help="report-run: metered provider (xai-api).")
@@ -428,6 +430,14 @@ def run_usage(argv) -> int:
     """Entry point registered as the ``usage`` verb in main._VERB_HANDLERS."""
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.action == "read-grok":
+        from swarph_cli.usage import grok
+        try:
+            grok.ingest(_usage_dir(args.state_root), args.export_file)
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, RuntimeError):
+            print("swarph usage read-grok: invalid or unreadable local export", file=sys.stderr)
+            return 1
+        return 0
     if args.action == "sync":
         return _run_sync(args)
     if args.action == "timeline":

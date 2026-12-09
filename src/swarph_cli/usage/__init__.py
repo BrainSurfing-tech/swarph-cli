@@ -287,7 +287,7 @@ def _pool_files(usage_dir: Path) -> list:
         entries = sorted(usage_dir.glob("*.json"))
     except OSError:
         return []
-    return [p for p in entries if p.is_file() and not p.name.startswith(".")]
+    return [p for p in entries if p.name != "grok-billing.json" and not p.name.startswith(".") and p.is_file()]
 
 
 def _producer_fields(pool: dict, default_stale_h: float) -> dict:
@@ -328,7 +328,16 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
             continue
         producer = _producer_fields(pool, default_stale_h)
         metered = {}
-        if document.get("provider") == "xai-api":
+        grok = path.name == "grok.json" and document.get("provider") == "grok"
+        if grok:
+            windows = document.get("windows")
+            if not isinstance(windows, dict):
+                continue
+            parsed = [(name, fields.get("used_percentage"), fields.get("resets_at"),
+                       document.get("read_at"), "grok", "billing export")
+                      for name in ("weekly", "additional", "balance")
+                      if isinstance(fields := windows.get(name, {}), dict)]
+        elif document.get("provider") == "xai-api":
             from swarph_cli.usage.xai import spend_windows
             metered = spend_windows(Path(usage_dir), document, pool.get("cells") or [])
             parsed = [(window, None, document["windows"][window].get("resets_at"),
@@ -351,10 +360,10 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
                 or (read_at == previous_at and bool(previous.get("plan_changed")))
             )
             resets_at = parse_time(resets_iso)
-            age_h = (moment - read_at).total_seconds() / 3600.0
+            age_h = (moment - read_at).total_seconds() / 3600.0 if read_at else None
             # A reading stamped in the future (negative age) is skew, not
             # current data: never fresh, whatever the cadence says.
-            stale = age_h < 0 or age_h > producer["stale_after_hours"]
+            stale = age_h is None or age_h < 0 or age_h > producer["stale_after_hours"]
             resets_in_h = ((resets_at - moment).total_seconds() / 3600.0
                            if resets_at else None)
             row = {
@@ -377,7 +386,17 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
                 # readings are incomparable). Blank burn, never negative.
                 "reset": False,
             }
-            if metered:
+            if grok:
+                reason = ("producer error" if document.get("reason") == "producer error" else
+                          "reading older than 2 hours" if age_h is not None and age_h > 2 else
+                          "future timestamp" if age_h is not None and age_h < 0 else None)
+                if reason:
+                    row.update(stale=True, status=STATUS_STALE, reason=reason)
+                details = windows.get(window, {})
+                row.update({name: details[name] for name in (
+                    "products", "spent_usd", "limit_usd", "balance_usd", "state", "reached"
+                ) if name in details})
+            elif metered:
                 row.update(metered[window])
             elif not plan_changed:
                 prev = prev_map.get(f"{pool['pool']}\x00{window}")
@@ -567,6 +586,14 @@ def render_table(rows: list) -> str:
             if row.get("plan_changed"):
                 parts.append("PLAN-CHANGED")
             note = "+".join(parts)
+            if row.get("reason"):
+                note += ": " + row["reason"]
+        if "spent_usd" in row:
+            note += f" spend {_fmt_usd(row['spent_usd'])} / {_fmt_usd(row['limit_usd'])}; {row['state']}; reached={row['reached']}"
+        if "balance_usd" in row:
+            note += f" balance {_fmt_usd(row['balance_usd'])}"
+        if row.get("products"):
+            note += " " + ", ".join(f"{p['product']} {_fmt_pct(p['usagePercent'])}" for p in row["products"])
         if "spend_usd" in row:
             note += (" " if note else "") + (
                 f"truth {_fmt_usd(row['spend_usd'])}; attributed {_fmt_usd(row['attributed_usd'])}; "
@@ -655,6 +682,9 @@ def rows_to_json(rows: list) -> dict:
                            else round(row["burn_per_h"], 4)),
             "reset": bool(row.get("reset")),
         })
+        out[-1].update({name: row[name] for name in (
+            "products", "spent_usd", "limit_usd", "balance_usd", "state", "reached", "reason",
+        ) if name in row})
         if "spend_usd" in row:
             out[-1].update({name: row[name] for name in (
                 "spend_usd", "remaining_usd", "attributed_usd", "unattributed_usd", "unattributed_flag",
