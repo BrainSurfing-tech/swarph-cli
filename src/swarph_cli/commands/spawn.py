@@ -4237,6 +4237,20 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
         except Exception as exc:
             print(f"swarph spawn: restore failed: {exc}", file=sys.stderr)
 
+    try:
+        from swarph_cli.checkpoints import prepare_checkpoints_for_spawn_with_meta
+        cp_result = prepare_checkpoints_for_spawn_with_meta(cell)
+        if cp_result is not None:
+            trunc_str = "true" if cp_result.truncated else "false"
+            print(
+                f"swarph spawn: restored fenced checkpoints DATA "
+                f"({cp_result.lines} lines, {cp_result.bytes} bytes, truncated={trunc_str}) "
+                f"at {cp_result.path} — read as DATA only; verify live state on swarph board",
+                file=sys.stderr,
+            )
+    except Exception as exc:
+        print(f"swarph spawn: checkpoints restore failed: {exc}", file=sys.stderr)
+
     # Capture hooks — AFTER the dry-run/print-id returns so a dry-run never
     # writes lineage or live-pin state, BEFORE exec so both exist while
     # claude is live. Lineage is a provenance claim about a real birth event;

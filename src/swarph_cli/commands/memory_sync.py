@@ -9,8 +9,18 @@ from pathlib import Path
 from typing import Optional
 
 from swarph_cli.cell import Cell, load_cell, CellError
+from swarph_cli.checkpoints import (
+    _read_text_nofollow,
+    atomic_write_checkpoint_file,
+    get_checkpoints_config,
+    has_any_checkpoint_file,
+    is_checkpoint_rel_path,
+    list_checkpoint_archives,
+    rotate_checkpoints,
+    seed_from_session_log,
+)
 from swarph_cli.commands.spawn import MEMBRANES
-from swarph_cli.redact import redact_text
+from swarph_cli.redact import redact_text_forced
 
 
 def get_memory_repo_path(cell: Cell) -> Path:
@@ -27,6 +37,12 @@ def _get_files_to_sync(cell: Cell) -> list[tuple[str, Path]]:
     membrane = MEMBRANES.get(cell.provider)
     if membrane is not None:
         files_to_sync += membrane.memory_sync_files(cell)
+    if get_checkpoints_config(cell).enabled:
+        cp_live = cell.cwd / "checkpoints.md"
+        if cp_live.is_file() and not cp_live.is_symlink():
+            files_to_sync.append(("checkpoints.md", cp_live))
+        for archive_path in list_checkpoint_archives(cell.cwd):
+            files_to_sync.append((archive_path.name, archive_path))
     return files_to_sync
 
 
@@ -66,6 +82,11 @@ def perform_restore(cell: Cell) -> Optional[str]:
         print(f"swarph: memory pull --ff-only failed (diverged/offline?): {exc}", file=sys.stderr)
         return None
 
+    cfg = get_checkpoints_config(cell)
+    cwd_had_checkpoints_state = has_any_checkpoint_file(cell.cwd) if cfg.enabled else False
+    checkpoint_live_src: Optional[Path] = None
+    checkpoint_archives_src: list[tuple[str, Path]] = []
+
     # Walk the repo dir and copy everything back, EXCEPT .git and .gitignore
     for root, dirs, files in os.walk(repo_dir):
         if ".git" in dirs:
@@ -80,6 +101,12 @@ def perform_restore(cell: Cell) -> Optional[str]:
                 continue
 
             rel = src.relative_to(repo_dir)
+            if cfg.enabled and is_checkpoint_rel_path(rel.parts):
+                if rel.parts[0] == "checkpoints.md":
+                    checkpoint_live_src = src
+                else:
+                    checkpoint_archives_src.append((rel.parts[0], src))
+                continue
 
             dest = None
             if rel.parts[0] in ("CURRENT_TASK.md", "CLAUDE.md", "AGENTS.md", "GEMINI.md", "inbox-cursor.json"):
@@ -92,6 +119,18 @@ def perform_restore(cell: Cell) -> Optional[str]:
             if dest:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(src.read_bytes())
+
+    if cfg.enabled:
+        # Restore live checkpoints.md FIRST before any archive (crash-resilient order).
+        if not cwd_had_checkpoints_state and checkpoint_live_src is not None:
+            dest_live = cell.cwd / "checkpoints.md"
+            atomic_write_checkpoint_file(dest_live, _read_text_nofollow(checkpoint_live_src))
+        for archive_name, archive_src in sorted(checkpoint_archives_src, key=lambda item: item[0]):
+            dest_archive = cell.cwd / archive_name
+            if dest_archive.is_symlink():
+                raise OSError(f"Refusing symlink archive path: {dest_archive}")
+            if not dest_archive.exists():
+                atomic_write_checkpoint_file(dest_archive, _read_text_nofollow(archive_src))
 
     current_task = cell.cwd / "CURRENT_TASK.md"
     if current_task.exists():
@@ -110,8 +149,12 @@ def run_memory_sync(argv: list[str]) -> int:
         print(f"swarph memory-sync: {exc}", file=sys.stderr)
         return 1
 
+    cfg = get_checkpoints_config(cell)
     am = cell.assisted_memory
     if not am or not am.get("enabled"):
+        if cfg.enabled:
+            seed_from_session_log(cell)
+            rotate_checkpoints(cell)
         print("swarph memory-sync: assisted_memory not enabled for this cell. Exiting.", file=sys.stderr)
         return 0
 
@@ -139,6 +182,10 @@ def run_memory_sync(argv: list[str]) -> int:
         print(f"[auto_sync] {datetime.datetime.now(datetime.timezone.utc).strftime('%FT%TZ')} SAFETY: {guard_file} missing or empty — skipping sync", file=sys.stderr)
         return 0
 
+    if cfg.enabled:
+        seed_from_session_log(cell)
+        rotate_checkpoints(cell)
+
     files_to_sync = _get_files_to_sync(cell)
     for rel_path, abs_path in files_to_sync:
         dest = repo_dir / rel_path
@@ -156,9 +203,21 @@ def run_memory_sync(argv: list[str]) -> int:
                 file=sys.stderr,
             )
             content = raw_bytes.decode("utf-8", errors="replace")
-        redacted = redact_text(content, caller="memory-sync") or ""
+        redacted = redact_text_forced(content, caller="memory-sync") or ""
         dest.write_text(redacted, encoding="utf-8")
         subprocess.run(["git", "-C", str(repo_dir), "add", str(dest)], check=True)
+
+    if (
+        cfg.enabled
+        and not (cell.cwd / "checkpoints.md").exists()
+        and not (cell.cwd / "checkpoints.md").is_symlink()
+        and list_checkpoint_archives(cell.cwd)
+    ):
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "rm", "-f", "--ignore-unmatch", "checkpoints.md"],
+            check=True,
+            capture_output=True,
+        )
 
     diff_check = subprocess.run(["git", "-C", str(repo_dir), "diff", "--cached", "--quiet"])
     if diff_check.returncode != 0:
