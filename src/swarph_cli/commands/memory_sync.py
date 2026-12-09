@@ -136,10 +136,12 @@ def perform_restore(cell: Cell) -> Optional[str]:
     if cfg.enabled and restore_checkpoints:
         # Restore live checkpoints.md FIRST before any archive (crash-resilient order).
         live_ok = True
+        live_restored = False
         if not cwd_had_checkpoints_state and checkpoint_live_src is not None:
             dest_live = cell.cwd / "checkpoints.md"
             try:
                 atomic_write_checkpoint_file(dest_live, _read_text_nofollow(checkpoint_live_src))
+                live_restored = True
             except OSError as exc:
                 live_ok = False
                 print(f"swarph spawn: checkpoints live restore skipped: {exc}", file=sys.stderr)
@@ -154,10 +156,11 @@ def perform_restore(cell: Cell) -> Optional[str]:
                 except OSError as exc:
                     print(f"swarph spawn: checkpoint archive restore skipped ({archive_name}): {exc}", file=sys.stderr)
                     continue
-            try:
-                write_checkpoints_synced_marker(cell.cwd)
-            except OSError as exc:
-                print(f"swarph spawn: checkpoints synced marker skipped: {exc}", file=sys.stderr)
+            if live_restored or checkpoint_live_src is None:
+                try:
+                    write_checkpoints_synced_marker(cell.cwd)
+                except OSError as exc:
+                    print(f"swarph spawn: checkpoints synced marker skipped: {exc}", file=sys.stderr)
 
     current_task = cell.cwd / "CURRENT_TASK.md"
     if current_task.exists():

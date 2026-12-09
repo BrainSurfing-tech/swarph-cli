@@ -1518,10 +1518,36 @@ def test_v1_codex_unchanged_and_marker_excluded_from_git_and_regexes(tmp_path, m
 
     (cwd_codex / "AGENTS.md").write_text("# Guard\n", encoding="utf-8")
     perform_restore(load_cell(p_codex))
+    assert not (cwd_codex / ".checkpoints.synced").exists()
+    assert (cwd_codex / "checkpoints.md").read_text(encoding="utf-8") == "local-entry-3\n"
+
+    assert run_memory_sync([str(p_codex)]) == 0
+    expected_codex = ["repo-entry-1", "repo-entry-2", "local-entry-3"]
+    assert (cwd_codex / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_codex
+    assert (repo_codex / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_codex
     marker_codex = cwd_codex / ".checkpoints.synced"
     assert marker_codex.is_file()
     if os.name != "nt":
         assert stat.S_IMODE(marker_codex.stat().st_mode) == 0o600
+
+    # Fresh codex cwd (only AGENTS.md, no local checkpoints.md) restores live copy and sets marker
+    cwd_codex_clean = tmp_path / "cwd_codex_clean"
+    cwd_codex_clean.mkdir()
+    (cwd_codex_clean / "AGENTS.md").write_text("# Guard\n", encoding="utf-8")
+    p_codex_clean = _write_cell_yaml(
+        tmp_path / "codex_clean.yaml",
+        role="v1-codex",
+        provider="codex",
+        cwd=cwd_codex_clean,
+        assisted_memory={"enabled": True, "repo": str(bare_codex)},
+        checkpoints={"enabled": True},
+    )
+    perform_restore(load_cell(p_codex_clean))
+    assert (cwd_codex_clean / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_codex
+    marker_clean = cwd_codex_clean / ".checkpoints.synced"
+    assert marker_clean.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(marker_clean.stat().st_mode) == 0o600
 
     # Case B (regex & file-list exclusion)
     cwd_excl = tmp_path / "cwd_excl"
@@ -1595,4 +1621,83 @@ def test_v1_codex_unchanged_and_marker_excluded_from_git_and_regexes(tmp_path, m
     assert (repo_lock / "checkpoints.md").read_text(encoding="utf-8") == "repo-1\nrepo-2\n"
     assert (cwd_lock / "checkpoints.md").read_text(encoding="utf-8") == "local-only\n"
     assert not (cwd_lock / ".checkpoints.synced").exists()
+
+
+# ── 9. V2 Respawn-Before-Sync Guard ──────────────────────────────────────────
+
+@pytest.mark.parametrize("provider", ["grok", "vibe"])
+def test_v2_offline_spawn_append_online_respawn_append_sync_preserves_all_entries(
+    tmp_path, monkeypatch, provider
+):
+    import swarph_cli.commands.memory_sync as ms
+
+    bare_repo, repo_dir = _setup_bare_and_cloned_repo(
+        tmp_path,
+        f"v2_{provider}",
+        {"checkpoints.md": "old-1\nold-2\n"},
+    )
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    assert not (cwd / "checkpoints.md").exists()
+    assert not (cwd / ".checkpoints.synced").exists()
+
+    p_yaml = _write_cell_yaml(
+        tmp_path / "cell.yaml",
+        role=f"v2-{provider}",
+        provider=provider,
+        cwd=cwd,
+        assisted_memory={"enabled": True, "repo": str(bare_repo)},
+        checkpoints={"enabled": True},
+    )
+    monkeypatch.setattr(ms, "get_memory_repo_path", lambda c: repo_dir)
+
+    # Step 1 (offline spawn 1): pull fails -> no checkpoints.md and no .checkpoints.synced
+    real_run = subprocess.run
+
+    def fail_pull(cmd, *args, **kwargs):
+        if "pull" in cmd:
+            raise subprocess.CalledProcessError(1, "git pull")
+        return real_run(cmd, *args, **kwargs)
+
+    with patch("subprocess.run", side_effect=fail_pull):
+        assert perform_restore(load_cell(p_yaml)) is None
+    assert not (cwd / "checkpoints.md").exists()
+    assert not (cwd / ".checkpoints.synced").exists()
+
+    # Step 2 (cell appends 1)
+    (cwd / "checkpoints.md").write_text("new-1\n", encoding="utf-8")
+
+    # Step 3 (online respawn 2 BEFORE first memory-sync): skips restore and leaves marker absent
+    assert perform_restore(load_cell(p_yaml)) is None
+    assert not (cwd / ".checkpoints.synced").exists()
+    assert (cwd / "checkpoints.md").read_text(encoding="utf-8") == "new-1\n"
+
+    # Step 4 (cell appends 2)
+    (cwd / "checkpoints.md").write_text(
+        (cwd / "checkpoints.md").read_text(encoding="utf-8") + "new-2\n",
+        encoding="utf-8",
+    )
+    assert (cwd / "checkpoints.md").read_text(encoding="utf-8") == "new-1\nnew-2\n"
+
+    # Step 5 (online run_memory_sync): merges all entries, commits & pushes, sets 0o600 marker
+    assert run_memory_sync([str(p_yaml)]) == 0
+    expected_lines = ["old-1", "old-2", "new-1", "new-2"]
+    assert (cwd / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_lines
+    assert (repo_dir / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_lines
+    marker = cwd / ".checkpoints.synced"
+    assert marker.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(marker.stat().st_mode) == 0o600
+    ls_files = subprocess.run(
+        ["git", "-C", str(repo_dir), "ls-files"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert ".checkpoints.synced" not in ls_files.stdout.splitlines()
+
+    # Step 6 (second online run_memory_sync): idempotent, no duplication
+    assert run_memory_sync([str(p_yaml)]) == 0
+    assert (cwd / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_lines
+    assert (repo_dir / "checkpoints.md").read_text(encoding="utf-8").splitlines() == expected_lines
 
