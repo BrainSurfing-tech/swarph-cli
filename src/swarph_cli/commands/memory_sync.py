@@ -14,13 +14,13 @@ from swarph_cli.checkpoints import (
     atomic_write_checkpoint_file,
     get_checkpoints_config,
     has_any_checkpoint_file,
-    has_checkpoints_synced_marker,
     is_checkpoint_rel_path,
     list_checkpoint_archives,
-    merge_unsynced_checkpoints,
+    reconcile_checkpoints_with_repo,
+    repo_checkpoints_contained_in_archives,
+    repo_checkpoints_contained_locally,
     rotate_checkpoints,
     seed_from_session_log,
-    write_checkpoints_synced_marker,
 )
 from swarph_cli.commands.spawn import MEMBRANES
 from swarph_cli.redact import redact_text_forced
@@ -136,12 +136,10 @@ def perform_restore(cell: Cell) -> Optional[str]:
     if cfg.enabled and restore_checkpoints:
         # Restore live checkpoints.md FIRST before any archive (crash-resilient order).
         live_ok = True
-        live_restored = False
         if not cwd_had_checkpoints_state and checkpoint_live_src is not None:
             dest_live = cell.cwd / "checkpoints.md"
             try:
                 atomic_write_checkpoint_file(dest_live, _read_text_nofollow(checkpoint_live_src))
-                live_restored = True
             except OSError as exc:
                 live_ok = False
                 print(f"swarph spawn: checkpoints live restore skipped: {exc}", file=sys.stderr)
@@ -156,11 +154,6 @@ def perform_restore(cell: Cell) -> Optional[str]:
                 except OSError as exc:
                     print(f"swarph spawn: checkpoint archive restore skipped ({archive_name}): {exc}", file=sys.stderr)
                     continue
-            if live_restored or checkpoint_live_src is None:
-                try:
-                    write_checkpoints_synced_marker(cell.cwd)
-                except OSError as exc:
-                    print(f"swarph spawn: checkpoints synced marker skipped: {exc}", file=sys.stderr)
 
     current_task = cell.cwd / "CURRENT_TASK.md"
     if current_task.exists():
@@ -225,22 +218,21 @@ def run_memory_sync(argv: list[str]) -> int:
 
     if cfg.enabled:
         try:
-            merge_unsynced_checkpoints(cell, repo_dir)
+            reconcile_checkpoints_with_repo(cell, repo_dir)
         except OSError as exc:
-            print(f"swarph memory-sync: checkpoints unsynced merge skipped: {exc}", file=sys.stderr)
+            print(f"swarph memory-sync: checkpoints reconciliation skipped: {exc}", file=sys.stderr)
         _run_checkpoint_maintenance(cell)
         try:
-            merge_unsynced_checkpoints(cell, repo_dir)
+            reconcile_checkpoints_with_repo(cell, repo_dir)
         except OSError as exc:
-            print(f"swarph memory-sync: checkpoints unsynced merge skipped: {exc}", file=sys.stderr)
+            print(f"swarph memory-sync: checkpoints reconciliation skipped: {exc}", file=sys.stderr)
 
     files_to_sync = _get_files_to_sync(cell)
     for rel_path, abs_path in files_to_sync:
         is_cp = cfg.enabled and is_checkpoint_rel_path((rel_path,))
         if cfg.enabled and rel_path == "checkpoints.md":
             try:
-                synced = has_checkpoints_synced_marker(cell.cwd)
-                if not synced and (repo_dir / "checkpoints.md").is_file():
+                if not repo_checkpoints_contained_locally(cell.cwd, repo_dir):
                     print(
                         "swarph memory-sync: refusing to stage checkpoints.md over unseen repo copy",
                         file=sys.stderr,
@@ -278,12 +270,6 @@ def run_memory_sync(argv: list[str]) -> int:
                 print(f"swarph memory-sync: checkpoints sync skipped ({abs_path}): {exc}", file=sys.stderr)
                 continue
             raise
-        if cfg.enabled and rel_path == "checkpoints.md":
-            try:
-                if not has_checkpoints_synced_marker(cell.cwd):
-                    write_checkpoints_synced_marker(cell.cwd)
-            except OSError as exc:
-                print(f"swarph memory-sync: checkpoints synced marker skipped: {exc}", file=sys.stderr)
 
     if cfg.enabled:
         try:
@@ -292,6 +278,7 @@ def run_memory_sync(argv: list[str]) -> int:
                 not cp_live.exists()
                 and not cp_live.is_symlink()
                 and list_checkpoint_archives(cell.cwd)
+                and repo_checkpoints_contained_in_archives(cell.cwd, repo_dir)
             ):
                 subprocess.run(
                     ["git", "-C", str(repo_dir), "rm", "-f", "--ignore-unmatch", "checkpoints.md"],

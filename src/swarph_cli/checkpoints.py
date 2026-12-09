@@ -23,7 +23,6 @@ from swarph_cli.console_safe import print_safe
 from swarph_cli.redact import redact_text_forced
 
 _ARCHIVE_NAME_RE = re.compile(r"^checkpoints\.archive-\d{8}T\d{6}Z-\d{2}\.md$")
-CHECKPOINTS_SYNCED_MARKER = ".checkpoints.synced"
 _ALLOWED_CONFIG_KEYS = frozenset(
     {
         "enabled",
@@ -169,64 +168,117 @@ def has_any_checkpoint_file(cwd: Path) -> bool:
     return live.exists() or live.is_symlink() or bool(list_checkpoint_archives(cwd))
 
 
-def has_checkpoints_synced_marker(cwd: Path) -> bool:
-    """Return True if ``.checkpoints.synced`` is a regular file in ``cwd``, refusing symlinks."""
+def _redacted_lines(text: str) -> list[str]:
+    """Return forced-redacted lines for content-based checkpoint comparison."""
+    return (redact_text_forced(text, caller="checkpoints-merge") or "").splitlines()
+
+
+def _is_contiguous_sublist(needle: list[str], haystack: list[str]) -> bool:
+    """Return True if ``needle`` appears as a contiguous slice of ``haystack``."""
+    if not needle:
+        return True
+    n = len(needle)
+    if n > len(haystack):
+        return False
+    return any(haystack[i : i + n] == needle for i in range(len(haystack) - n + 1))
+
+
+def _longest_tail_head_overlap(repo_lines: list[str], local_lines: list[str]) -> int:
+    """Return max ``k`` such that ``repo_lines[-k:] == local_lines[:k]``."""
+    max_k = min(len(repo_lines), len(local_lines))
+    for k in range(max_k, 0, -1):
+        if repo_lines[-k:] == local_lines[:k]:
+            return k
+    return 0
+
+
+def repo_checkpoints_contained_in_archives(cwd: Path, repo_dir: Path) -> bool:
+    """Return True if redacted ``repo_dir/checkpoints.md`` is empty/absent or in a local archive."""
     _validate_checkpoint_dir(cwd)
-    marker = cwd / CHECKPOINTS_SYNCED_MARKER
-    if marker.is_symlink():
-        raise OSError(f"Refusing symlink checkpoints synced marker: {marker}")
-    return marker.is_file()
+    repo_live = repo_dir / "checkpoints.md"
+    if repo_live.is_symlink():
+        raise OSError(f"Refusing symlink repo checkpoints.md: {repo_live}")
+    if not repo_live.exists():
+        return True
+    repo_lines = _redacted_lines(_read_text_nofollow(repo_live))
+    if not repo_lines:
+        return True
+    for archive in list_checkpoint_archives(cwd):
+        arch_lines = _redacted_lines(_read_text_nofollow(archive))
+        if _is_contiguous_sublist(repo_lines, arch_lines):
+            return True
+    return False
 
 
-def write_checkpoints_synced_marker(cwd: Path) -> Path:
-    """Atomically write ``.checkpoints.synced`` (``0o600``) in ``cwd``."""
+def repo_checkpoints_contained_locally(cwd: Path, repo_dir: Path) -> bool:
+    """Return True if redacted ``repo_dir/checkpoints.md`` is empty/absent or contained locally."""
     _validate_checkpoint_dir(cwd)
-    marker = cwd / CHECKPOINTS_SYNCED_MARKER
-    atomic_write_checkpoint_file(marker, "synced\n")
-    return marker
+    repo_live = repo_dir / "checkpoints.md"
+    if repo_live.is_symlink():
+        raise OSError(f"Refusing symlink repo checkpoints.md: {repo_live}")
+    if not repo_live.exists():
+        return True
+    repo_lines = _redacted_lines(_read_text_nofollow(repo_live))
+    if not repo_lines:
+        return True
+    if repo_checkpoints_contained_in_archives(cwd, repo_dir):
+        return True
+    local_live = cwd / "checkpoints.md"
+    if local_live.is_symlink():
+        raise OSError(f"Refusing symlink checkpoints.md: {local_live}")
+    if not local_live.exists():
+        return False
+    local_lines = _redacted_lines(_read_text_nofollow(local_live))
+    return _is_contiguous_sublist(repo_lines, local_lines)
 
 
-def merge_unsynced_checkpoints(cell: Cell, repo_dir: Path) -> bool:
-    """Merge unseen ``repo_dir/checkpoints.md`` ahead of local ``checkpoints.md`` once."""
+def reconcile_checkpoints_with_repo(cell: Cell, repo_dir: Path) -> bool:
+    """Reconcile ``repo_dir/checkpoints.md`` into local ``checkpoints.md`` without markers."""
     if not get_checkpoints_config(cell).enabled:
         return True
     _validate_checkpoint_dir(cell.cwd)
-    if has_checkpoints_synced_marker(cell.cwd):
-        return True
 
     repo_live = repo_dir / "checkpoints.md"
     local_live = cell.cwd / "checkpoints.md"
     if local_live.is_symlink():
         raise OSError(f"Refusing symlink checkpoints.md: {local_live}")
-    if not (repo_live.is_file() and not repo_live.is_symlink()) or not local_live.exists():
+    if repo_live.is_symlink():
+        raise OSError(f"Refusing symlink repo checkpoints.md: {repo_live}")
+    if not repo_live.is_file() or not local_live.exists():
+        return True
+
+    repo_lines = _redacted_lines(_read_text_nofollow(repo_live))
+    if not repo_lines:
+        return True
+    if repo_checkpoints_contained_in_archives(cell.cwd, repo_dir):
         return True
 
     with _try_checkpoints_lock(cell.cwd) as acquired:
         if not acquired:
             print_safe(
-                f"swarph checkpoints: lock held in {cell.cwd}; skipping unsynced merge",
+                f"swarph checkpoints: lock held in {cell.cwd}; skipping reconciliation",
                 stream=sys.stderr,
             )
             return False
-        if has_checkpoints_synced_marker(cell.cwd):
-            return True
         if local_live.is_symlink():
             raise OSError(f"Refusing symlink checkpoints.md: {local_live}")
-        if not (repo_live.is_file() and not repo_live.is_symlink()) or not local_live.exists():
+        if repo_live.is_symlink():
+            raise OSError(f"Refusing symlink repo checkpoints.md: {repo_live}")
+        if not repo_live.is_file() or not local_live.exists():
+            return True
+        repo_lines = _redacted_lines(_read_text_nofollow(repo_live))
+        if not repo_lines:
+            return True
+        if repo_checkpoints_contained_in_archives(cell.cwd, repo_dir):
             return True
 
-        repo_text = _read_text_nofollow(repo_live)
-        local_text = _read_text_nofollow(local_live)
-        if repo_text and local_text:
-            sep = "" if repo_text.endswith("\n") else "\n"
-            merged = repo_text + sep + local_text
-        else:
-            merged = repo_text or local_text
-        if merged and not merged.endswith("\n"):
-            merged += "\n"
+        local_lines = _redacted_lines(_read_text_nofollow(local_live))
+        if _is_contiguous_sublist(repo_lines, local_lines):
+            return True
 
-        atomic_write_checkpoint_file(local_live, merged)
-        write_checkpoints_synced_marker(cell.cwd)
+        k = _longest_tail_head_overlap(repo_lines, local_lines)
+        merged = repo_lines + local_lines[k:]
+        atomic_write_checkpoint_file(local_live, "\n".join(merged) + "\n")
         return True
 
 
