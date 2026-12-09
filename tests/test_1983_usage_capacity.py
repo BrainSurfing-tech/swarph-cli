@@ -192,3 +192,21 @@ def test_large_holder_fetch_keeps_work_without_a_limit(tmp_path, monkeypatch, ca
     assert build["by_outcome"] == {"pass": 1}
     assert build["held_seconds"] == 1800
     assert (build["rows_per_10pct"], build["rate_label"]) == (0.5, "ESTIMATE")
+
+
+@pytest.mark.parametrize("metadata", [{"truncated": True}, {}], ids=["truncated", "missing"])
+def test_holder_must_confirm_complete_before_reporting_work(tmp_path, monkeypatch, capsys, metadata):
+    from swarph_cli.commands import usage
+
+    covered(tmp_path, 0, lambda i: 20)
+    capsys.readouterr()
+    row = dict(id=1, closed_by="gpt-ops", step="build", close_outcome="pass",
+               taken_at="2026-01-01T01:00:00Z", closed_at="2026-01-01T01:30:00Z")
+    monkeypatch.setattr(usage, "_resolve_token", lambda *_: "fixture")
+    monkeypatch.setattr(usage, "_http_get_json", lambda *_: (200, {"obligations": [row], **metadata}))
+    assert run_usage(["capacity", "--pool", "OpenAI", "--as", "fixture", "--state-root",
+                      str(tmp_path), "--json"]) == 1
+    result = capsys.readouterr()
+    period, = json.loads(result.out)
+    assert (period["used_pct"], period["attribution"], period["steps"]) == (20, "unavailable", None)
+    assert "no partial counts" in result.err

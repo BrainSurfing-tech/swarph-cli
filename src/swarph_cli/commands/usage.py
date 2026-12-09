@@ -462,7 +462,7 @@ def run_usage(argv) -> int:
                             url = _obligations_list_url(args.gateway, status="closed", holder=cell)
                             try:
                                 status, data = _http_get_json(url, token)
-                                if not status or not 200 <= status < 300:
+                                if not status or not 200 <= status < 300 or data.get("truncated") is not False:
                                     raise ValueError
                                 cache[cell] = checked_rows(data)
                             except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
