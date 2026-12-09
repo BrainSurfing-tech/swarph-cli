@@ -31,6 +31,7 @@ import os
 import re
 import shlex
 import shutil
+import site
 import subprocess
 import sys
 import time
@@ -1079,6 +1080,7 @@ def _grok_env(cell: Cell) -> dict[str, str]:
     grok_dir.mkdir(parents=True, exist_ok=True)
     _link_grok_auth(grok_dir / "auth.json")
     env["HOME"] = str(cell_home)
+    env["PYTHONUSERBASE"] = site.getuserbase()
     return env
 
 
