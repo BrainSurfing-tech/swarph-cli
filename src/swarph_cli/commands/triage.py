@@ -11,7 +11,18 @@ the need card's due_at, one open row per owner, benign-in-footer, never
 close/edit/delete, scrub-before-model.
 
   swarph triage [--dry-run] [--state-file P] [--owners-file P] [--json]
-      [--as SELF] [--gateway URL] [--token-file F]
+      [--records-file PATH|-] [--as SELF] [--gateway URL] [--token-file F]
+
+--records-file replaces the board sweep. The whole UTF-8 JSONL input (max
+1 MiB) must validate before routing. Use stdin on platforms without safe
+no-follow file opens. Each object has exactly source_organ, type, confidence,
+owner_hint, item_id, evidence. Configure the organ's owner in the local
+--owners-file; the hint never sets the destination. Evidence may contain
+path (absolute or relative), finding_key, line and row_id. Only identifier
+pointers are accepted: never pass the contents of an evidence file.
+Null confidence denotes a rule match. Numeric confidence requires a
+calibrated threshold for the organ: missing rejects the file, below counts
+as split, and values at or above the threshold qualify for routing.
 
 --dry-run reads the live board and prints the routing; it sends,
 records, appends, and creates nothing. The one-a-day real-stall DM
@@ -266,11 +277,13 @@ def _board_fetcher(http_get, gateway, token):
 def _build_parser():
     p = argparse.ArgumentParser(
         prog="swarph triage",
-        description="Daily organ triage router: stuck-work findings onto "
+        description="Daily organ triage router: sensor findings onto "
                     "owner triage rows (card #1073). Appends + one-a-day "
                     "DMs only; never closes/edits/deletes.")
     p.add_argument("--dry-run", action="store_true",
                    help="print routing; send/record/append/create nothing")
+    p.add_argument("--records-file", metavar="PATH",
+                   help="route validated external sensor JSONL instead of the board sweep (- for stdin)")
     p.add_argument("--state-file", default=None,
                    help="one-a-day DM state (default shares the sweep's)")
     p.add_argument("--owners-file",
@@ -302,13 +315,6 @@ def run_triage_cmd(argv):
                   "must name their sender; --dry-run needs no identity)",
                   file=sys.stderr)
             return 2
-        resolution = resolve_token(
-            args.self_name, args.token_file,
-            identity_is_explicit=bool(args.self_name))
-        if resolution is None:
-            print("swarph triage: no token (set MESH_GATEWAY_TOKEN, pass "
-                  "--token-file, or --as a sender)", file=sys.stderr)
-            return 2
         sender = args.self_name or "(dry-run)"
         try:
             owners_map = _router.load_owners(_OWNERS_DEFAULT,
@@ -317,23 +323,53 @@ def run_triage_cmd(argv):
             print(f"swarph triage: owner map unreadable: {exc}",
                   file=sys.stderr)
             return 2
-        state_file = args.state_file or os.environ.get(
-            "SWARPH_SWEEP_STATE", _sweep._default_state_file())
+        external = None
+        if args.records_file is not None:
+            from swarph_cli.triage.external import load_records
+            try:
+                external = load_records(args.records_file, owners_map)
+            except ValueError as exc:
+                print(f"swarph triage: {exc}", file=sys.stderr)
+                return 2
+            if args.dry_run:
+                routes = [{"owner": owners_map["owners"][r["source_organ"]]["owner"],
+                           "action": _job.external_action(r),
+                           "item": r["item_detail"]} for r in external]
+                if args.json:
+                    print(json.dumps({"dry_run_records": len(routes), "routes": routes}))
+                else:
+                    for route in routes:
+                        print("DRY", route["owner"], route["action"], route["item"])
+                return 0
+        resolution = resolve_token(
+            args.self_name, args.token_file,
+            identity_is_explicit=bool(args.self_name))
+        if resolution is None:
+            print("swarph triage: no token (set MESH_GATEWAY_TOKEN, pass "
+                  "--token-file, or --as a sender)", file=sys.stderr)
+            return 2
         project_id = (args.project_id if args.project_id is not None
                       else owners_map.get("project_id", 9))
         backend = _backend.BoardBackend(
             args.gateway, resolution.token, sender,
             _mesh._http_get_json, _mesh._post_json,
-            project_id=project_id)
-        rc, summary = run_triage(
-            gateway=args.gateway, token=resolution.token, sender=sender,
-            owners_map=owners_map, state_file=state_file,
-            store_backend=backend,
-            peers_fetcher=None,
-            board_fetcher=_board_fetcher(_mesh._http_get_json,
-                                         args.gateway, resolution.token),
-            http_get=_mesh._http_get_json, http_post=_mesh._post_json,
-            now=time.time(), dry_run=args.dry_run)
+            project_id=project_id, strict_reads=external is not None)
+        if external is not None:
+            from swarph_cli.triage.rows import TriageStore
+            summary = _job.route_and_store(TriageStore(backend), owners_map, external)
+            rc = 0
+        else:
+            state_file = args.state_file or os.environ.get(
+                "SWARPH_SWEEP_STATE", _sweep._default_state_file())
+            rc, summary = run_triage(
+                gateway=args.gateway, token=resolution.token, sender=sender,
+                owners_map=owners_map, state_file=state_file,
+                store_backend=backend,
+                peers_fetcher=None,
+                board_fetcher=_board_fetcher(_mesh._http_get_json,
+                                             args.gateway, resolution.token),
+                http_get=_mesh._http_get_json, http_post=_mesh._post_json,
+                now=time.time(), dry_run=args.dry_run)
         if args.json:
             print(json.dumps(summary, indent=2))
         else:

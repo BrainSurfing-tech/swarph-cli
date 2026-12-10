@@ -57,7 +57,7 @@ class TriageStore:
         return row
 
     def append_item(self, owner: str, item_id: str, kind: str,
-                    security_first: bool = False) -> str:
+                    security_first: bool = False, item_detail: str | None = None) -> str:
         """Append one item. Returns 'appended' | 'duplicate' | 'overflow'.
 
         Carried never duplicated: an item id already on the row is left
@@ -71,9 +71,11 @@ class TriageStore:
         if len(_item_ids(posts)) >= ITEM_CAP:
             self.overflow_count += 1
             return "overflow"
-        post = self.backend.append(
-            row, body=take_accept(item_id, kind),
-            kind=("security" if security_first else kind))
+        body = take_accept(item_id, kind)
+        if item_detail is not None:
+            body += "\n" + item_detail
+        post = self.backend.append(row, body=body, kind=(
+            "item" if item_detail is not None else "security" if security_first else kind))
         self._assert_accept_added(row, post)
         return "appended"
 

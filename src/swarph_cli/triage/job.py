@@ -32,6 +32,12 @@ TYPE_REAL_STALL = "real-stall"
 TYPE_BENIGN = "confident-benign"
 
 
+def external_action(record):
+    if not record["sharp"]:
+        return "split"
+    return "footer" if record["type"] in ("benign", TYPE_BENIGN) else "route"
+
+
 def route_and_store(store, owners_map: dict, records: list[dict],
                     dm_sender=None) -> dict:
     """Route records. dm_sender(record, owner) -> bool (sent?), called only
@@ -50,11 +56,13 @@ def _route_one(store, owners_map, record, dm_sender, summary):
     sharp = bool(record.get("sharp"))
     security = bool(record.get("security"))
 
-    if item_type == TYPE_BENIGN:
-        store.count_benign(item_id)
+    detail = record.get("item_detail")
+    if ((detail is None and item_type == TYPE_BENIGN)
+            or (detail is not None and external_action(record) == "footer")):
+        store.count_benign(detail if detail is not None else item_id)
         return "benign"
 
-    if item_type == TYPE_CLOSED_RACE:
+    if detail is None and item_type == TYPE_CLOSED_RACE:
         store.count_closed_race()
         return "closed-race"
 
@@ -81,7 +89,7 @@ def _route_one(store, owners_map, record, dm_sender, summary):
         return "unrouted"
 
     outcome = store.append_item(
-        owner, item_id, item_type, security_first=security)
+        owner, item_id, item_type, security_first=security, item_detail=detail)
     summary[outcome] = summary.get(outcome, 0) + 1
 
     if (outcome == "appended" and item_type == TYPE_REAL_STALL
