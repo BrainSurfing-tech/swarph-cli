@@ -75,13 +75,14 @@ class BoardBackend:
     """
 
     def __init__(self, gateway, token, sender, http_get, http_post,
-                 project_id=9):
+                 project_id=9, strict_reads=False):
         self.gateway = gateway.rstrip("/")
         self.token = token
         self.sender = sender
         self._http_get = http_get
         self._http_post = http_post
         self.project_id = project_id
+        self.strict_reads = strict_reads
 
     @staticmethod
     def _detail(body) -> str:
@@ -95,18 +96,20 @@ class BoardBackend:
         return BackendError(
             f"{what}: gateway refused {status}: {self._detail(body)}")
 
-    def find_open_row(self, title):
+    def _list(self, path, key):
         try:
-            status, body = self._http_get(f"{self.gateway}/board/cards",
-                                          self.token)
+            status, body = self._http_get(self.gateway + path, self.token)
         except Exception:
-            return None
-        if status != 200 or not isinstance(body, dict):
-            return None
-        cards = body.get("cards")
-        if not isinstance(cards, list):
-            return None
-        for card in cards:
+            status, body = None, None
+        if status == 200 and isinstance(body, dict) and isinstance(body.get(key), list):
+            if not self.strict_reads or not body.get("truncated"):
+                return body[key]
+        if self.strict_reads:
+            raise BackendError(f"cannot establish existing triage {key}; refusing append")
+        return []
+
+    def find_open_row(self, title):
+        for card in self._list("/board/cards", "cards"):
             if (isinstance(card, dict) and card.get("title") == title
                     and card.get("stage") != "closed"):
                 return {"id": card.get("id"), "title": title,
@@ -167,16 +170,7 @@ class BoardBackend:
     def list_posts(self, row):
         if not row.get("id"):
             return []
-        try:
-            status, body = self._http_get(
-                f"{self.gateway}/board/cards/{row['id']}/thread", self.token)
-        except Exception:
-            return []
-        if status != 200 or not isinstance(body, dict):
-            return []
-        msgs = body.get("messages")
-        if not isinstance(msgs, list):
-            return []
+        msgs = self._list(f"/board/cards/{row['id']}/thread", "messages")
         return [{"id": m.get("id"), "body": m.get("content"),
                  "kind": m.get("kind")}
                 for m in msgs if isinstance(m, dict)]

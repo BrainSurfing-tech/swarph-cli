@@ -50,11 +50,12 @@ def _route_one(store, owners_map, record, dm_sender, summary):
     sharp = bool(record.get("sharp"))
     security = bool(record.get("security"))
 
-    if item_type == TYPE_BENIGN:
+    detail = record.get("item_detail")
+    if item_type == TYPE_BENIGN or (detail is not None and item_type == "benign"):
         store.count_benign(item_id)
         return "benign"
 
-    if item_type == TYPE_CLOSED_RACE:
+    if detail is None and item_type == TYPE_CLOSED_RACE:
         store.count_closed_race()
         return "closed-race"
 
@@ -81,7 +82,7 @@ def _route_one(store, owners_map, record, dm_sender, summary):
         return "unrouted"
 
     outcome = store.append_item(
-        owner, item_id, item_type, security_first=security)
+        owner, item_id, item_type, security_first=security, item_detail=detail)
     summary[outcome] = summary.get(outcome, 0) + 1
 
     if (outcome == "appended" and item_type == TYPE_REAL_STALL
