@@ -12,6 +12,7 @@ shutil.which at the cwd copy. These tests do not run sudo.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -28,6 +29,7 @@ from swarph_cli.commands import spawn
 from swarph_cli.commands.spawn import run_spawn
 
 FIXED_SESSION = "11111111-1111-4111-8111-111111111111"
+START_ID = "01a2415d-a797-70e2-bbc7-d9505b837183"
 # Absolute on Linux and Windows. which() is mocked to these in the matrix;
 # the planted-sudo test uses the real shutil.which and must not.
 SUDO = os.path.join(os.path.abspath(os.sep), "usr", "bin", "sudo")
@@ -40,6 +42,107 @@ CALLER_UID = 1000
 OS_USER_UID = 991
 
 _OMIT = object()
+
+
+def _rollout(role, sid, order):
+    root = Path.home() / ".codex" / "sessions"
+    root.mkdir(parents=True, exist_ok=True)
+    cwd = str(Path.home() / "cell-work" / role)
+    (root / f"rollout-{order}-{sid}.jsonl").write_text(json.dumps({"payload": {
+        "id": sid, "cwd": cwd, "originator": "codex_cli_rs",
+    }}))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX hand-off")
+def test_admin_model_and_session_reach_codex_start_line(monkeypatch, tmp_path, capsys):
+    role = "sec-daybreak"
+    _real_bin_path(monkeypatch, tmp_path, "sudo", "tmux")
+    _install_ids(monkeypatch, CALLER_UID, {CALLER: CALLER_UID, OS_USER: OS_USER_UID})
+    _write_cell("codex", role=role, os_user=OS_USER, approval_policy="never",
+                model="gpt-daybreak-blue-latest", session_id=START_ID)
+    assert run_spawn([role, "--dry-run"]) == 0
+    start = shlex.split(capsys.readouterr().out.splitlines()[0])
+    assert start[start.index("--model") + 1] == "gpt-daybreak-blue-latest"
+    _write_cell("codex", role=role)
+    _rollout(role, START_ID, 1)
+    _rollout(role, FIXED_SESSION, 2)
+    panes = _arm_handoff_child(monkeypatch)
+    assert run_spawn(start[start.index("spawn") + 1:]) == 0
+    name, flags = panes[0]
+    assert run_spawn([name, *flags, "--dry-run"]) == 0
+    assert capsys.readouterr().out.strip() == (
+        f"codex resume {START_ID} -C . -s workspace-write -a never -m gpt-daybreak-blue-latest"
+    )
+
+
+def test_handoff_refuses_own_codex_model(capsys):
+    _write_cell("codex", role="codex", model="cell-owned")
+    assert run_spawn(["codex", HANDOFF, "--dry-run"]) == 1
+    assert "model" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("model", ["", "the model", "-flag", "a\x7fb", "a\nb"])
+def test_codex_model_must_be_one_non_option_token(model, capsys):
+    _write_cell("codex", role="codex", model=model)
+    assert run_spawn(["codex", "--dry-run"]) == 1
+    assert "model" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX hand-off")
+def test_opaque_codex_model_survives_login_shell_transport(monkeypatch, tmp_path, capsys):
+    model = "vendor/Experimental:$NAME%20;"
+    _real_bin_path(monkeypatch, tmp_path, "sudo", "tmux")
+    _install_ids(monkeypatch, CALLER_UID, {CALLER: CALLER_UID, OS_USER: OS_USER_UID})
+    _write_cell("codex", role="codex", model=model, os_user=OS_USER)
+    assert run_spawn(["codex", "--dry-run"]) == 0
+    start = shlex.split(capsys.readouterr().out.splitlines()[0])
+    assert "$" not in start[start.index("--model") + 1]
+    _write_cell("codex", role="codex")
+    assert run_spawn([*start[start.index("spawn") + 1:], "--print-resolved"]) == 0
+    assert json.loads(capsys.readouterr().out)["argv"][-2:] == ["-m", model]
+
+
+def test_missing_pinned_codex_rollout_never_resumes_newest(capsys):
+    _write_cell("codex", role="codex", session_id=START_ID)
+    _rollout("codex", FIXED_SESSION, 2)
+    assert run_spawn(["codex", "--dry-run"]) == 1
+    output = capsys.readouterr()
+    assert START_ID in output.err and "rollout" in output.err and not output.out
+
+
+def test_codex_pin_lifecycle_is_bound_to_the_actual_launch(monkeypatch, tmp_path, capsys):
+    from swarph_cli.cell import session_state_path
+    import stat
+
+    role = "codex"
+    _write_cell("codex", role=role)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setenv("SWARPH_SPAWN", "1")
+    launched = []
+    membrane = spawn.MEMBRANES["codex"]
+    monkeypatch.setattr(membrane, "resolve_binary", lambda: "codex")
+    monkeypatch.setattr(membrane, "launch", lambda c, b, argv: launched.append(argv) or 0)
+    pin = session_state_path(role).with_suffix(".codex-pin")
+    pin.parent.mkdir(parents=True)
+    pin.write_text("stale")
+    assert run_spawn([role, "--dry-run"]) == 0
+    assert pin.read_text() == "stale"
+    assert run_spawn([role]) == 0
+    assert not pin.exists() and "no pin written" in capsys.readouterr().err
+    pin.mkdir()  # removal fails: never start a fresh provider with stale state
+    assert run_spawn([role]) == 1
+    assert len(launched) == 1
+    pin.rmdir()
+    _rollout(role, START_ID, 1)
+    assert run_spawn([role]) == 0
+    assert pin.read_text() == START_ID + "\n"
+    if os.name == "posix":
+        assert stat.S_IMODE(pin.stat().st_mode) == 0o600
+    _rollout(role, FIXED_SESSION, 2)
+    assert run_spawn([role, "--dry-run"]) == 0 and pin.read_text() == START_ID + "\n"
+    assert run_spawn([role]) == 0
+    assert launched[-1][1:3] == ["resume", FIXED_SESSION]
+    assert pin.read_text() == FIXED_SESSION + "\n"
 
 
 class _ExecReplaced(BaseException):
@@ -1144,7 +1247,7 @@ def test_handoff_child_hands_the_policy_to_the_pane(flag, expected, monkeypatch,
     created = _arm_handoff_child(monkeypatch)
 
     assert run_spawn(["codex", *flag, HANDOFF, "--no-banner"]) == 0
-    assert created == [("codex", ["--approval-policy", expected])]
+    assert created == [("codex", ["--approval-policy", expected, "--os-user-pane"])]
 
     role, pane_args = created[0]
     calls = _capture_only(monkeypatch)

@@ -474,7 +474,6 @@ def test_run_spawn_codex_dry_run_prints_fresh_session_note(
         "role": "gpt-ops",
         "cwd": str(tmp_path),
         "provider": "codex",
-        "session_id": "550e8400-e29b-41d4-a716-446655440000",
     }
     p = tmp_path / "cell.yaml"
     p.write_text(yaml.safe_dump(payload), encoding="utf-8")
@@ -493,7 +492,6 @@ def test_run_spawn_codex_dry_run_prints_fresh_session_note(
     assert "-a on-request" in captured.out
     assert "--append-system-prompt" not in captured.out
     assert "session_id:  codex: fresh-session-per-spawn" in captured.err
-    assert "cell.yaml session_id ignored" in captured.err
 
 
 def test_run_spawn_codex_launch_scrubs_env(
@@ -1699,7 +1697,7 @@ def test_newest_codex_session_skips_null_id(tmp_path):
 def test_build_codex_argv_resumes_when_session_exists(monkeypatch, tmp_path):
     from swarph_cli.commands import spawn
     monkeypatch.setattr(spawn, "_newest_codex_session_for_cwd", lambda cwd, **k: "uuid-x")
-    cell = type("C", (), {"cwd": tmp_path, "extra": {}})()
+    cell = type("C", (), {"cwd": tmp_path, "extra": {}, "session_id": None})()
     argv = spawn._build_codex_argv(cell, [])
     assert argv[:3] == ["codex", "resume", "uuid-x"]
 
@@ -1707,7 +1705,7 @@ def test_build_codex_argv_resumes_when_session_exists(monkeypatch, tmp_path):
 def test_build_codex_argv_fresh_when_no_session(monkeypatch, tmp_path):
     from swarph_cli.commands import spawn
     monkeypatch.setattr(spawn, "_newest_codex_session_for_cwd", lambda cwd, **k: None)
-    cell = type("C", (), {"cwd": tmp_path, "extra": {}})()
+    cell = type("C", (), {"cwd": tmp_path, "extra": {}, "session_id": None})()
     argv = spawn._build_codex_argv(cell, [])
     assert "resume" not in argv and argv[0] == "codex"
 
