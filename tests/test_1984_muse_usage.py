@@ -2,6 +2,7 @@ import json
 import os
 import site
 import sys
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -108,3 +109,61 @@ def test_root_notes_are_quoted_and_dry_run_never_executes(command, tmp_path):
     assert sync() == 0 and invoked.exists()
     assert json.loads(out.read_bytes())["note"] == (
         "hint: " + json.dumps(sample["hint"]) + "; reason: " + json.dumps(sample["reason"]))
+
+
+def test_idle_dates_the_note_not_the_reading(command, capsys):
+    from swarph_cli.usage import collect_rows, load_pool_map
+
+    sample, stub, sync, out = command
+    stub(f"print({json.dumps(sample)!r})")
+    assert sync() == 0
+    prior = json.loads(out.read_bytes())
+    idle = {"schemaVersion": 1, "allowance": None, "reason": "server_sent_no_usage",
+            "hint": 'Wait for "usage"'}
+    stub(f"print({json.dumps(idle)!r})")
+    start = datetime.now(timezone.utc)
+    assert sync() == 0
+    assert "swarph usage sync: Muse idle: server_sent_no_usage" in capsys.readouterr().out.splitlines()
+    after = json.loads(out.read_bytes())
+    note_at = datetime.fromisoformat(after.pop("note_at").replace("Z", "+00:00"))
+    assert start <= note_at <= datetime.now(timezone.utc)
+    assert after.pop("note") == 'hint: ' + json.dumps(idle["hint"]) + '; reason: "server_sent_no_usage"'
+    assert after == prior
+    rows = collect_rows(usage_dir=out.parent, pool_map=load_pool_map(),
+                        now=datetime.fromisoformat(prior["read_at"].replace("Z", "+00:00")) + timedelta(hours=7))
+    assert {r["window"]: r["stale"] for r in rows if r["window"] in prior["windows"]
+            and r["source"] == prior["source"]} == {"5h": True, "week": True}
+
+
+def test_first_idle_logs_only_and_single_line(command, capsys):
+    _, stub, sync, out = command
+    idle = {"schemaVersion": 1, "allowance": None, "reason": "idle\nagain"}
+    stub(f"print({json.dumps(idle)!r})")
+    assert sync() == 0
+    assert r"swarph usage sync: Muse idle: idle\nagain" in capsys.readouterr().out.splitlines()
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("change", [{"reason": None}, {"reason": "  "}, {"reason": 2},
+                                    {"hint": 5}, {"schemaVersion": True}, {"omit": "allowance"}])
+def test_malformed_idle_keeps_good_bytes(command, change):
+    sample, stub, sync, out = command
+    stub(f"print({json.dumps(sample)!r})")
+    assert sync() == 0
+    prior = out.read_bytes()
+    idle = {"schemaVersion": 1, "allowance": None, "reason": "idle", **change}
+    if "omit" in idle:
+        del idle[idle.pop("omit")]
+    stub(f"print({json.dumps(idle)!r})")
+    assert sync() == 0
+    assert out.read_bytes() == prior
+
+
+@pytest.mark.parametrize("bad_prior", [b"not JSON", b"[]", b'{"windows": {}, "read_at":"bad"}'])
+def test_idle_keeps_unusable_prior_bytes(command, bad_prior):
+    _, stub, sync, out = command
+    out.parent.mkdir()
+    out.write_bytes(bad_prior)
+    stub('print(\'{"schemaVersion":1,"allowance":null,"reason":"idle","hint":null}\')')
+    assert sync() == 0
+    assert out.read_bytes() == bad_prior

@@ -7,6 +7,8 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from . import parse_time
+from .capacity import _regular
 from .xai import _write_snapshot
 
 TIMEOUT_SECONDS = 10
@@ -17,6 +19,34 @@ def _stamp(value):
         raise ValueError
     return (datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=value)
             ).isoformat().replace("+00:00", "Z")
+
+
+def _record_idle(path, reason, note):
+    status = "Muse idle: " + json.dumps(reason)[1:-1]
+    try:
+        with _regular(path, "r") as handle:
+            doc = json.load(handle)
+        if not isinstance(doc, dict) or not parse_time(doc.get("read_at")):
+            raise ValueError
+        windows = doc.get("windows")
+        if not isinstance(windows, dict) or not windows:
+            raise ValueError
+        for entry in windows.values():
+            if not isinstance(entry, dict) or type(entry.get("used_percentage")) not in (int, float):
+                raise ValueError
+            if not 0 <= entry["used_percentage"] <= 100 or not parse_time(entry.get("resets_at")):
+                raise ValueError
+        # An idle notice is not a reading: quota age still belongs to read_at.
+        doc.update(note=note, note_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"))
+    except FileNotFoundError:
+        return status
+    except (OSError, ValueError, OverflowError, RecursionError):
+        return status + "; unusable prior snapshot left untouched"
+    try:
+        _write_snapshot(path, doc)
+    except (OSError, ValueError):
+        return status + "; snapshot write failed"
+    return status
 
 
 def refresh(directory):
@@ -45,6 +75,17 @@ def refresh(directory):
         if type(data["schemaVersion"]) is not int or data["schemaVersion"] != 1:
             return "unsupported Muse schemaVersion; kept prior reading"
         a = data["allowance"]
+        notes = []
+        for key in ("hint", "reason"):
+            if data.get(key) is not None:
+                if not isinstance(data[key], str):
+                    raise ValueError
+                notes.append(key + ": " + json.dumps(data[key]))
+        if a is None:
+            reason = data.get("reason")
+            if not reason or not reason.strip():
+                raise ValueError
+            return _record_idle(directory / "muse.json", reason, "; ".join(notes))
         if not all(isinstance(a[k], str) and a[k].strip() for k in ("tier", "source")):
             raise ValueError
         doc = {"provider": "muse", "tier": a["tier"], "source": "muse usage --json",
@@ -55,12 +96,6 @@ def refresh(directory):
             if type(pct) not in (int, float) or not 0 <= pct <= 100:
                 raise ValueError
             doc["windows"][name] = {"used_percentage": pct, "resets_at": _stamp(entry["resetsAtMs"])}
-        notes = []
-        for key in ("hint", "reason"):
-            if data.get(key) is not None:
-                if not isinstance(data[key], str):
-                    raise ValueError
-                notes.append(key + ": " + json.dumps(data[key]))
         if notes:
             doc["note"] = "; ".join(notes)
     except KeyError as exc:
