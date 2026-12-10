@@ -35,6 +35,7 @@ import site
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -42,7 +43,7 @@ try:
     import pwd
 except ImportError:  # Windows has no passwd database
     pwd = None  # type: ignore[assignment]
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from swarph_cli import __version__
 from swarph_cli.pane_probe import PANE_PREDICATES, pane_state as membrane_pane_state
@@ -57,6 +58,7 @@ from swarph_cli.cell import (
     resolve_cell_path,
 )
 from swarph_shared.subprocess_env import scrub_env_for_subprocess
+from swarph_shared.cell import validate_uuid_str
 
 
 _BANNER = """\
@@ -162,6 +164,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "the pane. Refused when the cell's own cell.yaml also sets approval_policy "
         "(#1934).",
     )
+    p.add_argument("--model", help="Codex model from the caller-side cell stub.")
+    p.add_argument("--session-id", help="Codex rollout UUID from the caller-side cell stub.")
+    p.add_argument("--os-user-pane", action="store_true", help=argparse.SUPPRESS)
     p.add_argument(
         "--no-starter",
         action="store_true",
@@ -740,7 +745,7 @@ def _build_agy_argv(
     return argv
 
 
-def _newest_codex_session_for_cwd(cwd, sessions_root=None):
+def _newest_codex_session_for_cwd(cwd, sessions_root=None, *, pinned=None):
     """Newest codex session_id recorded for this cwd (interactive, not codex_exec), or None.
     Codex `--last` is global; swarph does the per-cwd selection. Never raises."""
     import glob
@@ -771,7 +776,7 @@ def _newest_codex_session_for_cwd(cwd, sessions_root=None):
             continue
         if pl.get("cwd") in targets and pl.get("originator") != "codex_exec":
             sid = pl.get("session_id") or pl.get("id")
-            if sid:  # some older sessions record a null id — skip to the next-newest match
+            if sid and (pinned is None or sid == pinned):
                 return sid
     return None
 
@@ -950,8 +955,17 @@ def _build_muse_argv(cell: Cell, no_starter: bool, passthrough: list[str]) -> li
     return argv
 
 
+def _codex_resume_id(cell: Cell) -> Optional[str]:
+    if cell.session_id:
+        sid = _newest_codex_session_for_cwd(cell.cwd, pinned=cell.session_id)
+        if not sid:
+            raise CellError(f"missing pinned Codex rollout {cell.session_id} for {cell.cwd}")
+        return sid
+    return _newest_codex_session_for_cwd(cell.cwd)
+
+
 def _build_codex_argv(cell: Cell, passthrough: list[str]) -> list[str]:
-    sid = _newest_codex_session_for_cwd(cell.cwd)
+    sid = _codex_resume_id(cell)
     if sid:
         argv = ["codex", "resume", sid]
     else:
@@ -968,6 +982,8 @@ def _build_codex_argv(cell: Cell, passthrough: list[str]) -> list[str]:
         "-a",
         _codex_approval(cell),
     ])
+    if "model" in cell.extra:
+        argv.extend(["-m", cell.extra["model"]])
     if "approvals_reviewer" in cell.extra:
         reviewer = cell.extra["approvals_reviewer"]
         if reviewer not in ("auto_review", "user"):
@@ -1253,11 +1269,7 @@ def _print_dry_run(
         print(f"#   NOTE:        argv paths are RELATIVE — run this from the cwd above",
               file=sys.stderr)
     if cell.provider == "codex":
-        print(
-            "#   session_id:  codex: fresh-session-per-spawn, no pinned id "
-            "(cell.yaml session_id ignored)",
-            file=sys.stderr,
-        )
+        print(f"#   session_id:  {session_id or _CODEX_PRINT_ID_NOTE}", file=sys.stderr)
     else:
         print(
             f"#   session_id:  {session_id} ({sid_label})",
@@ -1705,6 +1717,7 @@ def _sudo_start_argv(
     no_starter: bool = False,
     passthrough: Optional[list[str]] = None,
     approval_policy: Optional[str] = None,
+    codex_flags: Optional[list[str]] = None,
 ) -> list[str]:
     # Bare `swarph`, not a path under the caller's HOME. `sudo -i` resolves
     # it on the target user's PATH, and the cell yaml under that user's HOME.
@@ -1718,6 +1731,9 @@ def _sudo_start_argv(
     if approval_policy is not None:
         argv.extend(["--approval-policy", approval_policy])
     argv.append(_OS_USER_HANDOFF)
+    for i, token in enumerate(codex_flags or []):
+        # sudo -i runs the target login shell; protect literal dollars and escapes.
+        argv.append(quote(token, safe="") if i and codex_flags[i - 1] == "--model" else token)
     if passthrough:
         argv.append("--")
         argv.extend(passthrough)
@@ -1754,6 +1770,7 @@ def _spawn_as_os_user(
     no_starter: bool = False,
     passthrough: Optional[list[str]] = None,
     approval_policy: Optional[str] = None,
+    codex_flags: Optional[list[str]] = None,
 ) -> int:
     """Attach to ``os_user``'s tmux session, starting the cell as that user first.
 
@@ -1783,6 +1800,7 @@ def _spawn_as_os_user(
         no_starter=no_starter,
         passthrough=passthrough,
         approval_policy=approval_policy,
+        codex_flags=codex_flags,
     )
     # No probe. A has-session call is a sudo, and these flags must not spawn one.
     if dry_run:
@@ -1893,9 +1911,9 @@ def _tmux_session_command(
     cmd = [tmux, "new-session", "-d", "-s", name, "-c", str(cwd)]
     for key, value in env_pairs:
         cmd.extend(["-e", f"{key}={value}"])
-    if has_passthrough and spawn_role is None:
+    if (has_passthrough and spawn_role is None) or "--model" in (extra_args or []):
         # A standalone semicolon in tmux's own argv separates tmux commands.
-        # Keep the existing explicit-role os_user hand-off argv intact.
+        # A model is an opaque argv token too (including literal punctuation).
         cmd.append(shlex.join(["exec", reentry, "spawn", *tail]))
     else:
         cmd.extend([reentry, "spawn", *tail])
@@ -3891,6 +3909,7 @@ def _pane_spawn_args(
     no_starter: bool,
     passthrough: Optional[list[str]],
     approval_policy: Optional[str] = None,
+    codex_flags: Optional[list[str]] = None,
 ) -> list[str]:
     """Flags the pane's ``swarph spawn`` must see. No hand-off marker.
 
@@ -3904,6 +3923,7 @@ def _pane_spawn_args(
         args.append("--no-starter")
     if approval_policy is not None:
         args.extend(["--approval-policy", approval_policy])
+    args.extend(codex_flags or [])
     if passthrough:
         args.append("--")
         args.extend(passthrough)
@@ -3918,6 +3938,7 @@ def _detached_handoff_start(
     no_starter: bool,
     passthrough: Optional[list[str]],
     approval_policy: Optional[str] = None,
+    codex_flags: Optional[list[str]] = None,
 ) -> int:
     """Create the session the outer sudo attach will use, and do not attach.
 
@@ -3945,9 +3966,16 @@ def _detached_handoff_start(
         no_starter=no_starter,
         passthrough=passthrough,
         approval_policy=approval_policy,
+        codex_flags=codex_flags,
     )
     if _tmux_has_session(tmux, session):
         return 0
+    if cell.provider == "codex" and cell.session_id:
+        try:
+            _codex_resume_id(cell)
+        except CellError as exc:
+            print(f"swarph spawn: {exc}", file=sys.stderr)
+            return 1
     if not _tmux_create_session(
         tmux,
         session,
@@ -3999,6 +4027,30 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
 
     try:
         _take_handoff_approval(cell, args.approval_policy, bool(args.os_user_handoff))
+        codex_flags = []
+        pane_flags = ["--approval-policy", args.approval_policy] if args.approval_policy else []
+        if cell.provider == "codex":
+            model = cell.extra.get("model")
+            if args.os_user_handoff or args.os_user_pane or args.model is not None or args.session_id is not None:
+                if "model" in cell.extra or cell.session_id is not None:
+                    raise CellError("model and session_id belong in the caller's stub, not the cell's own yaml")
+            if args.model is not None:
+                model = cell.extra["model"] = unquote(args.model) if args.os_user_handoff else args.model
+            if "model" in cell.extra:
+                if (not isinstance(model, str) or not model or model.startswith("-")
+                        or any(c.isspace() or unicodedata.category(c) == "Cc" for c in model)):
+                    raise CellError("model must be one nonempty argument without whitespace, controls or a leading '-'")
+                codex_flags.extend(["--model", model])
+            if args.session_id is not None:
+                cell.session_id = validate_uuid_str(args.session_id)
+            if cell.session_id:
+                codex_flags.extend(["--session-id", cell.session_id])
+            if args.model is not None or args.session_id is not None:
+                pane_flags.extend(codex_flags)
+            if args.os_user_pane:
+                pane_flags.append("--os-user-pane")
+        elif args.model is not None or args.session_id is not None:
+            raise CellError("--model and --session-id apply only to provider codex")
     except CellError as exc:
         print(f"swarph spawn: {exc}", file=sys.stderr)
         return 1
@@ -4062,9 +4114,12 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
             no_starter=bool(args.no_starter),
             passthrough=list(passthrough),
             approval_policy=approval,
+            codex_flags=codex_flags,
         )
 
-    if args.os_user_handoff:
+    if args.os_user_handoff and not (
+        cell.provider == "codex" and (args.dry_run or args.print_resolved)
+    ):
         # Same uid as os_user. A capture flag still spawns nothing. Otherwise
         # start the session detached; the outer sudo attach is the viewport.
         if args.dry_run or args.print_resolved:
@@ -4078,6 +4133,7 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
             # Always explicit for codex, so the pane refuses the cell's own key
             # too (#8160 F3); _take_handoff_approval already validated it (F2).
             approval_policy=_codex_approval(cell) if cell.provider == "codex" else None,
+            codex_flags=[*codex_flags, "--os-user-pane"] if cell.provider == "codex" else [],
         )
 
     membrane = MEMBRANES.get(cell.provider)
@@ -4175,9 +4231,11 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
         print(f"swarph spawn: {exc}", file=sys.stderr)
         return 1
 
+    if cell.provider == "codex" and spawn_argv[1:2] == ["resume"]:
+        session_id = spawn_argv[2]
     if args.print_id:
         if cell.provider == "codex":
-            print(_CODEX_PRINT_ID_NOTE)
+            print(session_id or _CODEX_PRINT_ID_NOTE)
         else:
             print(session_id)
 
@@ -4227,9 +4285,7 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
         passthrough=passthrough,
         # Only the flag: a cell.yaml key is re-read by the pane, and flag + own
         # key refuses there (#8163 O1).
-        pane_flags=(
-            ["--approval-policy", args.approval_policy] if args.approval_policy else None
-        ),
+        pane_flags=pane_flags or None,
     )
     if pre is not None:
         return pre
@@ -4288,4 +4344,21 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
     # signals cleanly. argv[0] is preserved for ps-grep. launch()
     # encapsulates the per-provider chdir + env setup + exec and only
     # returns on failure.
+    if cell.provider == "codex":
+        from swarph_cli.codex_pin import publish
+        # Codex can resume an opaque rollout ID; the monitor can only target a UUID.
+        pin_id = session_id
+        if cell.session_id is None and session_id is not None:
+            try:
+                pin_id = validate_uuid_str(session_id)
+            except CellError:
+                pin_id = None
+        try:
+            publish(requested_role or cell.role, pin_id)
+        except (OSError, ValueError) as exc:
+            print(f"swarph spawn: cannot update codex pin: {exc}", file=sys.stderr)
+            return 1
+        if pin_id is None:
+            reason = "fresh Codex start" if session_id is None else "resuming a non-UUID rollout"
+            print(f"swarph spawn: {reason}; no pin written", file=sys.stderr)
     return membrane.launch(cell, provider_bin, spawn_argv)

@@ -49,6 +49,46 @@ def test_parse_sink_codex_names_thread():
     assert sink.is_push is True
 
 
+def _pin(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    path = tmp_path / "swarph" / "sessions" / "gpt-ops.codex-pin"
+    path.parent.mkdir(parents=True)
+    return path
+
+
+def test_codex_pin_resolves_each_delivery(tmp_path, monkeypatch, fake_state):
+    from swarph_cli.commands import watchdog
+    monkeypatch.setattr(watchdog, "_gateway_unread_count", lambda *a: 0)
+    sent = []
+    monkeypatch.setattr(mesh, "_codex_send", lambda target, text: sent.append(target) or (True, ""))
+    pin = _pin(tmp_path, monkeypatch)
+    sink = mesh.parse_sink("codex:@pin")
+    for i in (1, 2):
+        target = f"01a2415d-a797-70e2-bbc7-d9505b83718{i}"
+        pin.write_text(target + "\n")
+        pin.chmod(0o600)
+        assert sink.deliver(fake_state, [_dm(i)], i) is True
+        assert sent[-1] == target
+
+
+def test_missing_or_malformed_codex_pin_keeps_cursor(tmp_path, monkeypatch, fake_state, capsys):
+    sent = []
+    monkeypatch.setattr(mesh, "_codex_send", lambda target, text: sent.append(target) or (True, ""))
+    pin = _pin(tmp_path, monkeypatch)
+    sink = mesh.parse_sink("codex:@pin")
+    for invalid in (None, "not-a-session"):
+        if invalid is not None:
+            pin.write_text(invalid)
+            pin.chmod(0o600)
+        assert sink.deliver(fake_state, [_dm(7)], 7) is False
+        assert fake_state.ledger(sink.name)["last_delivered_id"] == 0
+        reason = capsys.readouterr().out
+        assert "pin for gpt-ops" in reason
+        if invalid is None:
+            assert "swarph spawn gpt-ops" in reason
+        assert sent == []
+
+
 def test_deliver_sends_once_with_full_body(monkeypatch, fake_state):
     calls = []
     monkeypatch.setattr(

@@ -2718,6 +2718,14 @@ class CodexSink(Sink):
         led = state.ledger(self.name)
         self.deferred_reason = None
         self.refresh_send = False
+        thread = self.thread
+        if thread == "@pin":
+            from swarph_cli.codex_pin import resolve
+            try:
+                thread = resolve(state.self_name)
+            except (OSError, ValueError) as exc:
+                print(f"[monitor] {self.name}: {exc}", flush=True)
+                return False
         unread = None
         if led.get("wake_outstanding"):
             # Lazy: watchdog imports mesh module-level, so the reverse must
@@ -2742,7 +2750,7 @@ class CodexSink(Sink):
                 # from the owed range; the refresh names what is unread.
                 text = (self._prompt(dms) if dms
                         else _standing_refresh_prompt(unread, up_to_id))
-                ok, reason = _codex_send(self.thread, text)
+                ok, reason = _codex_send(thread, text)
                 if ok:
                     limit = _standing_wake_limit(led)
                     led["wake_outstanding"] = True
@@ -2790,7 +2798,7 @@ class CodexSink(Sink):
                           f"{ {True: 'raised', None: 'skipped (no holder but this cell)', False: 'FAILED, retried next poll'}[sent] }",
                           flush=True)
                 if since >= CODEX_NEW_DM_MIN_INTERVAL_S:
-                    ok, reason = _codex_send(self.thread, self._prompt(dms))
+                    ok, reason = _codex_send(thread, self._prompt(dms))
                     if ok:
                         led["wake_outstanding"] = True
                         led["last_wake_injected_at"] = now
@@ -2834,7 +2842,7 @@ class CodexSink(Sink):
             return False
         # Module-global lookup on purpose: the sidecar regression suites patch
         # `mesh._codex_send`, and a `from`-import here would silently bypass them.
-        ok, reason = _codex_send(self.thread, self._prompt(dms))
+        ok, reason = _codex_send(thread, self._prompt(dms))
         if ok:
             led["wake_outstanding"] = True
             led["last_wake_injected_at"] = time.time()
