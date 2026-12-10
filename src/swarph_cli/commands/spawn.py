@@ -4346,11 +4346,19 @@ def run_spawn(argv: Optional[list[str]] = None) -> int:
     # returns on failure.
     if cell.provider == "codex":
         from swarph_cli.codex_pin import publish
+        # Codex can resume an opaque rollout ID; the monitor can only target a UUID.
+        pin_id = session_id
+        if cell.session_id is None and session_id is not None:
+            try:
+                pin_id = validate_uuid_str(session_id)
+            except CellError:
+                pin_id = None
         try:
-            publish(requested_role or cell.role, session_id)
+            publish(requested_role or cell.role, pin_id)
         except (OSError, ValueError) as exc:
             print(f"swarph spawn: cannot update codex pin: {exc}", file=sys.stderr)
             return 1
-        if session_id is None:
-            print("swarph spawn: fresh Codex start; no pin written", file=sys.stderr)
+        if pin_id is None:
+            reason = "fresh Codex start" if session_id is None else "resuming a non-UUID rollout"
+            print(f"swarph spawn: {reason}; no pin written", file=sys.stderr)
     return membrane.launch(cell, provider_bin, spawn_argv)

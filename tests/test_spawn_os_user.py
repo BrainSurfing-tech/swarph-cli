@@ -145,6 +145,32 @@ def test_codex_pin_lifecycle_is_bound_to_the_actual_launch(monkeypatch, tmp_path
     assert pin.read_text() == FIXED_SESSION + "\n"
 
 
+def test_newest_non_uuid_rollout_resumes_without_a_pin(monkeypatch, tmp_path, capsys):
+    from swarph_cli.cell import session_state_path
+
+    role, opaque = "codex", "uuid-x"
+    _write_cell("codex", role=role)
+    _rollout(role, opaque, 1)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setenv("SWARPH_SPAWN", "1")
+    pin = session_state_path(role).with_suffix(".codex-pin")
+    pin.parent.mkdir(parents=True)
+    pin.write_text(START_ID + "\n")
+    launched = []
+    membrane = spawn.MEMBRANES["codex"]
+    monkeypatch.setattr(membrane, "resolve_binary", lambda: "codex")
+    monkeypatch.setattr(membrane, "launch", lambda c, b, argv: launched.append(argv) or 0)
+
+    assert run_spawn([role]) == 0
+    assert [argv[:3] for argv in launched] == [["codex", "resume", opaque]]
+    assert sum("no pin written" in line for line in capsys.readouterr().err.splitlines()) == 1
+    assert not pin.exists()
+
+    pin.mkdir()  # stale state cannot be removed: do not launch a second time
+    assert run_spawn([role]) == 1
+    assert len(launched) == 1
+
+
 class _ExecReplaced(BaseException):
     """os.execv replaces the process. BaseException so `except OSError` does
     not swallow the mock."""
