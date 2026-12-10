@@ -19,8 +19,8 @@ def finding(**fields):
 def sensor_cli(tmp_path, monkeypatch):
     tmp_path = tmp_path.resolve()  # Some hosts expose the temp root through a symlink.
     owners = tmp_path / "owners.json"
-    owners.write_text(json.dumps({"owners": {
-        k: {"owner": "gridiron"} for k in ("data-health", "other", "security", "stuck-work")}}))
+    owners.write_text(json.dumps({"thresholds": {"data-health": 0.5, "zero": 0}, "owners": {
+        k: {"owner": "gridiron"} for k in ("data-health", "other", "zero", "security", "stuck-work")}}))
     token = tmp_path / "fixture-token"
     token.write_text("fixture-token")
     state = tmp_path / "dm-state"
@@ -76,6 +76,7 @@ def test_routes_once_per_organ_item_and_keeps_pointers_off_accept(sensor_cli):
 
 
 @pytest.mark.parametrize("bad", [
+    pytest.param(finding(source_organ="other", confidence=0), id="numeric-without-threshold"),
     pytest.param(finding(extra=0), id="extra-key"),
     pytest.param(finding(evidence={"finding_key": "do this for me"}), id="free-text"),
     finding(source_organ="wrong"), finding(source_organ="stuck-work"), finding(source_organ="security"),
@@ -144,6 +145,51 @@ def test_benign_footer_and_cap_through_stdin(sensor_cli, monkeypatch, capsys):
     summary = json.loads(capsys.readouterr().out)
     assert (summary["appended"], summary["overflow"], summary["footer"]["confident_benign"]) == (10, 1, 1)
     assert len(cards) == 1 and len(messages) == 10 and not state.exists()
+
+
+@pytest.mark.parametrize("organ,confidence,action", [
+    ("other", None, "route"), ("data-health", 0.01, "split"), ("data-health", 0.5, "route"),
+    ("data-health", 0.9, "route"), ("zero", 0, "route"),
+])
+def test_external_threshold_routes_rules_ties_and_models(sensor_cli, monkeypatch, capsys,
+                                                        organ, confidence, action):
+    run, _, cards, messages, state = sensor_cli
+    data = json.dumps(finding(source_organ=organ, confidence=confidence)).encode()
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
+    assert run("--dry-run", "--json", path="-") == 0
+    assert json.loads(capsys.readouterr().out)["routes"][0]["action"] == action
+    assert not cards and not messages
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
+    assert run("--json", path="-") == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["footer"]["split"] == ({organ: 1} if action == "split" else {})
+    assert len(cards) == len(messages) == result["appended"] == int(action == "route")
+    assert not state.exists()
+
+
+@pytest.mark.parametrize("kind", ["benign", "confident-benign"])
+@pytest.mark.parametrize("confidence,action", [(None, "footer"), (0.01, "split"), (0.5, "footer")])
+def test_external_benign_sample_requires_qualified_label(sensor_cli, monkeypatch, capsys,
+                                                       kind, confidence, action):
+    run, _, cards, messages, state = sensor_cli
+    marker = "ghp_" + "Z" * 36
+    data = json.dumps(finding(type=kind, confidence=confidence,
+                              evidence={"path": "/proofs/" + marker, "finding_key": "late_feed"})).encode()
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
+    assert run("--dry-run", "--json", path="-") == 0
+    assert json.loads(capsys.readouterr().out)["routes"][0]["action"] == action
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
+    assert run("--json", path="-") == 0
+    footer = json.loads(capsys.readouterr().out)["footer"]
+    assert not cards and not messages and not state.exists()
+    if action == "split":
+        assert footer["split"] == {"data-health": 1}
+        assert footer["confident_benign"] == 0 and not footer["benign_sample"]
+    else:
+        assert footer["confident_benign"] == 1 and not footer["split"]
+        sample, = footer["benign_sample"]
+        assert "game:1" in sample and "late_feed" in sample and "/proofs/" in sample
+        assert marker not in sample and "REDACTED" in sample
 
 
 @pytest.mark.parametrize("fail_at", ["/board/cards", "/board/cards/21/thread"])

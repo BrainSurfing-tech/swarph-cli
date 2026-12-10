@@ -55,14 +55,14 @@ def _identifier(value, cap):
     return isinstance(value, str) and len(value) <= cap and IDENT.fullmatch(value)
 
 
-def _record(obj, owners):
+def _record(obj, owners_map):
     if not isinstance(obj, dict) or set(obj) != FIELDS:
         raise ValueError
     organ, kind, item = obj["source_organ"], obj["type"], obj["item_id"]
     hint, confidence, evidence = obj["owner_hint"], obj["confidence"], obj["evidence"]
     if not (_identifier(organ, 64) and _identifier(kind, 64) and _identifier(item, 200)):
         raise ValueError
-    entry = owners.get(organ)
+    entry = owners_map["owners"].get(organ)
     if (organ in (ORGAN_STUCK, ORGAN_SECURITY) or not isinstance(entry, dict)
             or not _identifier(entry.get("owner"), 64)):
         raise ValueError
@@ -70,6 +70,10 @@ def _record(obj, owners):
         raise ValueError
     if confidence is not None and (type(confidence) not in (int, float) or not 0 <= confidence <= 1):
         raise ValueError
+    threshold = owners_map.get("thresholds", {}).get(organ)
+    if confidence is not None and threshold is None:
+        raise ValueError
+    sharp = confidence is None or confidence >= threshold
     if not isinstance(evidence, dict) or evidence.keys() - {"path", "finding_key", "line", "row_id"}:
         raise ValueError
     for k, v in evidence.items():
@@ -88,7 +92,7 @@ def _record(obj, owners):
     detail = json.dumps({k: obj[k] for k in ("source_organ", "item_id", "type", "confidence", "evidence")},
                         separators=(",", ":"), sort_keys=True)
     return {"source_organ": organ, "type": redact_text_forced(kind, caller="triage.external"),
-            "confidence": confidence, "sharp": True, "item_id": "external:" + key,
+            "confidence": confidence, "sharp": sharp, "item_id": "external:" + key,
             "item_detail": "ITEM " + redact_text_forced(detail, caller="triage.external")}
 
 
@@ -104,7 +108,7 @@ def load_records(path, owners_map):
     for line, raw in enumerate(data.removesuffix(b"\n").split(b"\n") if data else (), start=1):
         try:
             obj = json.loads(raw.decode("utf-8"), object_pairs_hook=_object)
-            records.append(_record(obj, owners_map["owners"]))
+            records.append(_record(obj, owners_map))
         except (ValueError, RecursionError):
             raise ValueError(f"line {line}: invalid sensor record") from None
     return records

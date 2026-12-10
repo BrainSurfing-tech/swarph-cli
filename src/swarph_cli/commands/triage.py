@@ -20,6 +20,9 @@ owner_hint, item_id, evidence. Configure the organ's owner in the local
 --owners-file; the hint never sets the destination. Evidence may contain
 path (absolute or relative), finding_key, line and row_id. Only identifier
 pointers are accepted: never pass the contents of an evidence file.
+Null confidence denotes a rule match. Numeric confidence requires a
+calibrated threshold for the organ: missing rejects the file, below counts
+as split, and values at or above the threshold qualify for routing.
 
 --dry-run reads the live board and prints the routing; it sends,
 records, appends, and creates nothing. The one-a-day real-stall DM
@@ -330,7 +333,7 @@ def run_triage_cmd(argv):
                 return 2
             if args.dry_run:
                 routes = [{"owner": owners_map["owners"][r["source_organ"]]["owner"],
-                           "action": "footer" if r["type"] in ("benign", _job.TYPE_BENIGN) else "route",
+                           "action": _job.external_action(r),
                            "item": r["item_detail"]} for r in external]
                 if args.json:
                     print(json.dumps({"dry_run_records": len(routes), "routes": routes}))
