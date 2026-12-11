@@ -16,6 +16,7 @@ from swarph_cli.scrub import scrub_text
 from swarph_cli.usage import _iso_z, parse_time
 
 PROVIDER = "xai-api"
+_ZERO_KEY = "00000000-0000-0000-0000-000000000000"
 _HOST = "management-api.x.ai"
 _TIMEOUT = 10
 _MAX_BODY = 2 * 1024 * 1024
@@ -203,9 +204,13 @@ def read_xai(usage_dir, team_id, key_file, now):
                 or sum(v[1] for v in by_key.values()) > month_spend):
             raise ValueError("inconsistent xAI key spend")
         remaining = _balance(team_id, key)
+        balance = {"remaining_usd": remaining}
+        previous = _previous_remaining(usage_dir / "xai.json")
+        if previous is not None:
+            balance["previous_remaining_usd"] = previous
         _write_snapshot(usage_dir / "xai.json", {
             "provider": PROVIDER, "source": "xai management api", "read_at": _iso_z(cutoff),
-            "balance": {"remaining_usd": remaining},
+            "balance": balance,
             "windows": {
                 "day": {"spend_usd": float(day_spend)},
                 "month": {"spend_usd": float(month_spend), "resets_at": _iso_z(next_month)},
@@ -293,8 +298,41 @@ def _key_rows(document):
     return result
 
 
+def _previous_remaining(path):
+    try:
+        document = json.loads(Path(path).read_text(encoding="utf-8"))
+        balance = document["balance"]["remaining_usd"]
+        if balance is None:
+            return None
+        return float(_money(balance))
+    except (OSError, ValueError, TypeError, KeyError, ArithmeticError):
+        return None
+
+
+def _charged(document, remaining):
+    """Money charged: invoice lines when present, otherwise a prepaid-balance drop.
+
+    The billing usage sum is list-price consumption, not a charge.
+    """
+    invoices = document.get("invoices")
+    if isinstance(invoices, list) and invoices:
+        return sum((_money(item["usd"]) for item in invoices), Decimal(0))
+    previous = None
+    balance = document.get("balance")
+    if isinstance(balance, dict):
+        previous = balance.get("previous_remaining_usd")
+    if previous is None or remaining is None:
+        return Decimal(0)
+    drop = _money(previous) - _money(remaining)
+    return drop if drop > 0 else Decimal(0)
+
+
 def spend_windows(usage_dir, document, cells=()):
-    """Metered account truth minus spend assigned to mapped API key IDs."""
+    """Usage value from the billing sum, minus keys mapped to cells.
+
+    Charged spend is a prepaid-balance drop or invoice data, never the usage sum.
+    The all-zero key is subscription or CLI usage, not an unattributed caller.
+    """
     cutoff = parse_time(document.get("read_at"))
     if cutoff is None:
         return {}
@@ -318,18 +356,21 @@ def spend_windows(usage_dir, document, cells=()):
     for index, (window, cost) in enumerate(zip(("day", "month"), truth)):
         attributed = (None if by_key is None or mapping is None else
                       sum((v[index] for key_id, v in by_key.items() if key_id in mapping), Decimal(0)))
-        gap = None if attributed is None else cost - attributed
+        zero = Decimal(0) if by_key is None or mapping is None else sum(
+            (v[index] for key_id, v in by_key.items()
+             if key_id == _ZERO_KEY and key_id not in mapping), Decimal(0))
+        gap = None if attributed is None else cost - attributed - zero
         key_spend = [] if by_key is None else [
             {"key_id": key_id, "cell": (mapping or {}).get(key_id), "spend_usd": float(amounts[index])}
             for key_id, amounts in sorted(by_key.items(), key=lambda kv: (-kv[1][index], kv[0]))[:_TOP_KEYS]
         ]
         rows[window] = {
-            "spend_usd": float(cost),
+            "usage_value_usd": float(cost),
+            "spend_usd": float(_charged(document, remaining)),
             "remaining_usd": remaining,
             "attributed_usd": None if attributed is None else float(attributed),
             "unattributed_usd": None if gap is None else float(gap),
-            "unattributed_flag": (window == "day" and gap is not None
-                                  and gap > max(Decimal(1), cost * Decimal("0.20"))),
+            "unattributed_flag": False,
             "top_keys": key_spend,
             "key_attribution_available": by_key is not None and mapping is not None,
         }

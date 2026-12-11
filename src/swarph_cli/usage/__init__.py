@@ -594,13 +594,14 @@ def render_table(rows: list) -> str:
             note += f" balance {_fmt_usd(row['balance_usd'])}"
         if row.get("products"):
             note += " " + ", ".join(f"{p['product']} {_fmt_pct(p['usagePercent'])}" for p in row["products"])
-        if "spend_usd" in row:
-            note += (" " if note else "") + (
-                f"truth {_fmt_usd(row['spend_usd'])}; attributed {_fmt_usd(row['attributed_usd'])}; "
+        if "usage_value_usd" in row:
+            note += (" " if note else "") + f"usage value {_fmt_usd(row['usage_value_usd'])}"
+            if row.get("spend_usd"):
+                note += f"; charged {_fmt_usd(row['spend_usd'])}"
+            note += (
+                f"; attributed {_fmt_usd(row['attributed_usd'])}; "
                 f"unattributed {_fmt_usd(row['unattributed_usd'])}; balance {_fmt_usd(row['remaining_usd'])}"
             )
-            if row["unattributed_flag"]:
-                note += " UNATTRIBUTED"
         producer = row.get("producer") or ""
         if row.get("producer_live", bool(producer)):
             if row.get("cadence"):
@@ -647,8 +648,11 @@ def render_table(rows: list) -> str:
         if not row["key_attribution_available"]:
             lines.append("  key attribution unavailable")
         for key in row["top_keys"]:
-            owner = key["cell"] or "unmapped"
-            lines.append(f"  {key['key_id']}  {_fmt_usd(key['spend_usd'])}  {owner}")
+            if str(key["key_id"]).lower() == "00000000-0000-0000-0000-000000000000":
+                shown, owner = "no API key (subscription/CLI)", ""
+            else:
+                shown, owner = key["key_id"], key["cell"] or "unmapped"
+            lines.append(f"  {shown}  {_fmt_usd(key['spend_usd'])}  {owner}".rstrip())
         if row["key_attribution_available"] and not row["top_keys"]:
             lines.append("  no key spend")
     return "\n".join(lines) + "\n"
@@ -687,7 +691,8 @@ def rows_to_json(rows: list) -> dict:
         ) if name in row})
         if "spend_usd" in row:
             out[-1].update({name: row[name] for name in (
-                "spend_usd", "remaining_usd", "attributed_usd", "unattributed_usd", "unattributed_flag",
+                "usage_value_usd", "spend_usd", "remaining_usd", "attributed_usd",
+                "unattributed_usd", "unattributed_flag",
                 "key_attribution_available", "top_keys",
             )})
     return {"rows": out}

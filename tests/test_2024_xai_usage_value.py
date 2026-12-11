@@ -1,0 +1,53 @@
+"""card #2024 — the xAI row reports usage value, and a charge only when money moved."""
+
+import json
+import os
+
+import pytest
+
+from swarph_cli.commands.usage import run_usage
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX usage snapshot reads")
+
+ZERO_KEY = "00000000-0000-0000-0000-000000000000"
+READ_AT = "2026-03-15T12:23:34Z"
+
+
+def _snapshot(tmp_path, *, remaining, previous, usage):
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    (directory / "xai.json").write_text(json.dumps({
+        "provider": "xai-api", "source": "xai management api", "read_at": READ_AT,
+        "balance": {"remaining_usd": remaining, "previous_remaining_usd": previous},
+        "windows": {
+            "day": {"spend_usd": usage},
+            "month": {"spend_usd": usage, "resets_at": "2026-04-01T00:00:00Z"},
+        },
+        "by_key": {ZERO_KEY: {"day_usd": usage, "month_usd": usage}},
+    }))
+
+
+def test_unchanged_balance_and_zero_key_usage_is_not_spend(tmp_path, capsys):
+    _snapshot(tmp_path, remaining=7, previous=7, usage=39.48)
+    assert run_usage(["show", "--state-root", str(tmp_path), "--json"]) == 0
+    day = next(row for row in json.loads(capsys.readouterr().out)["rows"]
+               if row["pool"] == "xAI API" and row["window"] == "day")
+    assert day["usage_value_usd"] == 39.48 and day["spend_usd"] == 0
+    assert day["unattributed_flag"] is False
+    assert run_usage(["show", "--state-root", str(tmp_path)]) == 0
+    human = capsys.readouterr().out
+    assert "usage value $39.48" in human
+    assert "no API key (subscription/CLI)" in human
+    assert "UNATTRIBUTED" not in human
+    assert "charged" not in human
+
+
+def test_a_balance_drop_renders_as_charged(tmp_path, capsys):
+    _snapshot(tmp_path, remaining=7, previous=10, usage=39.48)
+    assert run_usage(["show", "--state-root", str(tmp_path), "--json"]) == 0
+    day = next(row for row in json.loads(capsys.readouterr().out)["rows"]
+               if row["pool"] == "xAI API" and row["window"] == "day")
+    assert day["usage_value_usd"] == 39.48 and day["spend_usd"] == 3
+    assert run_usage(["show", "--state-root", str(tmp_path)]) == 0
+    human = capsys.readouterr().out
+    assert "usage value $39.48" in human and "charged $3" in human

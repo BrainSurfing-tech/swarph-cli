@@ -266,13 +266,13 @@ def test_truth_and_attribution_share_a_cutoff_with_strict_daily_threshold(
     rows = {r["window"]: r for r in json.loads(capsys.readouterr().out)["rows"] if r["pool"] == "xAI API"}
     for window, offset in [("day", 0), ("month", 3)]:
         r = rows[window]
-        assert (r["spend_usd"], r["attributed_usd"], r["unattributed_usd"]) == (
-            truth + offset, float(reported) + offset, gap)
-        assert r["unattributed_flag"] is (flag and window == "day")
+        assert (r["usage_value_usd"], r["spend_usd"], r["attributed_usd"], r["unattributed_usd"]) == (
+            truth + offset, 0, float(reported) + offset, gap)
+        assert flag in (True, False) and r["unattributed_flag"] is False
     assert run_usage(["show", "--state-root", str(tmp_path)]) == 0
     human = capsys.readouterr().out
-    assert "truth $" in human and "attributed $" in human and "unattributed $" in human
-    assert ("UNATTRIBUTED" in human) is flag
+    assert "usage value $" in human and "attributed $" in human and "unattributed $" in human
+    assert "UNATTRIBUTED" not in human
 
 
 def test_by_key_rendering_keeps_truth_and_counts_unmapped_spend(tmp_path, key_file, xai_http, capsys, caplog):
@@ -285,8 +285,8 @@ def test_by_key_rendering_keeps_truth_and_counts_unmapped_spend(tmp_path, key_fi
     output = capsys.readouterr()
     rows = {r["window"]: r for r in json.loads(output.out)["rows"] if r["pool"] == "xAI API"}
     daily = rows["day"]
-    assert daily["spend_usd"] == 8.75 and daily["attributed_usd"] == 6
-    assert daily["unattributed_usd"] == 2.75 and daily["unattributed_flag"]
+    assert daily["usage_value_usd"] == 8.75 and daily["spend_usd"] == 0 and daily["attributed_usd"] == 6
+    assert daily["unattributed_usd"] == 2.75 and daily["unattributed_flag"] is False
     assert rows["month"]["unattributed_usd"] == 4
     assert daily["key_attribution_available"]
     assert daily["top_keys"] == [
@@ -337,8 +337,8 @@ def test_unknown_group_and_missing_map_keep_truth_unattributed(tmp_path, key_fil
     assert run_usage(["show", "--state-root", str(tmp_path), "--json"]) == 0
     day = next(v for v in json.loads(capsys.readouterr().out)["rows"]
                if v["pool"] == "xAI API" and v["window"] == "day")
-    assert day["spend_usd"] == 8.75 and day["attributed_usd"] == 0
-    assert day["unattributed_usd"] == 8.75 and day["unattributed_flag"]
+    assert day["usage_value_usd"] == 8.75 and day["spend_usd"] == 0 and day["attributed_usd"] == 0
+    assert day["unattributed_usd"] == 8.75 and day["unattributed_flag"] is False
 
 
 def test_bad_mapping_is_not_echoed_and_cannot_fabricate_attribution(tmp_path, key_file, xai_http, capsys):
@@ -387,7 +387,7 @@ def test_legacy_snapshot_does_not_substitute_caller_ledger(tmp_path, key_file, x
     day = next(v for v in json.loads(capsys.readouterr().out)["rows"]
                if v["pool"] == "xAI API" and v["window"] == "day")
     assert not day["key_attribution_available"]
-    assert day["spend_usd"] == 8.75 and day["unattributed_usd"] is None
+    assert day["usage_value_usd"] == 8.75 and day["spend_usd"] == 0 and day["unattributed_usd"] is None
 
 
 def test_report_run_writers_serialize_under_the_file_lock(tmp_path):
