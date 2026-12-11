@@ -51,3 +51,28 @@ def test_a_balance_drop_renders_as_charged(tmp_path, capsys):
     assert run_usage(["show", "--state-root", str(tmp_path)]) == 0
     human = capsys.readouterr().out
     assert "usage value $39.48" in human and "charged $3" in human
+
+
+def test_unmapped_real_key_usage_and_a_balance_drop_raises_unattributed(tmp_path, capsys):
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    key = "bbbbbbbb-0000-4000-8000-000000000002"
+    (directory / "xai.json").write_text(json.dumps({
+        "provider": "xai-api", "source": "xai management api", "read_at": READ_AT,
+        "balance": {"remaining_usd": 7, "previous_remaining_usd": 10},
+        "windows": {
+            "day": {"spend_usd": 10},
+            "month": {"spend_usd": 10, "resets_at": "2026-04-01T00:00:00Z"},
+        },
+        "by_key": {key: {"day_usd": 10, "month_usd": 10}},
+    }))
+    assert run_usage(["show", "--state-root", str(tmp_path), "--json"]) == 0
+    day = next(row for row in json.loads(capsys.readouterr().out)["rows"]
+               if row["pool"] == "xAI API" and row["window"] == "day")
+    assert day["usage_value_usd"] == 10 and day["spend_usd"] == 3
+    assert day["unattributed_usd"] == 10 and day["unattributed_flag"] is True
+    assert run_usage(["show", "--state-root", str(tmp_path)]) == 0
+    human = capsys.readouterr().out
+    assert "UNATTRIBUTED" in human
+    assert "usage value $10" in human and "charged $3" in human
+    assert f"{key}  $10  unmapped" in human

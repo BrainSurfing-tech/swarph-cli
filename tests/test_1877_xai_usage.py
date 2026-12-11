@@ -268,11 +268,11 @@ def test_truth_and_attribution_share_a_cutoff_with_strict_daily_threshold(
         r = rows[window]
         assert (r["usage_value_usd"], r["spend_usd"], r["attributed_usd"], r["unattributed_usd"]) == (
             truth + offset, 0, float(reported) + offset, gap)
-        assert flag in (True, False) and r["unattributed_flag"] is False
+        assert r["unattributed_flag"] is (flag and window == "day")
     assert run_usage(["show", "--state-root", str(tmp_path)]) == 0
     human = capsys.readouterr().out
     assert "usage value $" in human and "attributed $" in human and "unattributed $" in human
-    assert "UNATTRIBUTED" not in human
+    assert ("UNATTRIBUTED" in human) is flag
 
 
 def test_by_key_rendering_keeps_truth_and_counts_unmapped_spend(tmp_path, key_file, xai_http, capsys, caplog):
@@ -286,7 +286,7 @@ def test_by_key_rendering_keeps_truth_and_counts_unmapped_spend(tmp_path, key_fi
     rows = {r["window"]: r for r in json.loads(output.out)["rows"] if r["pool"] == "xAI API"}
     daily = rows["day"]
     assert daily["usage_value_usd"] == 8.75 and daily["spend_usd"] == 0 and daily["attributed_usd"] == 6
-    assert daily["unattributed_usd"] == 2.75 and daily["unattributed_flag"] is False
+    assert daily["unattributed_usd"] == 2.75 and daily["unattributed_flag"]
     assert rows["month"]["unattributed_usd"] == 4
     assert daily["key_attribution_available"]
     assert daily["top_keys"] == [
@@ -338,7 +338,7 @@ def test_unknown_group_and_missing_map_keep_truth_unattributed(tmp_path, key_fil
     day = next(v for v in json.loads(capsys.readouterr().out)["rows"]
                if v["pool"] == "xAI API" and v["window"] == "day")
     assert day["usage_value_usd"] == 8.75 and day["spend_usd"] == 0 and day["attributed_usd"] == 0
-    assert day["unattributed_usd"] == 8.75 and day["unattributed_flag"] is False
+    assert day["unattributed_usd"] == 8.75 and day["unattributed_flag"]
 
 
 def test_bad_mapping_is_not_echoed_and_cannot_fabricate_attribution(tmp_path, key_file, xai_http, capsys):

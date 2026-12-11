@@ -602,6 +602,8 @@ def render_table(rows: list) -> str:
                 f"; attributed {_fmt_usd(row['attributed_usd'])}; "
                 f"unattributed {_fmt_usd(row['unattributed_usd'])}; balance {_fmt_usd(row['remaining_usd'])}"
             )
+            if row.get("unattributed_flag"):
+                note += " UNATTRIBUTED"
         producer = row.get("producer") or ""
         if row.get("producer_live", bool(producer)):
             if row.get("cadence"):

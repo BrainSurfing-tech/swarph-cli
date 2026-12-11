@@ -370,7 +370,8 @@ def spend_windows(usage_dir, document, cells=()):
             "remaining_usd": remaining,
             "attributed_usd": None if attributed is None else float(attributed),
             "unattributed_usd": None if gap is None else float(gap),
-            "unattributed_flag": False,
+            "unattributed_flag": (window == "day" and gap is not None
+                                  and gap > max(Decimal(1), cost * Decimal("0.20"))),
             "top_keys": key_spend,
             "key_attribution_available": by_key is not None and mapping is not None,
         }
