@@ -487,3 +487,164 @@ def test_i12_interrupted_commit_resends_only_the_uncommitted_id(tmp_path, monkey
     joined = " ".join(text for _thread, text in sent)
     assert "--- id=49 " not in joined and "--- id=50 " not in joined
     assert "--- id=51 " not in joined
+
+
+def test_9059_removed_pin_with_standing_wake_writes_no_cursor(
+    tmp_path, monkeypatch, capsys
+):
+    _env(monkeypatch, tmp_path)
+    path = _pin(tmp_path, SESSION)
+    sent = _patch_send(monkeypatch)
+    alerts = []
+    monkeypatch.setattr(mesh, "_DELIVERY_FAILURE_ALERT_S", 0)
+    monkeypatch.setattr(
+        mesh, "_send_delivery_failure_alert",
+        lambda *a, **k: alerts.append(1) or True,
+    )
+    monkeypatch.setattr(watchdog, "_gateway_unread_count", lambda *a, **k: 0)
+    state = _state(
+        tmp_path, cursor=51,
+        ledgers={
+            "codex:@pin": {
+                "last_delivered_id": 50,
+                "bound_session": SESSION,
+                "wake_outstanding": True,
+            },
+        },
+        dms=(50, 51),
+    )
+    before = (state / "ledgers.json").read_bytes()
+    running = mesh.MonitorState(
+        self_name="sec-daybreak", state_dir=state, gateway="http://127.0.0.1:9",
+        token="tok", sinks=[mesh.CodexSink("@pin")], poll_s=30, min_interval_s=0,
+    )
+    path.unlink()
+
+    mesh._monitor_deliver(running)
+
+    on_disk = json.loads((state / "ledgers.json").read_bytes())
+    assert json.loads(before)["codex:@pin"]["last_delivered_id"] == 50
+    assert on_disk["codex:@pin"]["last_delivered_id"] == 50
+    assert _bodies(sent) == []
+    assert alerts == [1]
+    assert "DELIVERY FAILED" in capsys.readouterr().err
+
+
+def test_9059_accepted_corruption_lets_the_recovery_tick_deliver(
+    tmp_path, monkeypatch, capsys
+):
+    _env(monkeypatch, tmp_path)
+    sent = _patch_send(monkeypatch)
+    monkeypatch.setattr(watchdog, "_gateway_unread_count", lambda *a, **k: 0)
+    state = _state(
+        tmp_path, cursor=51,
+        ledgers={
+            "codex:@pin": {"last_delivered_id": "nope", "note": "keep"},
+            f"codex:{SESSION}": {"last_delivered_id": 50},
+        },
+        dms=(50, 51),
+    )
+
+    assert _run(state, "--deliver", f"codex:{SESSION}", "--recover-codex-pin") == 0
+
+    body = _bodies(sent)[0]
+    assert "--- id=51 " in body and "--- id=50 " not in body
+    on_disk = json.loads((state / "ledgers.json").read_bytes())
+    assert on_disk[f"codex:{SESSION}"]["last_delivered_id"] == 51
+    assert on_disk["codex:@pin"]["last_delivered_id"] == "nope"
+    assert on_disk["codex:@pin"]["note"] == "keep"
+
+    frozen = (state / "ledgers.json").read_bytes()
+    (state / "monitor.pid").unlink(missing_ok=True)
+    sent.clear()
+    rc = _run(state, "--deliver", f"codex:{SESSION}")
+    assert rc == 2 and sent == []
+    assert (state / "ledgers.json").read_bytes() == frozen
+
+    running = mesh.MonitorState(
+        self_name="sec-daybreak", state_dir=state, gateway="http://127.0.0.1:9",
+        token="tok", sinks=[mesh.CodexSink(SESSION)], poll_s=30, min_interval_s=0,
+    )
+    running.codex_accepted_unusable = {"codex:@pin"}
+    running.ledgers[f"codex:{V}"] = {"last_delivered_id": "nope"}
+    running.observed["last_msg_id"] = 52
+    sent.clear()
+    mesh._monitor_deliver(running)
+    err = capsys.readouterr().err
+    assert f"codex:{V}" in err
+    assert _bodies(sent) == []
+    assert (state / "ledgers.json").read_bytes() == frozen
+
+
+def test_9059_unusable_hold_blocks_the_summary_too(tmp_path, monkeypatch, capsys):
+    _env(monkeypatch, tmp_path)
+    sent = _patch_send(monkeypatch)
+    monkeypatch.setattr(watchdog, "_gateway_unread_count", lambda *a, **k: 1)
+    state = _state(
+        tmp_path, cursor=51,
+        ledgers={"codex:@pin": {"last_delivered_id": 50, "bound_session": SESSION}},
+        dms=(51,),
+    )
+    before = (state / "ledgers.json").read_bytes()
+    running = mesh.MonitorState(
+        self_name="sec-daybreak", state_dir=state, gateway="http://127.0.0.1:9",
+        token="tok", sinks=[mesh.CodexSink("@pin")], poll_s=30, min_interval_s=0,
+    )
+    running.ledgers["codex:@pin"]["last_delivered_id"] = "nope"
+    running.codex_unread_arm = True
+
+    mesh._monitor_deliver(running)
+    mesh._codex_unread_check(running)
+
+    assert "unusable ledger" in capsys.readouterr().err
+    assert sent == []
+    assert (state / "ledgers.json").read_bytes() == before
+
+
+def test_9059_malformed_ledgers_are_not_a_first_start(tmp_path, monkeypatch, capsys):
+    _env(monkeypatch, tmp_path)
+    sent = _patch_send(monkeypatch)
+    monkeypatch.setattr(watchdog, "_gateway_unread_count", lambda *a, **k: 0)
+    blob = b"{not-json"
+    inbox = "".join(json.dumps(_dm(i)) + "\n" for i in (49, 50, 51))
+
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    (clean / "cursor.json").write_text(json.dumps({"last_msg_id": 51}))
+    (clean / "inbox.log").write_text(inbox)
+    assert _run(clean, "--deliver", f"codex:{SESSION}") == 0
+    text = " ".join(_bodies(sent))
+    assert "--- id=49 " in text and "--- id=50 " in text and "--- id=51 " in text
+    assert (clean / "ledgers.json").exists()
+
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    (bad / "cursor.json").write_text(json.dumps({"last_msg_id": 51}))
+    (bad / "inbox.log").write_text(inbox)
+    (bad / "ledgers.json").write_bytes(blob)
+    sent.clear()
+    rc = _run(bad, "--deliver", f"codex:{SESSION}")
+    assert rc == 2 and sent == []
+    assert (bad / "ledgers.json").read_bytes() == blob
+    assert "unusable history" in capsys.readouterr().err
+
+    (bad / "monitor.pid").unlink(missing_ok=True)
+    sent.clear()
+    assert _run(bad, "--deliver", f"codex:{SESSION}", "--recover-codex-pin") == 0
+    joined = " ".join(text for _thread, text in sent)
+    assert "--- id=49 " not in joined
+    assert "--- id=50 " not in joined
+    assert "--- id=51 " not in joined
+    recovered = json.loads((bad / "ledgers.json").read_bytes())
+    assert recovered[f"codex:{SESSION}"]["last_delivered_id"] == 51
+
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    (bare / "cursor.json").write_text(json.dumps({"last_msg_id": 51}))
+    (bare / "inbox.log").write_text("not-json\n")
+    (bare / "ledgers.json").write_bytes(blob)
+    sent.clear()
+    rc = _run(bare, "--deliver", f"codex:{SESSION}", "--recover-codex-pin")
+    assert rc == 2 and sent == []
+    assert (bare / "ledgers.json").read_bytes() == blob
+    assert "no trusted no-replay boundary" in capsys.readouterr().err

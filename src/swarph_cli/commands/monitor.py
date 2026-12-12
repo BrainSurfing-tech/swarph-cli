@@ -633,7 +633,7 @@ def _cmd_start(args: argparse.Namespace) -> int:
         )
 
     ledgers_path = state_dir / "ledgers.json"
-    rc, arm_unread = mesh.codex_gate_start(
+    rc, arm_unread, accepted_unusable = mesh.codex_gate_start(
         self_name, sinks, ledgers_path, state_dir / "inbox.log",
         bool(getattr(args, "recover_codex_pin", False)),
     )
@@ -652,6 +652,7 @@ def _cmd_start(args: argparse.Namespace) -> int:
         replay_limit=args.replay_limit,
     )
     state.codex_unread_arm = arm_unread
+    state.codex_accepted_unusable = set(accepted_unusable)
     # Only PUSH sinks replay, and only a pre-existing archive can surprise you.
     # Warning on a first-ever `--deliver pull` run (the default!) would be a
     # warning that fires when nothing is wrong — which is how warnings stop

@@ -2998,6 +2998,23 @@ def _load_raw_ledgers(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _ledger_file_status(path: Path) -> "tuple[str, dict]":
+    """Distinguish a missing ledger file from one that cannot be trusted.
+
+    ``absent`` is a first start. ``unreadable`` is history that must not be
+    treated as empty: a present file that is not a JSON object.
+    """
+    if not path.exists():
+        return "absent", {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return "unreadable", {}
+    if not isinstance(data, dict):
+        return "unreadable", {}
+    return "ok", data
+
+
 def _codex_sinks(sinks: list) -> list:
     return [s for s in sinks if isinstance(s, CodexSink)]
 
@@ -3008,16 +3025,20 @@ def codex_gate_start(
     ledgers_path: Path,
     inbox_path: Path,
     recover: bool,
-) -> "tuple[int, bool]":
+) -> "tuple[int, bool, tuple]":
     """R0 > R1 > R3 > R2 before any other start write.
 
-    Returns ``(rc, arm_unread)``. A refusal prints its line and does not
-    write. ``arm_unread`` is true when this start binds, rebinds, raises
-    the per-cell floor, or recovers.
+    Returns ``(rc, arm_unread, accepted_unusable)``. A refusal prints its
+    line and does not write. ``arm_unread`` is true when this start binds,
+    rebinds, raises the per-cell floor, or recovers. ``accepted_unusable``
+    names Codex ledgers this recovery deliberately left untouched. The
+    running process does not hold on those names. A later start without
+    the flag still refuses, and a ledger that becomes unusable afterwards
+    still stops delivery.
     """
     codex = _codex_sinks(sinks)
     if not codex:
-        return 0, False
+        return 0, False, ()
     if len(codex) > 1:
         names = ", ".join(s.name for s in codex)
         print(
@@ -3025,7 +3046,7 @@ def codex_gate_start(
             f"cell (configured {names}). Nothing was sent and nothing was written.",
             file=sys.stderr,
         )
-        return 2, False
+        return 2, False, ()
 
     sink = codex[0]
     alias = sink.thread == "@pin"
@@ -3041,9 +3062,23 @@ def codex_gate_start(
                 f"{self_name}` writes the pin; then start the monitor.",
                 file=sys.stderr,
             )
-            return 2, False
+            return 2, False, ()
 
-    raw = _load_raw_ledgers(ledgers_path)
+    status, raw = _ledger_file_status(ledgers_path)
+    if status == "unreadable":
+        if not recover:
+            print(
+                "swarph monitor: REFUSING to start -- ledgers.json is "
+                "unusable history. Nothing was sent and no ledger was "
+                "rewritten. Pass --recover-codex-pin to recover this sink.",
+                file=sys.stderr,
+            )
+            return 2, False, ()
+        rc, arm = _codex_recover(
+            sink, session, {}, None, ["ledgers.json"], ledgers_path, inbox_path,
+        )
+        return rc, arm, ()
+
     floor, bad = _codex_floor(raw)
     if bad:
         if not recover:
@@ -3054,10 +3089,17 @@ def codex_gate_start(
                 "Pass --recover-codex-pin to recover this sink.",
                 file=sys.stderr,
             )
-            return 2, False
-        return _codex_recover(sink, session, raw, floor, bad, ledgers_path, inbox_path)
+            return 2, False, ()
+        rc, arm = _codex_recover(
+            sink, session, raw, floor, bad, ledgers_path, inbox_path,
+        )
+        if rc != 0:
+            return rc, arm, ()
+        accepted = tuple(name for name in bad if name != sink.name)
+        return rc, arm, accepted
 
-    return _codex_bind(sink, session, raw, floor, ledgers_path)
+    rc, arm = _codex_bind(sink, session, raw, floor, ledgers_path)
+    return rc, arm, ()
 
 
 def _write_raw_ledgers(path: Path, raw: dict) -> None:
@@ -3281,6 +3323,8 @@ class MonitorState:
         self.codex_unread_attempts = 0
         self.codex_unread_stopped = False
         self.codex_unusable_alerted = False
+        self.codex_pin_missing = False
+        self.codex_accepted_unusable = set()
         if not self.ledgers_path.exists() and "pending_wake" in self.observed:
             self._migrate_pre_122_ledger()
         if _inherit_codex_pin_cursor(self.self_name, self.sinks, self.ledgers) \
@@ -4788,7 +4832,10 @@ def _codex_before_deliver(state: "MonitorState") -> None:
         return
     sink = codex[0]
     state.codex_hold_unusable = None
+    state.codex_pin_missing = False
+    accepted = set(getattr(state, "codex_accepted_unusable", ()) or ())
     _, bad = _codex_floor(state.ledgers)
+    bad = [name for name in bad if name not in accepted]
     if bad:
         state.codex_hold_unusable = bad
         return
@@ -4798,6 +4845,7 @@ def _codex_before_deliver(state: "MonitorState") -> None:
     try:
         session = resolve(state.self_name)
     except (OSError, ValueError):
+        state.codex_pin_missing = True
         return
     led = state.ledgers.get(sink.name)
     if not isinstance(led, dict):
@@ -4827,6 +4875,8 @@ def _codex_before_deliver(state: "MonitorState") -> None:
 
 def _codex_unread_check(state: "MonitorState") -> None:
     """One summary-only unread check. It never writes a cursor."""
+    if getattr(state, "codex_hold_unusable", None):
+        return
     if not getattr(state, "codex_unread_arm", False):
         return
     if getattr(state, "codex_unread_stopped", False):
@@ -4940,8 +4990,14 @@ def _monitor_deliver(state: MonitorState) -> None:
                     have = led.get("last_delivered_id")
                     # Never lower. A standing-wake drain used to assign the
                     # observed id even when it was below the committed cursor.
-                    if (not isinstance(have, bool) and isinstance(have, int)
-                            and have < observed):
+                    # A removed pin is not a healthy drain either: moving the
+                    # cursor here would skip the DM without a delivery.
+                    pin_missing = (
+                        getattr(state, "codex_pin_missing", False)
+                        and isinstance(sink, CodexSink)
+                    )
+                    if (not pin_missing and not isinstance(have, bool)
+                            and isinstance(have, int) and have < observed):
                         led["last_delivered_id"] = observed
                     # Card #1452 rework 2 (note 89818 item 2): a drain closes
                     # the stall row. The bound alert leaves deferred_ticks at
