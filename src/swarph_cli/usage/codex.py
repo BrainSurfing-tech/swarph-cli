@@ -1,10 +1,11 @@
 """Card #1445 phase 1b — Codex rollout reader, writing ``openai.json``.
 
-Source (design post 103202): the newest ``~/.codex/sessions/**/rollout-*.jsonl``
-BY MTIME — a resumed session keeps its old dated name, so picking by name
-reads a stale file. From that file take the LAST event carrying rate limits
-(``payload.rate_limits`` or ``payload.info.rate_limits``) and map each window
-by its ``window_minutes`` (10080 -> ``week``, 300 -> ``5h``).
+Source (design post 103202, card #2031): every ``~/.codex/sessions/**/rollout-*.jsonl``.
+From each file take the LAST event carrying rate limits (``payload.rate_limits``
+or ``payload.info.rate_limits``); the reading with the newest event time wins,
+not the newest file (a resumed session keeps its old dated name and can be the
+newest file while holding an old reading). Each window is mapped by its
+``window_minutes`` (10080 -> ``week``, 300 -> ``5h``).
 
 ``read_at`` is that event's own timestamp, so a fallback to an older
 rollout is shown at its real age (STALE past the threshold) rather than
@@ -112,7 +113,9 @@ def last_rate_limits(rollout_path: "str | Path") -> "tuple | None":
     """
     found = None
     try:
-        with open(rollout_path, encoding="utf-8") as handle:
+        # errors="replace": a truncated UTF-8 tail (an archive cut mid-write)
+        # becomes one unparseable line that is skipped, not a crash (#9093).
+        with open(rollout_path, encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 line = line.strip()
                 if not line:

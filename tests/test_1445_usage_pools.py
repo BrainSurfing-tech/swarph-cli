@@ -162,6 +162,30 @@ def test_read_at_override_labels_output_but_does_not_rank(tmp_path):
     assert written["read_at"] == "2026-12-12T12:05:00Z"
 
 
+def test_truncated_utf8_archive_keeps_valid_readings(tmp_path):
+    """#9093: an older archive ending in partial UTF-8 is skipped line-wise;
+    the newer valid reading is still written, and a reading BEFORE the bad
+    tail in the same file still counts."""
+    sessions = tmp_path / "sessions"
+    _write_rollout(sessions / "rollout-new.jsonl",
+                   [_rate_limits_event(used_weekly=30.0, resets_epoch=1795618145,
+                                       timestamp="2026-12-12T11:59:00Z")],
+                   mtime=_utc(12, 0).timestamp())
+    old = _write_rollout(sessions / "rollout-old.jsonl",
+                         [_rate_limits_event(used_weekly=5.0, resets_epoch=1795618145,
+                                             timestamp="2026-12-12T11:00:00Z")],
+                         mtime=_utc(11, 1).timestamp())
+    with open(old, "ab") as handle:
+        handle.write('{"payload": "caf\u00e9'.encode("utf-8")[:-1])  # cut mid-character
+    os.utime(old, (_utc(11, 1).timestamp(),) * 2)
+    found = codex_reader.last_rate_limits(old)
+    assert found is not None and found[0]["primary"]["used_percent"] == 5.0
+    result = codex_reader.write_openai_json(
+        sessions_dir=sessions, usage_dir=tmp_path / "usage")
+    assert result is not None and "rollout-new" in result["rollout"]
+    assert result["windows"]["week"]["used_percentage"] == 30.0
+
+
 def test_equal_event_times_keep_the_newer_mtime(tmp_path):
     sessions = tmp_path / "sessions"
     for name, used, minute in (("rollout-a.jsonl", 10.0, 0), ("rollout-b.jsonl", 20.0, 58)):
