@@ -99,6 +99,48 @@ def test_old_filename_but_newest_mtime_wins(tmp_path):
     assert written["read_at"].endswith("Z")
 
 
+def test_newest_event_beats_newest_mtime(tmp_path):
+    """A resumed session touches an old rollout without new rate_limits:
+    the newest READING wins, not the newest file (12-12 live case)."""
+    sessions = tmp_path / "sessions"
+    old_event = _rate_limits_event(used_weekly=18.0, resets_epoch=1795618145)
+    old_event = old_event.replace("2026-11-22T09:43:41Z", "2026-07-01T09:43:59Z")
+    _write_rollout(sessions / "rollout-2026-06-01-resumed.jsonl",
+                   [old_event, json.dumps({"payload": {"type": "token_count",
+                                                       "info": {}}})],
+                   mtime=datetime(2026, 12, 12, 10, 46, tzinfo=timezone.utc).timestamp())
+    _write_rollout(sessions / "rollout-2026-08-08-current.jsonl",
+                   [_rate_limits_event(used_weekly=58.0, resets_epoch=1795618145)],
+                   mtime=datetime(2026, 11, 22, 9, 44, tzinfo=timezone.utc).timestamp())
+    result = codex_reader.write_openai_json(
+        sessions_dir=sessions, usage_dir=tmp_path / "usage")
+    assert result is not None
+    assert "2026-08-08-current" in result["rollout"]
+    assert result["windows"]["week"]["used_percentage"] == 58.0
+    written = json.loads((tmp_path / "usage" / "openai.json").read_text())
+    assert written["read_at"] == "2026-11-22T09:43:41Z"
+
+
+def test_scan_stops_once_files_are_older_than_the_best_reading(tmp_path, monkeypatch):
+    """No event is newer than its file's mtime, so older files are not read."""
+    sessions = tmp_path / "sessions"
+    newest = datetime(2026, 11, 22, 9, 43, 41, tzinfo=timezone.utc).timestamp()
+    _write_rollout(sessions / "rollout-a.jsonl",
+                   [_rate_limits_event(used_weekly=58.0, resets_epoch=1795618145)],
+                   mtime=newest + 60)
+    _write_rollout(sessions / "rollout-b.jsonl",
+                   [_rate_limits_event(used_weekly=1.0, resets_epoch=1795618145)],
+                   mtime=newest - 60)
+    read = []
+    real = codex_reader.last_rate_limits
+    monkeypatch.setattr(codex_reader, "last_rate_limits",
+                        lambda path: read.append(Path(path).name) or real(path))
+    result = codex_reader.write_openai_json(
+        sessions_dir=sessions, usage_dir=tmp_path / "usage")
+    assert result is not None and "rollout-a" in result["rollout"]
+    assert read == ["rollout-a.jsonl"]
+
+
 def test_no_rate_limits_anywhere_writes_nothing(tmp_path):
     sessions = tmp_path / "sessions"
     _write_rollout(sessions / "rollout-2026-11-22T09-00-00-x.jsonl",

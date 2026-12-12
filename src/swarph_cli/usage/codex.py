@@ -216,7 +216,19 @@ def write_openai_json(*, sessions_dir=None, usage_dir=None,
 
     rollout = None
     document = None
+    best_moment = None
     for candidate in rollouts_newest_first(codex_sessions_dir(sessions_dir)):
+        # The newest-mtime file is not always the newest reading: a resumed
+        # session appends events without rate_limits (12-12: the newest-mtime
+        # rollout's last reading was 07-01 while another held 12-11). Keep the
+        # newest event; stop once a file's mtime is older than it, since no
+        # event is written after its file's mtime.
+        if best_moment is not None:
+            try:
+                if candidate.stat().st_mtime < best_moment.timestamp():
+                    break
+            except OSError:
+                continue
         found = last_rate_limits(candidate)
         if found is None:
             continue
@@ -232,8 +244,8 @@ def write_openai_json(*, sessions_dir=None, usage_dir=None,
         if not draft["windows"]:
             # Present but unmappable. Same as an empty file: keep walking.
             continue
-        rollout, document = candidate, draft
-        break
+        if best_moment is None or moment > best_moment:  # ties keep the newer mtime
+            rollout, document, best_moment = candidate, draft, moment
     if rollout is None or document is None:
         return None
     target_dir = Path(usage_dir) if usage_dir is not None else default_usage_dir()
