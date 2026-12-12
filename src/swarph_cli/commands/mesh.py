@@ -2942,15 +2942,99 @@ def _inherit_codex_pin_cursor(self_name: str, sinks: list, ledgers: dict) -> boo
         if not isinstance(current, dict):
             led = _new_ledger()
             led["last_delivered_id"] = cursor
+            led["bound_session"] = session
             ledgers[sink.name] = led
             changed = True
             continue
+        # An existing alias is reconciled only when it is already bound to
+        # this session. A missing or different binding is ambiguous and is
+        # refused at monitor start, before this runs.
+        if current.get("bound_session") != session:
+            continue
         try:
             have = int(current.get("last_delivered_id", 0))
+            if isinstance(current.get("last_delivered_id", 0), bool):
+                raise ValueError
         except (TypeError, ValueError):
             have = 0
         if have < cursor:
             current["last_delivered_id"] = cursor
+            changed = True
+    return changed
+
+
+def _same_session_cursor(ledgers: dict, session: str):
+    """The integer cursor of ``codex:<session>``, or None when unusable.
+
+    Pull and other-uuid ledgers are not consulted.
+    """
+    prior = ledgers.get(f"codex:{session}")
+    if not isinstance(prior, dict):
+        return None
+    value = prior.get("last_delivered_id")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def codex_pin_ambiguous(self_name: str, sinks: list, ledgers: dict) -> "str | None":
+    """Refusal text when an existing ``codex:@pin`` ledger cannot be trusted.
+
+    None when start may proceed. The text names ``--recover-codex-pin``.
+    """
+    for sink in sinks:
+        if not isinstance(sink, CodexSink) or sink.thread != "@pin":
+            continue
+        try:
+            from swarph_cli.codex_pin import resolve
+            session = resolve(self_name)
+        except (OSError, ValueError):
+            return None
+        current = ledgers.get(sink.name)
+        if not isinstance(current, dict):
+            return None
+        bound = current.get("bound_session")
+        cursor = _same_session_cursor(ledgers, session)
+        if bound == session and cursor is not None:
+            return None
+        if bound != session:
+            why = f"bound uuid is {bound!r}, pin resolves to {session}"
+        else:
+            why = f"codex:{session} has no usable cursor"
+        return (
+            "swarph monitor: REFUSING to start -- codex:@pin recovery is "
+            f"ambiguous ({why}). Nothing was sent and no ledger was rewritten. "
+            "Pass --recover-codex-pin to rebind this ledger to the resolved pin."
+        )
+    return None
+
+
+def recover_codex_pin(self_name: str, sinks: list, ledgers: dict) -> bool:
+    """Rebind ``codex:@pin`` to the resolved pin. Returns whether it changed.
+
+    A usable same-session cursor replaces the alias cursor. With no usable
+    cursor the alias resumes at 0, so a stale high cursor cannot skip DMs.
+    Pull and other-uuid cursors are not read.
+    """
+    changed = False
+    for sink in sinks:
+        if not isinstance(sink, CodexSink) or sink.thread != "@pin":
+            continue
+        try:
+            from swarph_cli.codex_pin import resolve
+            session = resolve(self_name)
+        except (OSError, ValueError):
+            continue
+        current = ledgers.get(sink.name)
+        if not isinstance(current, dict):
+            continue
+        if current.get("bound_session") != session:
+            current["bound_session"] = session
+            changed = True
+        cursor = _same_session_cursor(ledgers, session)
+        target = 0 if cursor is None else cursor
+        if current.get("last_delivered_id") != target:
+            current["last_delivered_id"] = target
             changed = True
     return changed
 

@@ -102,6 +102,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "freeze whatever the builder's environment held).",
     )
     start.add_argument("--once", action="store_true", help="poll once and exit")
+    start.add_argument(
+        "--recover-codex-pin",
+        action="store_true",
+        help="rebind an ambiguous codex:@pin ledger to the resolved pin. "
+        "Without this flag, monitor start refuses that state and rewrites nothing.",
+    )
     _add_common(start)
 
     status = sub.add_parser("status", help="what has been observed vs delivered")
@@ -624,6 +630,16 @@ def _cmd_start(args: argparse.Namespace) -> int:
 
     if _codex_pin_missing(self_name, sinks):
         return 2
+
+    ledgers_path = state_dir / "ledgers.json"
+    loaded = mesh._read_ledgers(ledgers_path)
+    ambiguous = mesh.codex_pin_ambiguous(self_name, sinks, loaded)
+    if ambiguous and not args.recover_codex_pin:
+        print(ambiguous, file=sys.stderr)
+        return 2
+    if ambiguous and mesh.recover_codex_pin(self_name, sinks, loaded) \
+            and ledgers_path.exists():
+        mesh._write_ledgers_atomic(ledgers_path, loaded)
 
     token = mesh._resolve_token(self_name, args.token_file)
     state = mesh.MonitorState(
