@@ -532,6 +532,54 @@ def test_9059_removed_pin_with_standing_wake_writes_no_cursor(
     assert "DELIVERY FAILED" in capsys.readouterr().err
 
 
+def test_9065_second_pin_outage_alerts_again(tmp_path, monkeypatch):
+    _env(monkeypatch, tmp_path)
+    path = _pin(tmp_path, SESSION)
+    sent = _patch_send(monkeypatch)
+    alerts = []
+    monkeypatch.setattr(mesh, "_DELIVERY_FAILURE_ALERT_S", 0)
+    monkeypatch.setattr(
+        mesh, "_send_delivery_failure_alert",
+        lambda *a, **k: alerts.append(1) or True,
+    )
+    monkeypatch.setattr(watchdog, "_gateway_unread_count", lambda *a, **k: 0)
+    state = _state(
+        tmp_path, cursor=51,
+        ledgers={"codex:@pin": {"last_delivered_id": 50, "bound_session": SESSION}},
+        dms=(50, 51),
+    )
+    running = mesh.MonitorState(
+        self_name="sec-daybreak", state_dir=state, gateway="http://127.0.0.1:9",
+        token="tok", sinks=[mesh.CodexSink("@pin")], poll_s=30, min_interval_s=0,
+    )
+    path.unlink()
+    held = (state / "ledgers.json").read_bytes()
+    mesh._monitor_deliver(running)
+    mesh._monitor_deliver(running)
+    assert alerts == [1]
+    assert (state / "ledgers.json").read_bytes() == held
+    assert _bodies(sent) == []
+
+    path.write_text(SESSION + "\n")
+    path.chmod(0o600)
+    mesh._monitor_deliver(running)
+    assert _bodies(sent) and "--- id=51 " in _bodies(sent)[0]
+    committed = json.loads((state / "ledgers.json").read_bytes())
+    assert committed["codex:@pin"]["last_delivered_id"] == 51
+
+    (state / "inbox.log").write_text(
+        (state / "inbox.log").read_text() + json.dumps(_dm(52)) + "\n"
+    )
+    running.observed["last_msg_id"] = 52
+    path.unlink()
+    held = (state / "ledgers.json").read_bytes()
+    sent.clear()
+    mesh._monitor_deliver(running)
+    assert alerts == [1, 1]
+    assert _bodies(sent) == []
+    assert (state / "ledgers.json").read_bytes() == held
+
+
 def test_9059_accepted_corruption_lets_the_recovery_tick_deliver(
     tmp_path, monkeypatch, capsys
 ):

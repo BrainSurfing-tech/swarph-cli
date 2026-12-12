@@ -4848,6 +4848,10 @@ def _codex_before_deliver(state: "MonitorState") -> None:
         state.codex_pin_missing = True
         state.codex_pin_missing_detail = str(exc)
         return
+    # A valid pin ends the outage. The next outage must alert again.
+    state.codex_pin_failures = 0
+    state.codex_pin_first_failure_at = None
+    state.codex_pin_alerted = False
     led = state.ledgers.get(sink.name)
     if not isinstance(led, dict):
         return
