@@ -729,3 +729,70 @@ def test_9059_malformed_ledgers_are_not_a_first_start(tmp_path, monkeypatch, cap
     rc = _run(odd_bare, "--deliver", f"codex:{SESSION}", "--recover-codex-pin")
     assert rc == 2 and sent == []
     assert (odd_bare / "ledgers.json").read_bytes() == raw
+
+
+def test_v7_running_overlap_reports_r3(tmp_path, monkeypatch, capsys):
+    """Missing pin and an unusable cursor on one running tick: R3 only."""
+    _env(monkeypatch, tmp_path)
+    sent = _patch_send(monkeypatch)
+    alerts = []
+    queries = []
+    monkeypatch.setattr(mesh, "_DELIVERY_FAILURE_ALERT_S", 0)
+    monkeypatch.setattr(
+        mesh, "_send_delivery_failure_alert",
+        lambda *a, **k: alerts.append(1) or True,
+    )
+
+    def _unread(*_a, **_k):
+        queries.append(1)
+        return 1
+
+    monkeypatch.setattr(watchdog, "_gateway_unread_count", _unread)
+    state = _state(
+        tmp_path, cursor=51,
+        ledgers={
+            "codex:@pin": {"last_delivered_id": 50, "bound_session": SESSION},
+            f"codex:{V}": {"last_delivered_id": "nope"},
+        },
+        dms=(51,),
+    )
+    before = (state / "ledgers.json").read_bytes()
+    running = mesh.MonitorState(
+        self_name="sec-daybreak", state_dir=state, gateway="http://127.0.0.1:9",
+        token="tok", sinks=[mesh.CodexSink("@pin")], poll_s=30, min_interval_s=0,
+    )
+    running.codex_unread_arm = True
+
+    mesh._monitor_deliver(running)
+    mesh._codex_unread_check(running)
+
+    err = capsys.readouterr().err
+    assert "unusable ledger" in err
+    assert f"codex:{V}" in err
+    assert "DELIVERY FAILED" not in err
+    assert alerts == []
+    assert queries == []
+    assert sent == []
+    assert (state / "ledgers.json").read_bytes() == before
+
+
+def test_v7_startup_overlap_reports_r1(tmp_path, monkeypatch, capsys):
+    """Both faults at start: exit 2 reports the missing pin, and writes nothing."""
+    _env(monkeypatch, tmp_path)
+    sent = _patch_send(monkeypatch)
+    state = _state(
+        tmp_path, cursor=51,
+        ledgers={"codex:@pin": {"last_delivered_id": "nope"}},
+        dms=(49, 50, 51),
+    )
+    before = (state / "ledgers.json").read_bytes()
+
+    rc = _run(state, "--deliver", "codex:@pin")
+
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert sent == []
+    assert "no codex pin" in err
+    assert "No ledger was created." in err
+    assert "is unusable" not in err
+    assert (state / "ledgers.json").read_bytes() == before
