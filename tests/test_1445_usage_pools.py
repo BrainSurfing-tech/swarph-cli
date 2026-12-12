@@ -34,7 +34,8 @@ def _iso(moment: datetime) -> str:
 
 def _rate_limits_event(*, used_weekly: float, resets_epoch: int,
                        used_5h: "float | None" = None,
-                       nested_in_info: bool = False) -> str:
+                       nested_in_info: bool = False,
+                       timestamp: str = "2026-11-22T09:43:41Z") -> str:
     rate_limits: dict = {
         "primary": {"used_percent": used_weekly, "window_minutes": 10080,
                     "resets_at": resets_epoch},
@@ -49,7 +50,7 @@ def _rate_limits_event(*, used_weekly: float, resets_epoch: int,
         payload["info"] = {"rate_limits": rate_limits}
     else:
         payload["rate_limits"] = rate_limits
-    return json.dumps({"timestamp": "2026-11-22T09:43:41Z",
+    return json.dumps({"timestamp": timestamp,
                        "type": "event_msg", "payload": payload})
 
 
@@ -97,6 +98,133 @@ def test_old_filename_but_newest_mtime_wins(tmp_path):
     # Epoch resets are normalised to UTC ISO Z, like muse.json.
     assert written["windows"]["week"]["resets_at"].endswith("Z")
     assert written["read_at"].endswith("Z")
+
+
+def test_newest_event_beats_newest_mtime(tmp_path):
+    """A resumed session touches an old rollout without new rate_limits:
+    the newest READING wins, not the newest file (12-12 live case)."""
+    sessions = tmp_path / "sessions"
+    old_event = _rate_limits_event(used_weekly=18.0, resets_epoch=1795618145,
+                                   timestamp="2026-07-01T09:43:59Z")
+    _write_rollout(sessions / "rollout-2026-06-01-resumed.jsonl",
+                   [old_event, json.dumps({"payload": {"type": "token_count",
+                                                       "info": {}}})],
+                   mtime=datetime(2026, 12, 12, 10, 46, tzinfo=timezone.utc).timestamp())
+    _write_rollout(sessions / "rollout-2026-08-08-current.jsonl",
+                   [_rate_limits_event(used_weekly=58.0, resets_epoch=1795618145)],
+                   mtime=datetime(2026, 11, 22, 9, 44, tzinfo=timezone.utc).timestamp())
+    result = codex_reader.write_openai_json(
+        sessions_dir=sessions, usage_dir=tmp_path / "usage")
+    assert result is not None
+    assert "2026-08-08-current" in result["rollout"]
+    assert result["windows"]["week"]["used_percentage"] == 58.0
+    written = json.loads((tmp_path / "usage" / "openai.json").read_text())
+    assert written["read_at"] == "2026-11-22T09:43:41Z"
+
+
+def _utc(hour: int, minute: int) -> datetime:
+    return datetime(2026, 12, 12, hour, minute, tzinfo=timezone.utc)
+
+
+def test_newest_event_wins_under_clock_skew(tmp_path):
+    """#9090 F1: B's event (12:01) is later than its own mtime (11:58) and
+    later than A's event, so B must still be read and must win."""
+    sessions = tmp_path / "sessions"
+    _write_rollout(sessions / "rollout-a.jsonl",
+                   [_rate_limits_event(used_weekly=10.0, resets_epoch=1795618145,
+                                       timestamp="2026-12-12T11:59:00Z")],
+                   mtime=_utc(12, 0).timestamp())
+    _write_rollout(sessions / "rollout-b.jsonl",
+                   [_rate_limits_event(used_weekly=20.0, resets_epoch=1795618145,
+                                       timestamp="2026-12-12T12:01:00Z")],
+                   mtime=_utc(11, 58).timestamp())
+    result = codex_reader.write_openai_json(
+        sessions_dir=sessions, usage_dir=tmp_path / "usage")
+    assert result is not None and "rollout-b" in result["rollout"]
+    assert result["windows"]["week"]["used_percentage"] == 20.0
+
+
+def test_read_at_override_labels_output_but_does_not_rank(tmp_path):
+    """#9090 F2: with a caller read_at, the newest EVENT still wins."""
+    sessions = tmp_path / "sessions"
+    _write_rollout(sessions / "rollout-a.jsonl",
+                   [_rate_limits_event(used_weekly=10.0, resets_epoch=1795618145,
+                                       timestamp="2026-12-12T11:50:00Z")],
+                   mtime=_utc(12, 0).timestamp())
+    _write_rollout(sessions / "rollout-b.jsonl",
+                   [_rate_limits_event(used_weekly=20.0, resets_epoch=1795618145,
+                                       timestamp="2026-12-12T11:57:00Z")],
+                   mtime=_utc(11, 58).timestamp())
+    result = codex_reader.write_openai_json(
+        sessions_dir=sessions, usage_dir=tmp_path / "usage", read_at=_utc(12, 5))
+    assert result is not None and "rollout-b" in result["rollout"]
+    written = json.loads((tmp_path / "usage" / "openai.json").read_text())
+    assert written["read_at"] == "2026-12-12T12:05:00Z"
+
+
+def test_truncated_utf8_archive_keeps_valid_readings(tmp_path):
+    """#9093: an older archive ending in partial UTF-8 is skipped line-wise;
+    the newer valid reading is still written, and a reading BEFORE the bad
+    tail in the same file still counts."""
+    sessions = tmp_path / "sessions"
+    _write_rollout(sessions / "rollout-new.jsonl",
+                   [_rate_limits_event(used_weekly=30.0, resets_epoch=1795618145,
+                                       timestamp="2026-12-12T11:59:00Z")],
+                   mtime=_utc(12, 0).timestamp())
+    old = _write_rollout(sessions / "rollout-old.jsonl",
+                         [_rate_limits_event(used_weekly=5.0, resets_epoch=1795618145,
+                                             timestamp="2026-12-12T11:00:00Z")],
+                         mtime=_utc(11, 1).timestamp())
+    with open(old, "ab") as handle:
+        handle.write('{"payload": "caf\u00e9'.encode("utf-8")[:-1])  # cut mid-character
+    os.utime(old, (_utc(11, 1).timestamp(),) * 2)
+    found = codex_reader.last_rate_limits(old)
+    assert found is not None and found[0]["primary"]["used_percent"] == 5.0
+    result = codex_reader.write_openai_json(
+        sessions_dir=sessions, usage_dir=tmp_path / "usage")
+    assert result is not None and "rollout-new" in result["rollout"]
+    assert result["windows"]["week"]["used_percentage"] == 30.0
+
+
+def test_invalid_byte_inside_a_quoted_field_skips_only_that_line(tmp_path):
+    """#9096: a complete JSON line with an invalid UTF-8 byte is not a reading;
+    the earlier valid reading in the same file stands."""
+    sessions = tmp_path / "sessions"
+    path = _write_rollout(sessions / "rollout-a.jsonl",
+                          [_rate_limits_event(used_weekly=10.0, resets_epoch=1795618145,
+                                              timestamp="2026-12-12T11:00:00Z")],
+                          mtime=_utc(12, 0).timestamp())
+    bad = _rate_limits_event(used_weekly=85.0, resets_epoch=1795618145,
+                             timestamp="2026-12-12T11:30:00Z").encode("utf-8")
+    bad = bad.replace(b'"event_msg"', b'"event\xffmsg"')
+    with open(path, "ab") as handle:
+        handle.write(bad + b"\n")
+    found = codex_reader.last_rate_limits(path)
+    assert found is not None and found[0]["primary"]["used_percent"] == 10.0
+
+
+def test_literal_replacement_character_is_kept(tmp_path):
+    """A valid U+FFFD in a field is ordinary text, not a decode failure."""
+    sessions = tmp_path / "sessions"
+    line = _rate_limits_event(used_weekly=42.0, resets_epoch=1795618145,
+                              timestamp="2026-12-12T11:30:00Z")
+    line = line.replace('"event_msg"', '"event\ufffdmsg"')
+    path = _write_rollout(sessions / "rollout-a.jsonl", [line],
+                          mtime=_utc(12, 0).timestamp())
+    found = codex_reader.last_rate_limits(path)
+    assert found is not None and found[0]["primary"]["used_percent"] == 42.0
+
+
+def test_equal_event_times_keep_the_newer_mtime(tmp_path):
+    sessions = tmp_path / "sessions"
+    for name, used, minute in (("rollout-a.jsonl", 10.0, 0), ("rollout-b.jsonl", 20.0, 58)):
+        _write_rollout(sessions / name,
+                       [_rate_limits_event(used_weekly=used, resets_epoch=1795618145,
+                                           timestamp="2026-12-12T11:55:00Z")],
+                       mtime=_utc(12 if minute == 0 else 11, minute).timestamp())
+    result = codex_reader.write_openai_json(
+        sessions_dir=sessions, usage_dir=tmp_path / "usage")
+    assert result is not None and "rollout-a" in result["rollout"]
 
 
 def test_no_rate_limits_anywhere_writes_nothing(tmp_path):

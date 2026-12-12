@@ -1,10 +1,11 @@
 """Card #1445 phase 1b — Codex rollout reader, writing ``openai.json``.
 
-Source (design post 103202): the newest ``~/.codex/sessions/**/rollout-*.jsonl``
-BY MTIME — a resumed session keeps its old dated name, so picking by name
-reads a stale file. From that file take the LAST event carrying rate limits
-(``payload.rate_limits`` or ``payload.info.rate_limits``) and map each window
-by its ``window_minutes`` (10080 -> ``week``, 300 -> ``5h``).
+Source (design post 103202, card #2031): every ``~/.codex/sessions/**/rollout-*.jsonl``.
+From each file take the LAST event carrying rate limits (``payload.rate_limits``
+or ``payload.info.rate_limits``); the reading with the newest event time wins,
+not the newest file (a resumed session keeps its old dated name and can be the
+newest file while holding an old reading). Each window is mapped by its
+``window_minutes`` (10080 -> ``week``, 300 -> ``5h``).
 
 ``read_at`` is that event's own timestamp, so a fallback to an older
 rollout is shown at its real age (STALE past the threshold) rather than
@@ -112,9 +113,15 @@ def last_rate_limits(rollout_path: "str | Path") -> "tuple | None":
     """
     found = None
     try:
-        with open(rollout_path, encoding="utf-8") as handle:
-            for line in handle:
-                line = line.strip()
+        # Strict per-line decode: an undecodable line (a cut UTF-8 tail, #9093,
+        # or a bad byte inside a quoted field, #9096) is skipped alone; every
+        # other line, a literal U+FFFD included, is read as written.
+        with open(rollout_path, "rb") as handle:
+            for raw in handle:
+                try:
+                    line = raw.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    continue
                 if not line:
                     continue
                 try:
@@ -192,14 +199,15 @@ def build_document(rate_limits: dict, *, read_at: datetime,
 
 def write_openai_json(*, sessions_dir=None, usage_dir=None,
                        read_at=None) -> "dict | None":
-    """Read the newest mappable rollout and atomically write openai.json.
+    """Write openai.json from the newest mappable rate_limits reading.
 
-    Candidates are walked newest-first by mtime. A rollout with no
-    rate_limits event, and a rollout whose rate_limits cannot be mapped
-    (windows empty — for example used_percent present but resets_at
-    absent), both fall through to the next older rollout that CAN be
-    mapped. A resumed session keeps its old dated name, and a fresh
-    session's first events carry no usage figures.
+    Every rollout's LAST rate_limits event is a candidate reading, ranked
+    by that event's own timestamp (the file mtime when the event has none);
+    equal times keep the newer-mtime file. A rollout with no rate_limits
+    event, or whose rate_limits cannot be mapped (windows empty, for
+    example used_percent present but resets_at absent), is skipped. A
+    resumed session keeps its old dated name and can be the newest file
+    while holding an old reading, so mtime alone never picks the winner.
 
     ``read_at`` in the written file is the chosen event's own timestamp.
     When that event has no timestamp it is the rollout file's mtime, and
@@ -216,24 +224,31 @@ def write_openai_json(*, sessions_dir=None, usage_dir=None,
 
     rollout = None
     document = None
+    best_moment = None
+    # Every rollout is read (about 3 s for 1.1 GB on lab-ovh, sync-only caller):
+    # the newest-mtime file is not always the newest reading (12-12: a resumed
+    # June session's last reading was 07-01 while another file held 12-11), and
+    # file mtime does not bound event time under clock skew (#9090 F1).
     for candidate in rollouts_newest_first(codex_sessions_dir(sessions_dir)):
         found = last_rate_limits(candidate)
         if found is None:
             continue
         limits, event_ts = found
+        resolved = _read_moment(candidate, event_ts)
+        if resolved is None:
+            continue
+        moment, source = resolved
+        # Rank by the reading's own time; a caller's read_at only labels the
+        # output (#9090 F2).
         if read_at is not None:
-            moment, source = read_at, SOURCE
+            draft = build_document(limits, read_at=read_at, source=SOURCE)
         else:
-            resolved = _read_moment(candidate, event_ts)
-            if resolved is None:
-                continue
-            moment, source = resolved
-        draft = build_document(limits, read_at=moment, source=source)
+            draft = build_document(limits, read_at=moment, source=source)
         if not draft["windows"]:
             # Present but unmappable. Same as an empty file: keep walking.
             continue
-        rollout, document = candidate, draft
-        break
+        if best_moment is None or moment > best_moment:  # ties keep the newer mtime
+            rollout, document, best_moment = candidate, draft, moment
     if rollout is None or document is None:
         return None
     target_dir = Path(usage_dir) if usage_dir is not None else default_usage_dir()
