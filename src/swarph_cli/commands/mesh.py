@@ -2914,6 +2914,34 @@ def parse_sink(spec: str) -> Sink:
     )
 
 
+def _inherit_codex_pin_cursor(self_name: str, sinks: list, ledgers: dict) -> None:
+    """A new ``codex:@pin`` ledger starts at the cursor of ``codex:<uuid>``.
+
+    The pin names the session the previous sink already delivered. Starting
+    that new ledger at 0 replays DMs the uuid ledger already handled.
+    """
+    for sink in sinks:
+        if not isinstance(sink, CodexSink) or sink.thread != "@pin":
+            continue
+        if sink.name in ledgers:
+            continue
+        try:
+            from swarph_cli.codex_pin import resolve
+            session = resolve(self_name)
+        except (OSError, ValueError):
+            continue
+        prior = ledgers.get(f"codex:{session}")
+        if not isinstance(prior, dict):
+            continue
+        try:
+            cursor = int(prior.get("last_delivered_id", 0))
+        except (TypeError, ValueError):
+            continue
+        led = _new_ledger()
+        led["last_delivered_id"] = cursor
+        ledgers[sink.name] = led
+
+
 def _new_ledger() -> dict:
     return {
         "last_delivered_id": 0,
@@ -3049,6 +3077,7 @@ class MonitorState:
         self.ledgers = _read_ledgers(self.ledgers_path)
         if not self.ledgers_path.exists() and "pending_wake" in self.observed:
             self._migrate_pre_122_ledger()
+        _inherit_codex_pin_cursor(self.self_name, self.sinks, self.ledgers)
         # Ledgers are keyed by the sink STRING, so renaming a pane creates a
         # fresh ledger that replays from zero. That is a deliberate trade (no ids
         # for an operator to manage) — `status` reports `ledger_missing` so the

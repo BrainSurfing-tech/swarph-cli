@@ -1,0 +1,123 @@
+"""Card #2028: switching a codex sink to codex:@pin must not replay.
+
+An existing ``codex:<uuid>`` ledger at N already delivered through N. A new
+``codex:@pin`` sink that resolves to that same uuid inherits N. A missing pin
+refuses monitor start and writes no ledger. An explicit uuid sink is unchanged.
+"""
+import json
+
+from swarph_cli.commands import mesh, monitor
+
+SESSION = "11111111-1111-4111-8111-111111111111"
+OTHER = "22222222-2222-4222-8222-222222222222"
+N = 50
+
+
+def _env(monkeypatch, tmp_path):
+    monkeypatch.setenv("SWARPH_SELF", "sec-daybreak")
+    monkeypatch.setenv("MESH_GATEWAY_TOKEN", "tok")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr(
+        mesh, "_http_get_json", lambda *a, **k: (200, {"messages": []})
+    )
+
+
+def _pin(tmp_path, session):
+    path = tmp_path / "xdg" / "swarph" / "sessions" / "sec-daybreak.codex-pin"
+    path.parent.mkdir(parents=True)
+    path.write_text(session + "\n")
+    path.chmod(0o600)
+    return path
+
+
+def _dm(msg_id):
+    return {"id": msg_id, "from_node": "lab-ovh", "kind": "question",
+            "content": f"body {msg_id}", "read_at": None}
+
+
+def _state(tmp_path, *, cursor, ledgers, dms):
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "cursor.json").write_text(json.dumps({"last_msg_id": cursor}))
+    (state / "ledgers.json").write_text(json.dumps(ledgers))
+    (state / "inbox.log").write_text(
+        "".join(json.dumps(_dm(i)) + "\n" for i in dms)
+    )
+    return state
+
+
+def _run(state, *extra):
+    return monitor.run_monitor(
+        ["start", "--state-dir", str(state), "--as", "sec-daybreak",
+         "--once", "--wake-min-interval-s", "0", *extra]
+    )
+
+
+def test_pin_sink_inherits_the_uuid_ledger_and_skips_delivered_ids(
+    tmp_path, monkeypatch
+):
+    _env(monkeypatch, tmp_path)
+    _pin(tmp_path, SESSION)
+    sent = []
+    monkeypatch.setattr(
+        mesh, "_codex_send", lambda thread, text: sent.append((thread, text)) or (True, "")
+    )
+    state = _state(
+        tmp_path,
+        cursor=N + 1,
+        ledgers={f"codex:{SESSION}": {"last_delivered_id": N}},
+        dms=(N - 1, N, N + 1),
+    )
+
+    assert _run(state, "--deliver", "codex:@pin") == 0
+
+    assert sent, "the DM above N is still owed"
+    thread, text = sent[0]
+    assert thread == SESSION
+    assert f"--- id={N + 1} " in text
+    assert f"--- id={N} " not in text
+    assert f"--- id={N - 1} " not in text
+    ledgers = json.loads((state / "ledgers.json").read_text())
+    assert ledgers["codex:@pin"]["last_delivered_id"] == N + 1
+    assert ledgers[f"codex:{SESSION}"]["last_delivered_id"] == N
+
+
+def test_missing_pin_refuses_start_without_a_ledger(tmp_path, monkeypatch, capsys):
+    _env(monkeypatch, tmp_path)
+    state = tmp_path / "state"
+    state.mkdir()
+
+    rc = _run(state, "--deliver", "codex:@pin")
+
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "no codex pin for sec-daybreak" in err
+    assert "No ledger was created" in err
+    assert not (state / "ledgers.json").exists()
+    assert not (state / "monitor.pid").exists()
+
+
+def test_explicit_uuid_sink_does_not_inherit_another_ledger(
+    tmp_path, monkeypatch
+):
+    _env(monkeypatch, tmp_path)
+    _pin(tmp_path, OTHER)
+    sent = []
+    monkeypatch.setattr(
+        mesh, "_codex_send", lambda thread, text: sent.append((thread, text)) or (True, "")
+    )
+    state = _state(
+        tmp_path,
+        cursor=3,
+        ledgers={f"codex:{OTHER}": {"last_delivered_id": 80}},
+        dms=(1, 2, 3),
+    )
+
+    assert _run(state, "--deliver", f"codex:{SESSION}") == 0
+
+    assert sent and sent[0][0] == SESSION
+    text = sent[0][1]
+    assert "--- id=1 " in text and "--- id=2 " in text and "--- id=3 " in text
+    ledgers = json.loads((state / "ledgers.json").read_text())
+    assert ledgers[f"codex:{SESSION}"]["last_delivered_id"] == 3
+    assert ledgers[f"codex:{OTHER}"]["last_delivered_id"] == 80

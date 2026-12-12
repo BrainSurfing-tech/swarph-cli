@@ -518,6 +518,28 @@ def _daemon_owns_state_dir(state_dir):
     return (None, None)
 
 
+def _codex_pin_missing(self_name: str, sinks: list) -> bool:
+    """Refuse ``codex:@pin`` before any ledger exists when the pin is absent.
+
+    A missing pin used to fail later, inside delivery, after ``codex:@pin``
+    had already been written at cursor 0.
+    """
+    if not any(isinstance(s, mesh.CodexSink) and s.thread == "@pin" for s in sinks):
+        return False
+    from swarph_cli.codex_pin import resolve
+    try:
+        resolve(self_name)
+    except (OSError, ValueError) as exc:
+        print(
+            f"swarph monitor: REFUSING to start -- {exc}\n"
+            "  No ledger was created. A resuming `swarph spawn "
+            f"{self_name}` writes the pin; then start the monitor.",
+            file=sys.stderr,
+        )
+        return True
+    return False
+
+
 def _cmd_start(args: argparse.Namespace) -> int:
     # Parse sinks FIRST: a held or unknown sink must fail before anything is
     # created on disk, so a bad --deliver never leaves a half-started monitor.
@@ -599,6 +621,9 @@ def _cmd_start(args: argparse.Namespace) -> int:
             "reclaiming the pidfile only; that process is left alone.",
             file=sys.stderr,
         )
+
+    if _codex_pin_missing(self_name, sinks):
+        return 2
 
     token = mesh._resolve_token(self_name, args.token_file)
     state = mesh.MonitorState(
