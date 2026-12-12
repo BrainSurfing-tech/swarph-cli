@@ -192,14 +192,15 @@ def build_document(rate_limits: dict, *, read_at: datetime,
 
 def write_openai_json(*, sessions_dir=None, usage_dir=None,
                        read_at=None) -> "dict | None":
-    """Read the newest mappable rollout and atomically write openai.json.
+    """Write openai.json from the newest mappable rate_limits reading.
 
-    Candidates are walked newest-first by mtime. A rollout with no
-    rate_limits event, and a rollout whose rate_limits cannot be mapped
-    (windows empty — for example used_percent present but resets_at
-    absent), both fall through to the next older rollout that CAN be
-    mapped. A resumed session keeps its old dated name, and a fresh
-    session's first events carry no usage figures.
+    Every rollout's LAST rate_limits event is a candidate reading, ranked
+    by that event's own timestamp (the file mtime when the event has none);
+    equal times keep the newer-mtime file. A rollout with no rate_limits
+    event, or whose rate_limits cannot be mapped (windows empty, for
+    example used_percent present but resets_at absent), is skipped. A
+    resumed session keeps its old dated name and can be the newest file
+    while holding an old reading, so mtime alone never picks the winner.
 
     ``read_at`` in the written file is the chosen event's own timestamp.
     When that event has no timestamp it is the rollout file's mtime, and
@@ -217,30 +218,25 @@ def write_openai_json(*, sessions_dir=None, usage_dir=None,
     rollout = None
     document = None
     best_moment = None
+    # Every rollout is read (about 3 s for 1.1 GB on lab-ovh, sync-only caller):
+    # the newest-mtime file is not always the newest reading (12-12: a resumed
+    # June session's last reading was 07-01 while another file held 12-11), and
+    # file mtime does not bound event time under clock skew (#9090 F1).
     for candidate in rollouts_newest_first(codex_sessions_dir(sessions_dir)):
-        # The newest-mtime file is not always the newest reading: a resumed
-        # session appends events without rate_limits (12-12: the newest-mtime
-        # rollout's last reading was 07-01 while another held 12-11). Keep the
-        # newest event; stop once a file's mtime is older than it, since no
-        # event is written after its file's mtime.
-        if best_moment is not None:
-            try:
-                if candidate.stat().st_mtime < best_moment.timestamp():
-                    break
-            except OSError:
-                continue
         found = last_rate_limits(candidate)
         if found is None:
             continue
         limits, event_ts = found
+        resolved = _read_moment(candidate, event_ts)
+        if resolved is None:
+            continue
+        moment, source = resolved
+        # Rank by the reading's own time; a caller's read_at only labels the
+        # output (#9090 F2).
         if read_at is not None:
-            moment, source = read_at, SOURCE
+            draft = build_document(limits, read_at=read_at, source=SOURCE)
         else:
-            resolved = _read_moment(candidate, event_ts)
-            if resolved is None:
-                continue
-            moment, source = resolved
-        draft = build_document(limits, read_at=moment, source=source)
+            draft = build_document(limits, read_at=moment, source=source)
         if not draft["windows"]:
             # Present but unmappable. Same as an empty file: keep walking.
             continue
