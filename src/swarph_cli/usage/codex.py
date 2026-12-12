@@ -113,11 +113,15 @@ def last_rate_limits(rollout_path: "str | Path") -> "tuple | None":
     """
     found = None
     try:
-        # errors="replace": a truncated UTF-8 tail (an archive cut mid-write)
-        # becomes one unparseable line that is skipped, not a crash (#9093).
-        with open(rollout_path, encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                line = line.strip()
+        # Strict per-line decode: an undecodable line (a cut UTF-8 tail, #9093,
+        # or a bad byte inside a quoted field, #9096) is skipped alone; every
+        # other line, a literal U+FFFD included, is read as written.
+        with open(rollout_path, "rb") as handle:
+            for raw in handle:
+                try:
+                    line = raw.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    continue
                 if not line:
                     continue
                 try:

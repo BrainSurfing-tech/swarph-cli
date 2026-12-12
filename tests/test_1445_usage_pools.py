@@ -186,6 +186,35 @@ def test_truncated_utf8_archive_keeps_valid_readings(tmp_path):
     assert result["windows"]["week"]["used_percentage"] == 30.0
 
 
+def test_invalid_byte_inside_a_quoted_field_skips_only_that_line(tmp_path):
+    """#9096: a complete JSON line with an invalid UTF-8 byte is not a reading;
+    the earlier valid reading in the same file stands."""
+    sessions = tmp_path / "sessions"
+    path = _write_rollout(sessions / "rollout-a.jsonl",
+                          [_rate_limits_event(used_weekly=10.0, resets_epoch=1795618145,
+                                              timestamp="2026-12-12T11:00:00Z")],
+                          mtime=_utc(12, 0).timestamp())
+    bad = _rate_limits_event(used_weekly=85.0, resets_epoch=1795618145,
+                             timestamp="2026-12-12T11:30:00Z").encode("utf-8")
+    bad = bad.replace(b'"event_msg"', b'"event\xffmsg"')
+    with open(path, "ab") as handle:
+        handle.write(bad + b"\n")
+    found = codex_reader.last_rate_limits(path)
+    assert found is not None and found[0]["primary"]["used_percent"] == 10.0
+
+
+def test_literal_replacement_character_is_kept(tmp_path):
+    """A valid U+FFFD in a field is ordinary text, not a decode failure."""
+    sessions = tmp_path / "sessions"
+    line = _rate_limits_event(used_weekly=42.0, resets_epoch=1795618145,
+                              timestamp="2026-12-12T11:30:00Z")
+    line = line.replace('"event_msg"', '"event\ufffdmsg"')
+    path = _write_rollout(sessions / "rollout-a.jsonl", [line],
+                          mtime=_utc(12, 0).timestamp())
+    found = codex_reader.last_rate_limits(path)
+    assert found is not None and found[0]["primary"]["used_percent"] == 42.0
+
+
 def test_equal_event_times_keep_the_newer_mtime(tmp_path):
     sessions = tmp_path / "sessions"
     for name, used, minute in (("rollout-a.jsonl", 10.0, 0), ("rollout-b.jsonl", 20.0, 58)):
