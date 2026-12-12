@@ -2914,16 +2914,17 @@ def parse_sink(spec: str) -> Sink:
     )
 
 
-def _inherit_codex_pin_cursor(self_name: str, sinks: list, ledgers: dict) -> None:
-    """A new ``codex:@pin`` ledger starts at the cursor of ``codex:<uuid>``.
+def _inherit_codex_pin_cursor(self_name: str, sinks: list, ledgers: dict) -> bool:
+    """A ``codex:@pin`` cursor is at least the ``codex:<uuid>`` cursor.
 
-    The pin names the session the previous sink already delivered. Starting
-    that new ledger at 0 replays DMs the uuid ledger already handled.
+    The pin names the session the previous sink already delivered. A missing
+    ``codex:@pin`` ledger starts at that cursor. A stale one below it is
+    raised, so already-delivered DMs are not sent again. A higher cursor is
+    left where it is.
     """
+    changed = False
     for sink in sinks:
         if not isinstance(sink, CodexSink) or sink.thread != "@pin":
-            continue
-        if sink.name in ledgers:
             continue
         try:
             from swarph_cli.codex_pin import resolve
@@ -2937,9 +2938,21 @@ def _inherit_codex_pin_cursor(self_name: str, sinks: list, ledgers: dict) -> Non
             cursor = int(prior.get("last_delivered_id", 0))
         except (TypeError, ValueError):
             continue
-        led = _new_ledger()
-        led["last_delivered_id"] = cursor
-        ledgers[sink.name] = led
+        current = ledgers.get(sink.name)
+        if not isinstance(current, dict):
+            led = _new_ledger()
+            led["last_delivered_id"] = cursor
+            ledgers[sink.name] = led
+            changed = True
+            continue
+        try:
+            have = int(current.get("last_delivered_id", 0))
+        except (TypeError, ValueError):
+            have = 0
+        if have < cursor:
+            current["last_delivered_id"] = cursor
+            changed = True
+    return changed
 
 
 def _new_ledger() -> dict:
@@ -3077,7 +3090,9 @@ class MonitorState:
         self.ledgers = _read_ledgers(self.ledgers_path)
         if not self.ledgers_path.exists() and "pending_wake" in self.observed:
             self._migrate_pre_122_ledger()
-        _inherit_codex_pin_cursor(self.self_name, self.sinks, self.ledgers)
+        if _inherit_codex_pin_cursor(self.self_name, self.sinks, self.ledgers) \
+                and self.ledgers_path.exists():
+            _write_ledgers_atomic(self.ledgers_path, self.ledgers)
         # Ledgers are keyed by the sink STRING, so renaming a pane creates a
         # fresh ledger that replays from zero. That is a deliberate trade (no ids
         # for an operator to manage) — `status` reports `ledger_missing` so the

@@ -82,6 +82,37 @@ def test_pin_sink_inherits_the_uuid_ledger_and_skips_delivered_ids(
     assert ledgers[f"codex:{SESSION}"]["last_delivered_id"] == N
 
 
+def test_stale_pin_ledger_below_the_uuid_cursor_does_not_replay(
+    tmp_path, monkeypatch
+):
+    _env(monkeypatch, tmp_path)
+    _pin(tmp_path, SESSION)
+    sent = []
+    monkeypatch.setattr(
+        mesh, "_codex_send", lambda thread, text: sent.append((thread, text)) or (True, "")
+    )
+    state = _state(
+        tmp_path,
+        cursor=N + 1,
+        ledgers={
+            f"codex:{SESSION}": {"last_delivered_id": N},
+            "codex:@pin": {"last_delivered_id": 0},
+        },
+        dms=(N - 1, N, N + 1),
+    )
+
+    assert _run(state, "--deliver", "codex:@pin") == 0
+
+    assert sent and sent[0][0] == SESSION
+    text = sent[0][1]
+    assert f"--- id={N + 1} " in text
+    assert f"--- id={N} " not in text
+    assert f"--- id={N - 1} " not in text
+    ledgers = json.loads((state / "ledgers.json").read_text())
+    assert ledgers["codex:@pin"]["last_delivered_id"] == N + 1
+    assert ledgers[f"codex:{SESSION}"]["last_delivered_id"] == N
+
+
 def test_missing_pin_refuses_start_without_a_ledger(tmp_path, monkeypatch, capsys):
     _env(monkeypatch, tmp_path)
     state = tmp_path / "state"
