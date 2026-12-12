@@ -113,6 +113,40 @@ def test_stale_pin_ledger_below_the_uuid_cursor_does_not_replay(
     assert ledgers[f"codex:{SESSION}"]["last_delivered_id"] == N
 
 
+def test_rollback_gap_raises_the_pin_cursor_to_the_same_uuid(
+    tmp_path, monkeypatch
+):
+    _env(monkeypatch, tmp_path)
+    _pin(tmp_path, SESSION)
+    sent = []
+    monkeypatch.setattr(
+        mesh, "_codex_send", lambda thread, text: sent.append((thread, text)) or (True, "")
+    )
+    state = _state(
+        tmp_path,
+        cursor=53,
+        ledgers={
+            f"codex:{SESSION}": {"last_delivered_id": 52},
+            "codex:@pin": {"last_delivered_id": 50},
+            "pull": {"last_delivered_id": 100},
+            f"codex:{OTHER}": {"last_delivered_id": 100},
+        },
+        dms=(51, 52, 53),
+    )
+
+    assert _run(state, "--deliver", "codex:@pin") == 0
+
+    assert sent and sent[0][0] == SESSION
+    text = sent[0][1]
+    assert "--- id=53 " in text
+    assert "--- id=51 " not in text and "--- id=52 " not in text
+    ledgers = json.loads((state / "ledgers.json").read_text())
+    assert ledgers["codex:@pin"]["last_delivered_id"] == 53
+    assert ledgers[f"codex:{SESSION}"]["last_delivered_id"] == 52
+    assert ledgers["pull"]["last_delivered_id"] == 100
+    assert ledgers[f"codex:{OTHER}"]["last_delivered_id"] == 100
+
+
 def test_missing_pin_refuses_start_without_a_ledger(tmp_path, monkeypatch, capsys):
     _env(monkeypatch, tmp_path)
     state = tmp_path / "state"
