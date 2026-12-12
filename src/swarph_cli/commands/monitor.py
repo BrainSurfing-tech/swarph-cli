@@ -105,11 +105,12 @@ def _build_parser() -> argparse.ArgumentParser:
     start.add_argument(
         "--recover-codex-pin",
         action="store_true",
-        help="rebind an ambiguous codex:@pin ledger to the resolved pin. "
-        "Without this flag, monitor start refuses that state and rewrites nothing. "
-        "When the same session has a usable cursor, the alias continues from "
-        "that cursor and is not set below it. When that session has no ledger, "
-        "the alias cursor is set to 0 so a stale high cursor cannot skip DMs.",
+        help="recover one Codex sink when a Codex cursor is unusable. "
+        "Sets that sink's cursor to the max usable Codex cursor and never "
+        "lowers a usable cursor. When none is usable, sets it to the newest "
+        "id in inbox.log and sends no bodies. When that archive is absent, "
+        "empty, or has no parseable id, start refuses: no trusted no-replay "
+        "boundary exists. Without this flag, start refuses and rewrites nothing.",
     )
     _add_common(start)
 
@@ -631,18 +632,13 @@ def _cmd_start(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
 
-    if _codex_pin_missing(self_name, sinks):
-        return 2
-
     ledgers_path = state_dir / "ledgers.json"
-    loaded = mesh._read_ledgers(ledgers_path)
-    ambiguous = mesh.codex_pin_ambiguous(self_name, sinks, loaded)
-    if ambiguous and not args.recover_codex_pin:
-        print(ambiguous, file=sys.stderr)
-        return 2
-    if ambiguous and mesh.recover_codex_pin(self_name, sinks, loaded) \
-            and ledgers_path.exists():
-        mesh._write_ledgers_atomic(ledgers_path, loaded)
+    rc, arm_unread = mesh.codex_gate_start(
+        self_name, sinks, ledgers_path, state_dir / "inbox.log",
+        bool(getattr(args, "recover_codex_pin", False)),
+    )
+    if rc != 0:
+        return rc
 
     token = mesh._resolve_token(self_name, args.token_file)
     state = mesh.MonitorState(
@@ -655,6 +651,7 @@ def _cmd_start(args: argparse.Namespace) -> int:
         min_interval_s=args.wake_min_interval_s,
         replay_limit=args.replay_limit,
     )
+    state.codex_unread_arm = arm_unread
     # Only PUSH sinks replay, and only a pre-existing archive can surprise you.
     # Warning on a first-ever `--deliver pull` run (the default!) would be a
     # warning that fires when nothing is wrong — which is how warnings stop

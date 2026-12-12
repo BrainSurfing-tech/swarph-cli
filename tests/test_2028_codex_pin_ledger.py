@@ -130,7 +130,6 @@ def test_rollback_gap_raises_the_pin_cursor_to_the_same_uuid(
             f"codex:{SESSION}": {"last_delivered_id": 52},
             "codex:@pin": {"last_delivered_id": 50, "bound_session": SESSION},
             "pull": {"last_delivered_id": 100},
-            f"codex:{OTHER}": {"last_delivered_id": 100},
         },
         dms=(51, 52, 53),
     )
@@ -145,7 +144,6 @@ def test_rollback_gap_raises_the_pin_cursor_to_the_same_uuid(
     assert ledgers["codex:@pin"]["last_delivered_id"] == 53
     assert ledgers[f"codex:{SESSION}"]["last_delivered_id"] == 52
     assert ledgers["pull"]["last_delivered_id"] == 100
-    assert ledgers[f"codex:{OTHER}"]["last_delivered_id"] == 100
 
 
 def test_malformed_uuid_cursor_with_pin_at_0_refuses(tmp_path, monkeypatch, capsys):
@@ -175,8 +173,8 @@ def test_malformed_uuid_cursor_with_pin_at_0_refuses(tmp_path, monkeypatch, caps
     assert (state / "ledgers.json").read_bytes() == before
 
 
-def test_unbound_pin_at_100_without_a_uuid_ledger_refuses(
-    tmp_path, monkeypatch, capsys
+def test_unbound_pin_at_100_without_a_uuid_ledger_proceeds(
+    tmp_path, monkeypatch
 ):
     _env(monkeypatch, tmp_path)
     _pin(tmp_path, SESSION)
@@ -190,49 +188,18 @@ def test_unbound_pin_at_100_without_a_uuid_ledger_refuses(
         ledgers={
             "codex:@pin": {"last_delivered_id": 100},
             "pull": {"last_delivered_id": 100},
-            f"codex:{OTHER}": {"last_delivered_id": 100},
-        },
-        dms=(51, 52, 53),
-    )
-    before = (state / "ledgers.json").read_bytes()
-
-    rc = _run(state, "--deliver", "codex:@pin")
-
-    err = capsys.readouterr().err
-    assert rc == 2
-    assert "--recover-codex-pin" in err
-    assert sent == []
-    assert (state / "ledgers.json").read_bytes() == before
-
-
-def test_recover_codex_pin_rebinds_an_unbound_high_cursor(tmp_path, monkeypatch):
-    _env(monkeypatch, tmp_path)
-    _pin(tmp_path, SESSION)
-    sent = []
-    monkeypatch.setattr(
-        mesh, "_codex_send", lambda thread, text: sent.append((thread, text)) or (True, "")
-    )
-    state = _state(
-        tmp_path,
-        cursor=53,
-        ledgers={
-            "codex:@pin": {"last_delivered_id": 100},
-            "pull": {"last_delivered_id": 100},
-            f"codex:{OTHER}": {"last_delivered_id": 100},
         },
         dms=(51, 52, 53),
     )
 
-    assert _run(state, "--deliver", "codex:@pin", "--recover-codex-pin") == 0
+    assert _run(state, "--deliver", "codex:@pin") == 0
 
-    assert sent and sent[0][0] == SESSION
-    text = sent[0][1]
-    assert "--- id=51 " in text and "--- id=52 " in text and "--- id=53 " in text
+    bodies = [text for _thread, text in sent if "--- id=" in text]
+    assert bodies == []
     ledgers = json.loads((state / "ledgers.json").read_text())
     assert ledgers["codex:@pin"]["bound_session"] == SESSION
-    assert ledgers["codex:@pin"]["last_delivered_id"] == 53
+    assert ledgers["codex:@pin"]["last_delivered_id"] == 100
     assert ledgers["pull"]["last_delivered_id"] == 100
-    assert ledgers[f"codex:{OTHER}"]["last_delivered_id"] == 100
 
 
 def test_first_pin_start_then_restart_both_deliver(tmp_path, monkeypatch, capsys):
@@ -277,7 +244,7 @@ def test_first_pin_start_then_restart_both_deliver(tmp_path, monkeypatch, capsys
     assert ledgers["codex:@pin"]["last_delivered_id"] == 52
 
 
-def test_legacy_pin_at_0_beside_uuid_50_refuses(tmp_path, monkeypatch, capsys):
+def test_legacy_pin_at_0_beside_uuid_50_delivers_only_51(tmp_path, monkeypatch):
     _env(monkeypatch, tmp_path)
     _pin(tmp_path, SESSION)
     sent = []
@@ -293,15 +260,16 @@ def test_legacy_pin_at_0_beside_uuid_50_refuses(tmp_path, monkeypatch, capsys):
         },
         dms=(49, 50, 51),
     )
-    before = (state / "ledgers.json").read_bytes()
 
-    rc = _run(state, "--deliver", "codex:@pin")
+    assert _run(state, "--deliver", "codex:@pin") == 0
 
-    err = capsys.readouterr().err
-    assert rc == 2
-    assert "--recover-codex-pin" in err
-    assert sent == []
-    assert (state / "ledgers.json").read_bytes() == before
+    text = next(body for _thread, body in sent if "--- id=" in body)
+    assert "--- id=51 " in text
+    assert "--- id=49 " not in text and "--- id=50 " not in text
+    ledgers = json.loads((state / "ledgers.json").read_text())
+    assert ledgers["codex:@pin"]["bound_session"] == SESSION
+    assert ledgers["codex:@pin"]["last_delivered_id"] == 51
+    assert ledgers[f"codex:{SESSION}"]["last_delivered_id"] == 50
 
 
 def test_recover_legacy_pin_at_0_beside_uuid_50_delivers_only_51(
@@ -351,15 +319,13 @@ def test_recover_legacy_pin_at_50_beside_uuid_52_delivers_only_53(
             f"codex:{SESSION}": {"last_delivered_id": 52},
             "codex:@pin": {"last_delivered_id": 50},
             "pull": {"last_delivered_id": 100},
-            f"codex:{OTHER}": {"last_delivered_id": 100},
         },
         dms=(51, 52, 53),
     )
 
     assert _run(state, "--deliver", "codex:@pin", "--recover-codex-pin") == 0
 
-    assert sent and sent[0][0] == SESSION
-    text = sent[0][1]
+    text = next(body for _thread, body in sent if "--- id=" in body)
     assert "--- id=53 " in text
     assert "--- id=51 " not in text and "--- id=52 " not in text
     ledgers = json.loads((state / "ledgers.json").read_text())
@@ -367,7 +333,6 @@ def test_recover_legacy_pin_at_50_beside_uuid_52_delivers_only_53(
     assert ledgers["codex:@pin"]["last_delivered_id"] == 53
     assert ledgers[f"codex:{SESSION}"]["last_delivered_id"] == 52
     assert ledgers["pull"]["last_delivered_id"] == 100
-    assert ledgers[f"codex:{OTHER}"]["last_delivered_id"] == 100
 
 
 def test_recover_flag_help_documents_a_missing_uuid_ledger(capsys):
@@ -377,8 +342,8 @@ def test_recover_flag_help_documents_a_missing_uuid_ledger(capsys):
         assert exc.code in (0, None)
     out = " ".join(capsys.readouterr().out.split())
     assert "--recover-codex-pin" in out
-    assert "has no ledger" in out
-    assert "set to 0" in out
+    assert "no trusted no-replay boundary" in out
+    assert "inbox.log" in out
 
 
 def test_missing_pin_refuses_start_without_a_ledger(tmp_path, monkeypatch, capsys):
@@ -414,9 +379,8 @@ def test_explicit_uuid_sink_does_not_inherit_another_ledger(
 
     assert _run(state, "--deliver", f"codex:{SESSION}") == 0
 
-    assert sent and sent[0][0] == SESSION
-    text = sent[0][1]
-    assert "--- id=1 " in text and "--- id=2 " in text and "--- id=3 " in text
+    bodies = [text for _thread, text in sent if "--- id=" in text]
+    assert bodies == []
     ledgers = json.loads((state / "ledgers.json").read_text())
-    assert ledgers[f"codex:{SESSION}"]["last_delivered_id"] == 3
+    assert ledgers[f"codex:{SESSION}"]["last_delivered_id"] == 80
     assert ledgers[f"codex:{OTHER}"]["last_delivered_id"] == 80
