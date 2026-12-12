@@ -235,6 +235,152 @@ def test_recover_codex_pin_rebinds_an_unbound_high_cursor(tmp_path, monkeypatch)
     assert ledgers[f"codex:{OTHER}"]["last_delivered_id"] == 100
 
 
+def test_first_pin_start_then_restart_both_deliver(tmp_path, monkeypatch, capsys):
+    _env(monkeypatch, tmp_path)
+    _pin(tmp_path, SESSION)
+    sent = []
+    monkeypatch.setattr(
+        mesh, "_codex_send", lambda thread, text: sent.append((thread, text)) or (True, "")
+    )
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "cursor.json").write_text(json.dumps({"last_msg_id": 51}))
+    (state / "inbox.log").write_text(json.dumps(_dm(51)) + "\n")
+
+    assert _run(state, "--deliver", "codex:@pin") == 0
+
+    assert sent and sent[0][0] == SESSION
+    assert "--- id=51 " in sent[0][1]
+    ledgers = json.loads((state / "ledgers.json").read_text())
+    assert ledgers["codex:@pin"]["bound_session"] == SESSION
+    assert ledgers["codex:@pin"]["last_delivered_id"] == 51
+    assert f"codex:{SESSION}" not in ledgers
+    assert "REFUSING" not in capsys.readouterr().err
+
+    sent.clear()
+    # --once records this process in monitor.pid and leaves it. A real second
+    # process finds that pid dead. Drop the file so this restart is that case.
+    (state / "monitor.pid").unlink()
+    (state / "cursor.json").write_text(json.dumps({"last_msg_id": 52}))
+    with (state / "inbox.log").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(_dm(52)) + "\n")
+
+    assert _run(state, "--deliver", "codex:@pin") == 0
+
+    assert sent and sent[0][0] == SESSION
+    text = sent[0][1]
+    assert "--- id=52 " in text
+    assert "--- id=51 " not in text
+    assert "REFUSING" not in capsys.readouterr().err
+    ledgers = json.loads((state / "ledgers.json").read_text())
+    assert ledgers["codex:@pin"]["bound_session"] == SESSION
+    assert ledgers["codex:@pin"]["last_delivered_id"] == 52
+
+
+def test_legacy_pin_at_0_beside_uuid_50_refuses(tmp_path, monkeypatch, capsys):
+    _env(monkeypatch, tmp_path)
+    _pin(tmp_path, SESSION)
+    sent = []
+    monkeypatch.setattr(
+        mesh, "_codex_send", lambda thread, text: sent.append((thread, text)) or (True, "")
+    )
+    state = _state(
+        tmp_path,
+        cursor=51,
+        ledgers={
+            f"codex:{SESSION}": {"last_delivered_id": 50},
+            "codex:@pin": {"last_delivered_id": 0},
+        },
+        dms=(49, 50, 51),
+    )
+    before = (state / "ledgers.json").read_bytes()
+
+    rc = _run(state, "--deliver", "codex:@pin")
+
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "--recover-codex-pin" in err
+    assert sent == []
+    assert (state / "ledgers.json").read_bytes() == before
+
+
+def test_recover_legacy_pin_at_0_beside_uuid_50_delivers_only_51(
+    tmp_path, monkeypatch
+):
+    _env(monkeypatch, tmp_path)
+    _pin(tmp_path, SESSION)
+    sent = []
+    monkeypatch.setattr(
+        mesh, "_codex_send", lambda thread, text: sent.append((thread, text)) or (True, "")
+    )
+    state = _state(
+        tmp_path,
+        cursor=51,
+        ledgers={
+            f"codex:{SESSION}": {"last_delivered_id": 50},
+            "codex:@pin": {"last_delivered_id": 0},
+        },
+        dms=(49, 50, 51),
+    )
+
+    assert _run(state, "--deliver", "codex:@pin", "--recover-codex-pin") == 0
+
+    assert sent and sent[0][0] == SESSION
+    text = sent[0][1]
+    assert "--- id=51 " in text
+    assert "--- id=49 " not in text and "--- id=50 " not in text
+    ledgers = json.loads((state / "ledgers.json").read_text())
+    assert ledgers["codex:@pin"]["bound_session"] == SESSION
+    assert ledgers["codex:@pin"]["last_delivered_id"] == 51
+    assert ledgers[f"codex:{SESSION}"]["last_delivered_id"] == 50
+
+
+def test_recover_legacy_pin_at_50_beside_uuid_52_delivers_only_53(
+    tmp_path, monkeypatch
+):
+    _env(monkeypatch, tmp_path)
+    _pin(tmp_path, SESSION)
+    sent = []
+    monkeypatch.setattr(
+        mesh, "_codex_send", lambda thread, text: sent.append((thread, text)) or (True, "")
+    )
+    state = _state(
+        tmp_path,
+        cursor=53,
+        ledgers={
+            f"codex:{SESSION}": {"last_delivered_id": 52},
+            "codex:@pin": {"last_delivered_id": 50},
+            "pull": {"last_delivered_id": 100},
+            f"codex:{OTHER}": {"last_delivered_id": 100},
+        },
+        dms=(51, 52, 53),
+    )
+
+    assert _run(state, "--deliver", "codex:@pin", "--recover-codex-pin") == 0
+
+    assert sent and sent[0][0] == SESSION
+    text = sent[0][1]
+    assert "--- id=53 " in text
+    assert "--- id=51 " not in text and "--- id=52 " not in text
+    ledgers = json.loads((state / "ledgers.json").read_text())
+    assert ledgers["codex:@pin"]["bound_session"] == SESSION
+    assert ledgers["codex:@pin"]["last_delivered_id"] == 53
+    assert ledgers[f"codex:{SESSION}"]["last_delivered_id"] == 52
+    assert ledgers["pull"]["last_delivered_id"] == 100
+    assert ledgers[f"codex:{OTHER}"]["last_delivered_id"] == 100
+
+
+def test_recover_flag_help_documents_a_missing_uuid_ledger(capsys):
+    try:
+        monitor.run_monitor(["start", "--help"])
+    except SystemExit as exc:
+        assert exc.code in (0, None)
+    out = " ".join(capsys.readouterr().out.split())
+    assert "--recover-codex-pin" in out
+    assert "has no ledger" in out
+    assert "set to 0" in out
+
+
 def test_missing_pin_refuses_start_without_a_ledger(tmp_path, monkeypatch, capsys):
     _env(monkeypatch, tmp_path)
     state = tmp_path / "state"

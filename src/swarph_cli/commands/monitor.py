@@ -106,7 +106,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--recover-codex-pin",
         action="store_true",
         help="rebind an ambiguous codex:@pin ledger to the resolved pin. "
-        "Without this flag, monitor start refuses that state and rewrites nothing.",
+        "Without this flag, monitor start refuses that state and rewrites nothing. "
+        "When the same session has a usable cursor, the alias continues from "
+        "that cursor and is not set below it. When that session has no ledger, "
+        "the alias cursor is set to 0 so a stale high cursor cannot skip DMs.",
     )
     _add_common(start)
 

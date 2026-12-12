@@ -2752,6 +2752,8 @@ class CodexSink(Sink):
                         else _standing_refresh_prompt(unread, up_to_id))
                 ok, reason = _codex_send(thread, text)
                 if ok:
+                    if hasattr(state, "process_start"):
+                        state.process_start = False
                     limit = _standing_wake_limit(led)
                     led["wake_outstanding"] = True
                     led["last_wake_injected_at"] = time.time()
@@ -2797,9 +2799,12 @@ class CodexSink(Sink):
                           f"— stall alert "
                           f"{ {True: 'raised', None: 'skipped (no holder but this cell)', False: 'FAILED, retried next poll'}[sent] }",
                           flush=True)
-                if since >= CODEX_NEW_DM_MIN_INTERVAL_S:
+                fresh = bool(getattr(state, "process_start", False))
+                if since >= CODEX_NEW_DM_MIN_INTERVAL_S or fresh:
                     ok, reason = _codex_send(thread, self._prompt(dms))
                     if ok:
+                        if hasattr(state, "process_start"):
+                            state.process_start = False
                         led["wake_outstanding"] = True
                         led["last_wake_injected_at"] = now
                         if isinstance(unread, int):
@@ -2844,6 +2849,8 @@ class CodexSink(Sink):
         # `mesh._codex_send`, and a `from`-import here would silently bypass them.
         ok, reason = _codex_send(thread, self._prompt(dms))
         if ok:
+            if hasattr(state, "process_start"):
+                state.process_start = False
             led["wake_outstanding"] = True
             led["last_wake_injected_at"] = time.time()
             _note_fresh_wake(led, unread)
@@ -2980,7 +2987,9 @@ def _same_session_cursor(ledgers: dict, session: str):
 def codex_pin_ambiguous(self_name: str, sinks: list, ledgers: dict) -> "str | None":
     """Refusal text when an existing ``codex:@pin`` ledger cannot be trusted.
 
-    None when start may proceed. The text names ``--recover-codex-pin``.
+    None when start may proceed. A bound alias with no former uuid ledger
+    may proceed: that alias is its own cursor. The text names
+    ``--recover-codex-pin``.
     """
     for sink in sinks:
         if not isinstance(sink, CodexSink) or sink.thread != "@pin":
@@ -2994,27 +3003,34 @@ def codex_pin_ambiguous(self_name: str, sinks: list, ledgers: dict) -> "str | No
         if not isinstance(current, dict):
             return None
         bound = current.get("bound_session")
-        cursor = _same_session_cursor(ledgers, session)
-        if bound == session and cursor is not None:
-            return None
         if bound != session:
-            why = f"bound uuid is {bound!r}, pin resolves to {session}"
-        else:
-            why = f"codex:{session} has no usable cursor"
-        return (
-            "swarph monitor: REFUSING to start -- codex:@pin recovery is "
-            f"ambiguous ({why}). Nothing was sent and no ledger was rewritten. "
-            "Pass --recover-codex-pin to rebind this ledger to the resolved pin."
-        )
+            return (
+                "swarph monitor: REFUSING to start -- codex:@pin recovery is "
+                f"ambiguous (bound uuid is {bound!r}, pin resolves to {session}). "
+                "Nothing was sent and no ledger was rewritten. "
+                "Pass --recover-codex-pin to rebind this ledger to the resolved pin."
+            )
+        # A bound alias with no former uuid sink is its own cursor. A uuid
+        # ledger that exists but is not a usable integer is still ambiguous.
+        prior = ledgers.get(f"codex:{session}")
+        if isinstance(prior, dict) and _same_session_cursor(ledgers, session) is None:
+            return (
+                "swarph monitor: REFUSING to start -- codex:@pin recovery is "
+                f"ambiguous (codex:{session} has no usable cursor). "
+                "Nothing was sent and no ledger was rewritten. "
+                "Pass --recover-codex-pin to rebind this ledger to the resolved pin."
+            )
+        return None
     return None
 
 
 def recover_codex_pin(self_name: str, sinks: list, ledgers: dict) -> bool:
     """Rebind ``codex:@pin`` to the resolved pin. Returns whether it changed.
 
-    A usable same-session cursor replaces the alias cursor. With no usable
-    cursor the alias resumes at 0, so a stale high cursor cannot skip DMs.
-    Pull and other-uuid cursors are not read.
+    A usable same-session cursor is a floor: the alias continues from it
+    and is never set below it. A higher usable alias cursor is left. With
+    no same-session ledger the alias resumes at 0, so a stale high cursor
+    cannot skip DMs. Pull and other-uuid cursors are not read.
     """
     changed = False
     for sink in sinks:
@@ -3032,7 +3048,13 @@ def recover_codex_pin(self_name: str, sinks: list, ledgers: dict) -> bool:
             current["bound_session"] = session
             changed = True
         cursor = _same_session_cursor(ledgers, session)
-        target = 0 if cursor is None else cursor
+        have = current.get("last_delivered_id")
+        if cursor is None:
+            target = 0
+        elif isinstance(have, bool) or not isinstance(have, int):
+            target = cursor
+        else:
+            target = have if have > cursor else cursor
         if current.get("last_delivered_id") != target:
             current["last_delivered_id"] = target
             changed = True
@@ -3184,6 +3206,10 @@ class MonitorState:
         self.new_ledgers = {s.name for s in self.sinks
                             if s.keeps_ledger and s.name not in self.ledgers}
         self.deliveries: dict = {}
+        # A new process may deliver one newly owed codex DM even when the
+        # previous process sent inside the 120s window. Later polls in this
+        # process keep that window (card #2028 restart).
+        self.process_start = True
         self.consecutive_empty = 0
         self.disconnect_since: Optional[float] = None
         self.shutdown_requested = False
@@ -3229,6 +3255,15 @@ class MonitorState:
         led = self.ledgers.get(name)
         if led is None:
             led = _new_ledger()
+            # The first codex:@pin ledger records its pin in this same object,
+            # so the atomic write that creates the alias already carries it.
+            # A later start then treats the bound alias as its own cursor.
+            if name == "codex:@pin":
+                try:
+                    from swarph_cli.codex_pin import resolve
+                    led["bound_session"] = resolve(self.self_name)
+                except (OSError, ValueError):
+                    pass
             self.ledgers[name] = led
         return led
 
