@@ -2752,6 +2752,8 @@ class CodexSink(Sink):
                         else _standing_refresh_prompt(unread, up_to_id))
                 ok, reason = _codex_send(thread, text)
                 if ok:
+                    if hasattr(state, "process_start"):
+                        state.process_start = False
                     limit = _standing_wake_limit(led)
                     led["wake_outstanding"] = True
                     led["last_wake_injected_at"] = time.time()
@@ -2797,9 +2799,12 @@ class CodexSink(Sink):
                           f"— stall alert "
                           f"{ {True: 'raised', None: 'skipped (no holder but this cell)', False: 'FAILED, retried next poll'}[sent] }",
                           flush=True)
-                if since >= CODEX_NEW_DM_MIN_INTERVAL_S:
+                fresh = bool(getattr(state, "process_start", False))
+                if since >= CODEX_NEW_DM_MIN_INTERVAL_S or fresh:
                     ok, reason = _codex_send(thread, self._prompt(dms))
                     if ok:
+                        if hasattr(state, "process_start"):
+                            state.process_start = False
                         led["wake_outstanding"] = True
                         led["last_wake_injected_at"] = now
                         if isinstance(unread, int):
@@ -2844,6 +2849,8 @@ class CodexSink(Sink):
         # `mesh._codex_send`, and a `from`-import here would silently bypass them.
         ok, reason = _codex_send(thread, self._prompt(dms))
         if ok:
+            if hasattr(state, "process_start"):
+                state.process_start = False
             led["wake_outstanding"] = True
             led["last_wake_injected_at"] = time.time()
             _note_fresh_wake(led, unread)
@@ -2912,6 +2919,266 @@ def parse_sink(spec: str) -> Sink:
         "tmux-notify:<target>, cursor-print:<cell>, muse:<session>, "
         "or codex:<thread>"
     )
+
+
+def _inherit_codex_pin_cursor(self_name: str, sinks: list, ledgers: dict) -> bool:
+    """Start-time Codex cursor policy lives in ``codex_gate_start``.
+
+    MonitorState still calls this. Returning false keeps it from writing a
+    second, same-session-only copy over the per-cell floor.
+    """
+    return False
+
+
+def _usable_codex_cursor(led) -> "int | None":
+    """An int cursor, or None when the ledger is missing or unusable.
+
+    Bool is a subclass of int and is unusable. Pull is not a Codex ledger.
+    """
+    if not isinstance(led, dict):
+        return None
+    value = led.get("last_delivered_id")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _codex_floor(ledgers: dict) -> "tuple[int | None, list[str]]":
+    """Max usable Codex cursor, and the names of unusable Codex ledgers.
+
+    Every ``codex:`` ledger counts (Decision 1). ``pull`` does not.
+    """
+    best: "int | None" = None
+    bad: list[str] = []
+    for name, led in ledgers.items():
+        if not str(name).startswith("codex:"):
+            continue
+        cur = _usable_codex_cursor(led)
+        if cur is None:
+            bad.append(str(name))
+        elif best is None or cur > best:
+            best = cur
+    return best, bad
+
+
+def _archive_tail_id(path: Path) -> "int | None":
+    """Newest parseable DM id in inbox.log, or None when it cannot be a floor."""
+    if not path.exists():
+        return None
+    newest: "int | None" = None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for raw in text.splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            dm = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(dm, dict):
+            continue
+        value = dm.get("id")
+        if isinstance(value, bool) or not isinstance(value, int):
+            continue
+        if newest is None or value > newest:
+            newest = value
+    return newest
+
+
+def _load_raw_ledgers(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _ledger_file_status(path: Path) -> "tuple[str, dict]":
+    """Distinguish a missing ledger file from one that cannot be trusted.
+
+    ``absent`` is a first start. ``unreadable`` is history that must not be
+    treated as empty: a present file that is not a JSON object.
+    """
+    if not path.exists():
+        return "absent", {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return "unreadable", {}
+    if not isinstance(data, dict):
+        return "unreadable", {}
+    return "ok", data
+
+
+def _codex_sinks(sinks: list) -> list:
+    return [s for s in sinks if isinstance(s, CodexSink)]
+
+
+def codex_gate_start(
+    self_name: str,
+    sinks: list,
+    ledgers_path: Path,
+    inbox_path: Path,
+    recover: bool,
+) -> "tuple[int, bool, tuple]":
+    """R0 > R1 > R3 > R2 before any other start write.
+
+    Returns ``(rc, arm_unread, accepted_unusable)``. A refusal prints its
+    line and does not write. ``arm_unread`` is true when this start binds,
+    rebinds, raises the per-cell floor, or recovers. ``accepted_unusable``
+    names Codex ledgers this recovery deliberately left untouched. The
+    running process does not hold on those names. A later start without
+    the flag still refuses, and a ledger that becomes unusable afterwards
+    still stops delivery.
+    """
+    codex = _codex_sinks(sinks)
+    if not codex:
+        return 0, False, ()
+    if len(codex) > 1:
+        names = ", ".join(s.name for s in codex)
+        print(
+            "swarph monitor: REFUSING to start -- one active Codex sink per "
+            f"cell (configured {names}). Nothing was sent and nothing was written.",
+            file=sys.stderr,
+        )
+        return 2, False, ()
+
+    sink = codex[0]
+    alias = sink.thread == "@pin"
+    session = None
+    if alias:
+        from swarph_cli.codex_pin import resolve
+        try:
+            session = resolve(self_name)
+        except (OSError, ValueError) as exc:
+            print(
+                f"swarph monitor: REFUSING to start -- {exc}\n"
+                "  No ledger was created. A resuming `swarph spawn "
+                f"{self_name}` writes the pin; then start the monitor.",
+                file=sys.stderr,
+            )
+            return 2, False, ()
+
+    status, raw = _ledger_file_status(ledgers_path)
+    if status == "unreadable":
+        if not recover:
+            print(
+                "swarph monitor: REFUSING to start -- ledgers.json is "
+                "unusable history. Nothing was sent and no ledger was "
+                "rewritten. Pass --recover-codex-pin to recover this sink.",
+                file=sys.stderr,
+            )
+            return 2, False, ()
+        rc, arm = _codex_recover(
+            sink, session, {}, None, ["ledgers.json"], ledgers_path, inbox_path,
+        )
+        return rc, arm, ()
+
+    floor, bad = _codex_floor(raw)
+    if bad:
+        if not recover:
+            print(
+                "swarph monitor: REFUSING to start -- codex ledger "
+                + ", ".join(bad)
+                + " is unusable. Nothing was sent and no ledger was rewritten. "
+                "Pass --recover-codex-pin to recover this sink.",
+                file=sys.stderr,
+            )
+            return 2, False, ()
+        rc, arm = _codex_recover(
+            sink, session, raw, floor, bad, ledgers_path, inbox_path,
+        )
+        if rc != 0:
+            return rc, arm, ()
+        accepted = tuple(name for name in bad if name != sink.name)
+        return rc, arm, accepted
+
+    rc, arm = _codex_bind(sink, session, raw, floor, ledgers_path)
+    return rc, arm, ()
+
+
+def _write_raw_ledgers(path: Path, raw: dict) -> None:
+    _write_ledgers_atomic(path, raw)
+
+
+def _codex_bind(sink, session, raw: dict, floor: "int | None", ledgers_path: Path) -> "tuple[int, bool]":
+    """R2. Write only this sink's ledger. Never lower a usable cursor."""
+    alias = sink.thread == "@pin"
+    name = sink.name
+    current = raw.get(name)
+    have = _usable_codex_cursor(current)
+    if floor is None:
+        target = 0 if have is None else have
+    else:
+        target = floor if have is None or floor >= have else have
+    old_bound = current.get("bound_session") if isinstance(current, dict) else None
+    created = not isinstance(current, dict)
+    raised = have is not None and target > have
+    rebound = alias and old_bound != session
+    if not created and not raised and not rebound:
+        return 0, False
+    if isinstance(current, dict):
+        led = dict(current)
+    else:
+        led = _new_ledger()
+    if have is None or target != have:
+        led["last_delivered_id"] = target
+    if alias:
+        led["bound_session"] = session
+    if alias and isinstance(old_bound, str) and old_bound != session:
+        print(
+            f"swarph monitor: codex:@pin rebind {old_bound} -> {session} at {target}",
+            file=sys.stderr,
+        )
+    raw[name] = led
+    _write_raw_ledgers(ledgers_path, raw)
+    return 0, True
+
+
+def _codex_recover(
+    sink, session, raw: dict, floor: "int | None", bad: list, ledgers_path: Path, inbox_path: Path,
+) -> "tuple[int, bool]":
+    """Recovery writes only X. No usable floor uses the archive tail, or refuses."""
+    if floor is None:
+        tail = _archive_tail_id(inbox_path)
+        if tail is None:
+            print(
+                "swarph monitor: REFUSING to start -- no trusted no-replay "
+                "boundary exists. Nothing was sent and no ledger was rewritten.",
+                file=sys.stderr,
+            )
+            return 2, False
+        target = tail
+        source = "archive-tail"
+    else:
+        target = floor
+        source = "usable-floor"
+    name = sink.name
+    current = raw.get(name)
+    have = _usable_codex_cursor(current)
+    if have is not None and have > target:
+        target = have
+    if isinstance(current, dict):
+        led = dict(current)
+    else:
+        led = _new_ledger()
+    led["last_delivered_id"] = target
+    if sink.thread == "@pin" and session is not None:
+        led["bound_session"] = session
+    ignored = ", ".join(bad)
+    print(
+        f"swarph monitor: --recover-codex-pin cursor {target} source {source}"
+        + (f"; ignored unusable {ignored}" if ignored else ""),
+        file=sys.stderr,
+    )
+    raw[name] = led
+    _write_raw_ledgers(ledgers_path, raw)
+    return 0, True
 
 
 def _new_ledger() -> dict:
@@ -3047,8 +3314,22 @@ class MonitorState:
         self.observed = _read_cursor(self.cursor_path)
         self.cursor = self.observed
         self.ledgers = _read_ledgers(self.ledgers_path)
+        self.preserved_ledgers = {
+            str(name): led
+            for name, led in _load_raw_ledgers(self.ledgers_path).items()
+            if isinstance(led, dict)
+        }
+        self.codex_unread_arm = False
+        self.codex_unread_attempts = 0
+        self.codex_unread_stopped = False
+        self.codex_unusable_alerted = False
+        self.codex_pin_missing = False
+        self.codex_accepted_unusable = set()
         if not self.ledgers_path.exists() and "pending_wake" in self.observed:
             self._migrate_pre_122_ledger()
+        if _inherit_codex_pin_cursor(self.self_name, self.sinks, self.ledgers) \
+                and self.ledgers_path.exists():
+            _write_ledgers_atomic(self.ledgers_path, self.ledgers)
         # Ledgers are keyed by the sink STRING, so renaming a pane creates a
         # fresh ledger that replays from zero. That is a deliberate trade (no ids
         # for an operator to manage) — `status` reports `ledger_missing` so the
@@ -3056,6 +3337,10 @@ class MonitorState:
         self.new_ledgers = {s.name for s in self.sinks
                             if s.keeps_ledger and s.name not in self.ledgers}
         self.deliveries: dict = {}
+        # A new process may deliver one newly owed codex DM even when the
+        # previous process sent inside the 120s window. Later polls in this
+        # process keep that window (card #2028 restart).
+        self.process_start = True
         self.consecutive_empty = 0
         self.disconnect_since: Optional[float] = None
         self.shutdown_requested = False
@@ -3101,6 +3386,15 @@ class MonitorState:
         led = self.ledgers.get(name)
         if led is None:
             led = _new_ledger()
+            # The first codex:@pin ledger records its pin in this same object,
+            # so the atomic write that creates the alias already carries it.
+            # A later start then treats the bound alias as its own cursor.
+            if name == "codex:@pin":
+                try:
+                    from swarph_cli.codex_pin import resolve
+                    led["bound_session"] = resolve(self.self_name)
+                except (OSError, ValueError):
+                    pass
             self.ledgers[name] = led
         return led
 
@@ -4512,6 +4806,127 @@ def _record_delivery_failure(
             led["failure_alert_sent"] = True
 
 
+def _persist_monitor_ledgers(state: "MonitorState") -> None:
+    """Write live sinks from memory. Every other ledger stays as it was read."""
+    live = {s.name for s in state.sinks}
+    disk = {}
+    preserved = getattr(state, "preserved_ledgers", {}) or {}
+    for name, led in state.ledgers.items():
+        if name not in live and name in preserved:
+            disk[name] = preserved[name]
+        else:
+            disk[name] = led
+    for name, led in preserved.items():
+        disk.setdefault(name, led)
+    _write_ledgers_atomic(state.ledgers_path, disk)
+    if live:
+        for name in live:
+            if name in state.ledgers and isinstance(state.ledgers[name], dict):
+                preserved[name] = state.ledgers[name]
+
+
+def _codex_before_deliver(state: "MonitorState") -> None:
+    """While running: rebind a new pin, or hold an unusable Codex cursor."""
+    codex = _codex_sinks(state.sinks)
+    if len(codex) != 1:
+        return
+    sink = codex[0]
+    state.codex_hold_unusable = None
+    state.codex_pin_missing = False
+    accepted = set(getattr(state, "codex_accepted_unusable", ()) or ())
+    _, bad = _codex_floor(state.ledgers)
+    bad = [name for name in bad if name not in accepted]
+    if bad:
+        state.codex_hold_unusable = bad
+        return
+    if sink.thread != "@pin":
+        return
+    from swarph_cli.codex_pin import resolve
+    try:
+        session = resolve(state.self_name)
+    except (OSError, ValueError) as exc:
+        state.codex_pin_missing = True
+        state.codex_pin_missing_detail = str(exc)
+        return
+    # A valid pin ends the outage. The next outage must alert again.
+    state.codex_pin_failures = 0
+    state.codex_pin_first_failure_at = None
+    state.codex_pin_alerted = False
+    led = state.ledgers.get(sink.name)
+    if not isinstance(led, dict):
+        return
+    if led.get("bound_session") == session:
+        return
+    old = led.get("bound_session")
+    floor, _ = _codex_floor(state.ledgers)
+    have = _usable_codex_cursor(led)
+    target = 0 if have is None else have
+    if floor is not None and floor > target:
+        target = floor
+    if have is not None and target < have:
+        target = have
+    led["bound_session"] = session
+    if have is None or target != have:
+        led["last_delivered_id"] = target
+    print(
+        f"swarph monitor: codex:@pin rebind {old} -> {session} at {target}",
+        file=sys.stderr,
+    )
+    state.codex_unread_arm = True
+    state.codex_unread_stopped = False
+    state.codex_unread_attempts = 0
+    _persist_monitor_ledgers(state)
+
+
+def _codex_unread_check(state: "MonitorState") -> None:
+    """One summary-only unread check. It never writes a cursor."""
+    if getattr(state, "codex_hold_unusable", None):
+        return
+    if not getattr(state, "codex_unread_arm", False):
+        return
+    if getattr(state, "codex_unread_stopped", False):
+        return
+    codex = _codex_sinks(state.sinks)
+    if len(codex) != 1:
+        return
+    sink = codex[0]
+    from swarph_cli.commands.watchdog import _gateway_unread_count
+    try:
+        count = _gateway_unread_count(state.gateway, state.self_name, state.token)
+    except (OSError, ValueError):
+        count = None
+    if count is None or (isinstance(count, int) and count > 0):
+        if count is not None and count > 0:
+            thread = sink.thread
+            if thread == "@pin":
+                from swarph_cli.codex_pin import resolve
+                try:
+                    thread = resolve(state.self_name)
+                except (OSError, ValueError):
+                    count = None
+            if isinstance(count, int) and count > 0:
+                text = (
+                    f"You have {count} unread mesh DM(s). "
+                    "Read each and act per your standing instructions."
+                )
+                ok, _reason = _codex_send(thread, text)
+                if ok:
+                    state.codex_unread_arm = False
+                    return
+                count = None
+        if count is None:
+            state.codex_unread_attempts = int(getattr(state, "codex_unread_attempts", 0)) + 1
+            if state.codex_unread_attempts >= 3:
+                print(
+                    "swarph monitor: codex unread check stopped after 3 attempts",
+                    file=sys.stderr,
+                )
+                state.codex_unread_arm = False
+                state.codex_unread_stopped = True
+            return
+    state.codex_unread_arm = False
+
+
 def _monitor_deliver(state: MonitorState) -> None:
     """Best-effort delivery to every PUSH sink whose ledger lags the cursor.
 
@@ -4525,9 +4940,34 @@ def _monitor_deliver(state: MonitorState) -> None:
     observed = int(state.observed.get("last_msg_id", 0))
     now = time.time()
     changed = False
+    _codex_before_deliver(state)
 
     for sink in state.sinks:
         if not sink.keeps_ledger:
+            continue
+        held = getattr(state, "codex_hold_unusable", None)
+        if held and isinstance(sink, CodexSink):
+            if not getattr(state, "codex_unusable_alerted", False):
+                print(
+                    "swarph monitor: codex delivery stopped; unusable ledger "
+                    + ", ".join(held),
+                    file=sys.stderr,
+                )
+                state.codex_unusable_alerted = True
+            continue
+        if getattr(state, "codex_pin_missing", False) and isinstance(sink, CodexSink):
+            # R1 while running: alert from state-local accounting. Do not
+            # read or write this sink's ledger, and do not clear a standing wake.
+            scratch = {
+                "consecutive_failures": int(getattr(state, "codex_pin_failures", 0)),
+                "first_failure_at": getattr(state, "codex_pin_first_failure_at", None),
+                "failure_alert_sent": bool(getattr(state, "codex_pin_alerted", False)),
+            }
+            detail = getattr(state, "codex_pin_missing_detail", None) or "no codex pin"
+            _record_delivery_failure(state, sink, scratch, now, observed, detail)
+            state.codex_pin_failures = scratch.get("consecutive_failures", 0)
+            state.codex_pin_first_failure_at = scratch.get("first_failure_at")
+            state.codex_pin_alerted = bool(scratch.get("failure_alert_sent"))
             continue
         led = state.ledger(sink.name)
         if sink.is_push:
@@ -4566,7 +5006,17 @@ def _monitor_deliver(state: MonitorState) -> None:
                     # send — a healthy drain costs no spurious wake. Only a
                     # real send moves delivery evidence otherwise. The
                     # backoff and the caught-up refresh count reset here.
-                    if int(led["last_delivered_id"]) != observed:
+                    have = led.get("last_delivered_id")
+                    # Never lower. A standing-wake drain used to assign the
+                    # observed id even when it was below the committed cursor.
+                    # A removed pin is not a healthy drain either: moving the
+                    # cursor here would skip the DM without a delivery.
+                    pin_missing = (
+                        getattr(state, "codex_pin_missing", False)
+                        and isinstance(sink, CodexSink)
+                    )
+                    if (not pin_missing and not isinstance(have, bool)
+                            and isinstance(have, int) and have < observed):
                         led["last_delivered_id"] = observed
                     # Card #1452 rework 2 (note 89818 item 2): a drain closes
                     # the stall row. The bound alert leaves deferred_ticks at
@@ -4749,7 +5199,7 @@ def _monitor_deliver(state: MonitorState) -> None:
             changed = True
 
     if changed:
-        _write_ledgers_atomic(state.ledgers_path, state.ledgers)
+        _persist_monitor_ledgers(state)
 
 
 def _type_slash_clear(target: str) -> bool:
@@ -5074,7 +5524,7 @@ def _monitor_iteration(state: MonitorState, *, poll_channels: bool = True) -> No
                 sink.observe(state, state.ledger(sink.name), window):
             acked = True
     if acked:
-        _write_ledgers_atomic(state.ledgers_path, state.ledgers)
+        _persist_monitor_ledgers(state)
 
     # A delivery deferred by the idle guard (or failed against a dead sink) must
     # still land even though no NEW mail arrived, so this runs on every poll.
@@ -5093,8 +5543,9 @@ def _monitor_iteration(state: MonitorState, *, poll_channels: bool = True) -> No
     # late-attached-sink warning -- forever, on the DEFAULT path. A warning that
     # fires when nothing is wrong is a warning nobody reads when something is.
     if state.ledgers and not state.ledgers_path.exists():
-        _write_ledgers_atomic(state.ledgers_path, state.ledgers)
+        _persist_monitor_ledgers(state)
         state.new_ledgers = set()
+    _codex_unread_check(state)
 
     # Poll channel subscriptions (independent of DM delivery, additive only).
     # >>> NOT ON THE SIDECAR PATH. <<< _sidecar_iteration aliases this function, so

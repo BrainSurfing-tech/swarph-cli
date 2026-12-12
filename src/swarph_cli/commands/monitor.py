@@ -102,6 +102,16 @@ def _build_parser() -> argparse.ArgumentParser:
         "freeze whatever the builder's environment held).",
     )
     start.add_argument("--once", action="store_true", help="poll once and exit")
+    start.add_argument(
+        "--recover-codex-pin",
+        action="store_true",
+        help="recover one Codex sink when a Codex cursor is unusable. "
+        "Sets that sink's cursor to the max usable Codex cursor and never "
+        "lowers a usable cursor. When none is usable, sets it to the newest "
+        "id in inbox.log and sends no bodies. When that archive is absent, "
+        "empty, or has no parseable id, start refuses: no trusted no-replay "
+        "boundary exists. Without this flag, start refuses and rewrites nothing.",
+    )
     _add_common(start)
 
     status = sub.add_parser("status", help="what has been observed vs delivered")
@@ -518,6 +528,28 @@ def _daemon_owns_state_dir(state_dir):
     return (None, None)
 
 
+def _codex_pin_missing(self_name: str, sinks: list) -> bool:
+    """Refuse ``codex:@pin`` before any ledger exists when the pin is absent.
+
+    A missing pin used to fail later, inside delivery, after ``codex:@pin``
+    had already been written at cursor 0.
+    """
+    if not any(isinstance(s, mesh.CodexSink) and s.thread == "@pin" for s in sinks):
+        return False
+    from swarph_cli.codex_pin import resolve
+    try:
+        resolve(self_name)
+    except (OSError, ValueError) as exc:
+        print(
+            f"swarph monitor: REFUSING to start -- {exc}\n"
+            "  No ledger was created. A resuming `swarph spawn "
+            f"{self_name}` writes the pin; then start the monitor.",
+            file=sys.stderr,
+        )
+        return True
+    return False
+
+
 def _cmd_start(args: argparse.Namespace) -> int:
     # Parse sinks FIRST: a held or unknown sink must fail before anything is
     # created on disk, so a bad --deliver never leaves a half-started monitor.
@@ -600,6 +632,14 @@ def _cmd_start(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
 
+    ledgers_path = state_dir / "ledgers.json"
+    rc, arm_unread, accepted_unusable = mesh.codex_gate_start(
+        self_name, sinks, ledgers_path, state_dir / "inbox.log",
+        bool(getattr(args, "recover_codex_pin", False)),
+    )
+    if rc != 0:
+        return rc
+
     token = mesh._resolve_token(self_name, args.token_file)
     state = mesh.MonitorState(
         self_name=self_name,
@@ -611,6 +651,8 @@ def _cmd_start(args: argparse.Namespace) -> int:
         min_interval_s=args.wake_min_interval_s,
         replay_limit=args.replay_limit,
     )
+    state.codex_unread_arm = arm_unread
+    state.codex_accepted_unusable = set(accepted_unusable)
     # Only PUSH sinks replay, and only a pre-existing archive can surprise you.
     # Warning on a first-ever `--deliver pull` run (the default!) would be a
     # warning that fires when nothing is wrong — which is how warnings stop
