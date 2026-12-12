@@ -3008,7 +3008,7 @@ def _ledger_file_status(path: Path) -> "tuple[str, dict]":
         return "absent", {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return "unreadable", {}
     if not isinstance(data, dict):
         return "unreadable", {}
@@ -4844,8 +4844,9 @@ def _codex_before_deliver(state: "MonitorState") -> None:
     from swarph_cli.codex_pin import resolve
     try:
         session = resolve(state.self_name)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
         state.codex_pin_missing = True
+        state.codex_pin_missing_detail = str(exc)
         return
     led = state.ledgers.get(sink.name)
     if not isinstance(led, dict):
@@ -4949,6 +4950,20 @@ def _monitor_deliver(state: MonitorState) -> None:
                     file=sys.stderr,
                 )
                 state.codex_unusable_alerted = True
+            continue
+        if getattr(state, "codex_pin_missing", False) and isinstance(sink, CodexSink):
+            # R1 while running: alert from state-local accounting. Do not
+            # read or write this sink's ledger, and do not clear a standing wake.
+            scratch = {
+                "consecutive_failures": int(getattr(state, "codex_pin_failures", 0)),
+                "first_failure_at": getattr(state, "codex_pin_first_failure_at", None),
+                "failure_alert_sent": bool(getattr(state, "codex_pin_alerted", False)),
+            }
+            detail = getattr(state, "codex_pin_missing_detail", None) or "no codex pin"
+            _record_delivery_failure(state, sink, scratch, now, observed, detail)
+            state.codex_pin_failures = scratch.get("consecutive_failures", 0)
+            state.codex_pin_first_failure_at = scratch.get("first_failure_at")
+            state.codex_pin_alerted = bool(scratch.get("failure_alert_sent"))
             continue
         led = state.ledger(sink.name)
         if sink.is_push:

@@ -521,10 +521,12 @@ def test_9059_removed_pin_with_standing_wake_writes_no_cursor(
     path.unlink()
 
     mesh._monitor_deliver(running)
+    mesh._monitor_deliver(running)
 
-    on_disk = json.loads((state / "ledgers.json").read_bytes())
-    assert json.loads(before)["codex:@pin"]["last_delivered_id"] == 50
+    assert (state / "ledgers.json").read_bytes() == before
+    on_disk = json.loads(before)
     assert on_disk["codex:@pin"]["last_delivered_id"] == 50
+    assert on_disk["codex:@pin"]["wake_outstanding"] is True
     assert _bodies(sent) == []
     assert alerts == [1]
     assert "DELIVERY FAILED" in capsys.readouterr().err
@@ -648,3 +650,34 @@ def test_9059_malformed_ledgers_are_not_a_first_start(tmp_path, monkeypatch, cap
     assert rc == 2 and sent == []
     assert (bare / "ledgers.json").read_bytes() == blob
     assert "no trusted no-replay boundary" in capsys.readouterr().err
+
+    raw = b"\xff\xfe not utf-8"
+    odd = tmp_path / "odd"
+    odd.mkdir()
+    (odd / "cursor.json").write_text(json.dumps({"last_msg_id": 51}))
+    (odd / "inbox.log").write_text(inbox)
+    (odd / "ledgers.json").write_bytes(raw)
+    sent.clear()
+    rc = _run(odd, "--deliver", f"codex:{SESSION}")
+    assert rc == 2 and sent == []
+    assert (odd / "ledgers.json").read_bytes() == raw
+
+    (odd / "monitor.pid").unlink(missing_ok=True)
+    sent.clear()
+    assert _run(odd, "--deliver", f"codex:{SESSION}", "--recover-codex-pin") == 0
+    joined = " ".join(text for _thread, text in sent)
+    assert "--- id=49 " not in joined
+    assert "--- id=50 " not in joined
+    assert "--- id=51 " not in joined
+    recovered = json.loads((odd / "ledgers.json").read_bytes())
+    assert recovered[f"codex:{SESSION}"]["last_delivered_id"] == 51
+
+    odd_bare = tmp_path / "odd-bare"
+    odd_bare.mkdir()
+    (odd_bare / "cursor.json").write_text(json.dumps({"last_msg_id": 51}))
+    (odd_bare / "inbox.log").write_text("not-json\n")
+    (odd_bare / "ledgers.json").write_bytes(raw)
+    sent.clear()
+    rc = _run(odd_bare, "--deliver", f"codex:{SESSION}", "--recover-codex-pin")
+    assert rc == 2 and sent == []
+    assert (odd_bare / "ledgers.json").read_bytes() == raw
