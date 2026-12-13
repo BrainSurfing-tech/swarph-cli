@@ -41,8 +41,8 @@ name.
   and the run marks its tasks `launch_cap_only`. A Claude launch has no proven
   dollar or token bound: the effective routing, and any usage credits on the
   account, cannot be verified from outside the CLI.
-- Under `--max-calls`, each launch counts toward that cap. Before an arm's
-  first launch, the bench checks two things:
+- Under `--max-calls`, or an explicit `--max-claude-calls`, each launch counts
+  toward that cap. Before an arm's first launch, the bench checks two things:
   1. the file-based managed settings (`managed-settings.json` and
      `managed-settings.d/*.json` under `/etc/claude-code`,
      `/Library/Application Support/ClaudeCode` or
@@ -62,7 +62,8 @@ name.
 - After a launch, an `apiKeySource` other than `none`, with or without a
   result, aborts the run on every arm. That check runs after the launch, so it
   limits a leak to one launch and cannot prevent that launch's spend.
-- Uncapped runs skip the route check and keep the post-launch abort.
+- Uncapped runs, where only the default ceiling of 56 applies, skip the route
+  check and keep the post-launch abort.
 
 The report's `subscription_attempts_by_cli` counts launches for Claude and
 Codex separately; `subscription_attempts` stays the total.
