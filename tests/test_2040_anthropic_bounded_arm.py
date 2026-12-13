@@ -430,8 +430,12 @@ def test_cli_on_box_only_pack_refuses_then_allows(tmp_path, monkeypatch, capsys)
 
 # --- registry ----------------------------------------------------------------------
 
-def test_example_registry_has_the_anthropic_entry():
-    entry = load_registry("docs/examples/bench_providers.toml")["opus"]
+def test_documented_registry_entry_builds_the_anthropic_arm(tmp_path):
+    # The worked example lives in docs/examples/bench_providers.toml, which
+    # ships in a separate docs PR; this is the same entry inline.
+    reg = tmp_path / "p.toml"
+    reg.write_text(REGISTRY % OPUS + 'inference_geo = "global"\n')
+    entry = load_registry(reg)["opus"]
     assert entry["base_url"] == "https://api.anthropic.com"
     assert entry["path"] == "/v1/messages"
     assert entry["auth"] == {"env": KEY_ENV, "header": "x-api-key"}
@@ -474,7 +478,9 @@ def test_help_lists_the_anthropic_provider(capsys):
     assert "anthropic" in out
     assert "x-api-key" in out
     assert "https://api.anthropic.com" in out
-    assert "inference_geo pinned to global" in out
+    assert "always sends inference_geo=global" in out
+    assert "never inherits the workspace default" in out
+    assert "never retries on another geography" in out
 
 
 # --- the real urllib path, with no socket ------------------------------------------
