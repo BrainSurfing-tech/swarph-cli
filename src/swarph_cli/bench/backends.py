@@ -112,6 +112,7 @@ def estimate_tokens(text: Optional[str]) -> int:
 
 class MeteredGeminiBackend:
     KIND = "semantic"
+    egress = "external"
     """google-genai Developer API — the v1 DEFAULT metered backend. Real
     ``usage_metadata`` (prompt/candidates/thoughts token counts), pennies per
     call, no subscription-quota throttling.
@@ -184,6 +185,7 @@ class MeteredGeminiBackend:
 
 class MeteredMistralBackend:
     KIND = "semantic"
+    egress = "external"
     """Mistral AI's own API — the fifth bench lane (card #323).
 
     WHY THIS EXISTS: ``swarph bench`` could already PRICE mistral (90
@@ -280,6 +282,7 @@ def normalize_judge_action(text: str) -> str:
 
 class SubscriptionBackend:
     KIND = "semantic"
+    egress = "external"
     """STUB/interface-only backend for a $0 subscription path (e.g. a node's
     own CLI/OIDC lane). Deliberately NOT coupled to the reference stack's
     :878x/:879x lane map (decision #3) — a caller supplies ``call_fn`` to
@@ -483,6 +486,7 @@ def _typed_value(payload: dict, request: Optional[dict] = None,
 
 class RuleBackend:
     KIND = "typed"
+    egress = "local"
     """In-process callable. ``model_id`` is ``module:callable``.
 
     The callable receives ``(prompt, system)`` when it takes two arguments,

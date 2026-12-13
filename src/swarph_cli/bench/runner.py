@@ -147,13 +147,20 @@ def _bound(spec: ModelSpec, backends: dict[str, Backend]):
 
 
 def _arm_egress(spec: ModelSpec, backend) -> str:
-    if getattr(backend, "egress", None):
-        return backend.egress
-    if _is_codex(spec, backend):
-        return "external"
+    """Where this arm sends the prompt.
+
+    A declared ``egress`` wins. Rule and signal declare local. Subscription
+    (claude -p), codex, metered Gemini and Mistral declare external. A
+    typed-http spec with no declaration follows its URL, so a loopback
+    target stays local. Anything else is external: a new backend does not
+    fall through to local.
+    """
+    declared = getattr(backend, "egress", None)
+    if declared:
+        return declared
     if spec.backend == "typed-http":
         return egress_of_url(spec.id)
-    return "local"
+    return "external"
 
 
 def _is_codex(spec: ModelSpec, backend) -> bool:

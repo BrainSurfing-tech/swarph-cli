@@ -91,6 +91,10 @@ def validate_schema(pack: dict) -> tuple[list[str], list[str]]:
     kind = pack.get("request_kind", "semantic")
     if "request_kind" in pack and kind not in {"typed", "semantic"}:
         errors.append("'request_kind' must be typed or semantic")
+    # on_box_only refuses arms that send the prompt off the box (subscription,
+    # codex, metered Gemini, Mistral, non-loopback providers, and any backend
+    # that does not declare itself local). It does not refuse rule, signal,
+    # loopback HTTP, or loopback decisions. --allow-egress names an exception.
     if pack.get("egress") not in {None, "on_box_only"}:
         errors.append("'egress' must be on_box_only when present")
     if "noul_threshold" in pack and not isinstance(pack["noul_threshold"], (int, float)):
