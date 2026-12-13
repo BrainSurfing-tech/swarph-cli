@@ -1,7 +1,8 @@
 """Card #2034: on_box_only follows where the arm sends the prompt.
 
-Each test below does not pass on 0.89.17 (a8688f6), where subscription,
-metered and mistral fall through to local and no backend declares egress.
+Each test below does not pass on a8688f6 (the release before #2034), where
+subscription, metered and mistral fall through to local and no backend
+declares egress.
 """
 
 from swarph_cli.bench.backends import (
