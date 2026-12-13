@@ -28,6 +28,14 @@ child timeout and at most 56 launches across Codex arms by default
 nor enforces a token ceiling on Codex. Verify the subscription's no-overage
 settings before authorizing a spend-sensitive comparison.
 
+A Claude `:subscription` arm (`claude -p`, #999) is counted the same way: one
+launch per task without a bench retry, a 300-second child timeout and at most
+56 launches across Claude arms by default (`--max-claude-calls`). Each launch is
+one tool-less turn (`--max-turns 1`, no tools, no MCP servers, no setting
+sources), and a launch whose `apiKeySource` is not `none` aborts the run, so a
+launch is spent on the subscription, never on a metered key. The report's
+`subscription_attempts_by_cli` counts Claude and Codex launches separately.
+
 Legacy Gemini/Mistral and typed/Decisions HTTP adapters have no proven
 single-attempt cost bound. They remain available *without* hard limits and
 are skipped with hard limits, even with `--allow-unpriced`. `--strict` refuses
