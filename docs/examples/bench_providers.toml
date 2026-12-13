@@ -63,6 +63,10 @@ auth = { env = "DEEPSEEK_API_KEY", header = "Authorization", scheme = "Bearer" }
 # thinking. thinking = true sends exactly { type = "adaptive" }; false omits
 # the field (some current models think by default; max_tokens still bounds it).
 # No cache_control is sent; a reply that reports cache tokens is refused.
+# The arm pins global routing: every request sends inference_geo = "global"
+# (US-only routing bills 1.1x and is not supported). A reply whose
+# usage.inference_geo is not "global" is refused and stops the run, and an
+# HTTP 400 (e.g. a workspace that disallows global) stops the arm.
 # The price is the model's base row in swarph_shared.llm_cost, read once per
 # run; a model with no row is not admitted under --max-usd/--max-tokens/--max-calls.
 # The arm is egress = external: an on_box_only pack needs --allow-egress opus.
@@ -74,4 +78,5 @@ path = "/v1/messages"
 model = "claude-opus-5-5"
 max_output_tokens = 2048
 thinking = true
+inference_geo = "global"   # optional; the only accepted value
 auth = { env = "ANTHROPIC_API_KEY", header = "x-api-key" }

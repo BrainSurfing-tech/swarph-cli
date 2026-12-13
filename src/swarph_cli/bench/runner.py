@@ -534,6 +534,8 @@ def run_pack(
                 arm_stopped = "rate_limit"
                 rows.append(_skipped(task, "rate_limit"))
                 continue
+            if result.error and getattr(result, "stop_arm", False):
+                partial = arm_stopped = "provider_refused"
             if result.error:
                 rows.append(TaskRow(
                     task_id=task["id"], cls=class_of(task), distance=1.0, parse_ok=False,

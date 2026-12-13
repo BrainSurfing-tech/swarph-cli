@@ -10,7 +10,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 _GENERATION = {"model", "max_output_tokens", "thinking"}
-_FIELDS = {"kind", "base_url", "path", "auth", "usage", "price", "egress"} | _GENERATION
+_FIELDS = {"kind", "base_url", "path", "auth", "usage", "price", "egress",
+           "inference_geo"} | _GENERATION
 _AUTH = {"env", "header", "scheme"}
 _USAGE = {"in", "out"}
 _PRICE = {"in_per_mtok", "out_per_mtok", "source"}
@@ -80,6 +81,14 @@ def _check(name: str, entry: dict) -> dict:
             "semantic": "/v1/chat/completions",
             "decisions": "/v1/decisions",
         }[kind]
+    if "inference_geo" in entry:
+        if kind != "semantic" or base.rstrip("/") != _ANTHROPIC_BASE:
+            raise RegistryError(f"{name}: inference_geo applies only to Anthropic Messages")
+        if entry["inference_geo"] != "global":
+            raise RegistryError(
+                f"{name}: inference_geo must be \"global\" (the arm always sends it). "
+                "US-only routing is not supported by this arm yet: it is billed at 1.1x "
+                "and would need a priced modifier")
     if not isinstance(path, str) or not path.startswith("/"):
         raise RegistryError(f"{name}: path must start with /")
     egress = entry.get("egress", "external")

@@ -64,6 +64,9 @@ class BackendResult:
     error: Optional[str] = None
     usage_verified: bool = False
     transport_error: bool = False
+    # The provider refused in a way every later attempt would repeat; the
+    # runner stops this arm without a retry (#2040: an HTTP 400 from Messages).
+    stop_arm: bool = False
 
     @property
     def total_tokens(self) -> int:
@@ -87,6 +90,11 @@ ANTHROPIC_PRICE_SOURCE = "swarph_shared.llm_cost (LiteLLM base input/output rate
 # Bytes of the redacted system + prompt, plus this many tokens for the role
 # and turn framing the API adds around two text fields.
 _ANTHROPIC_FRAMING = 1024
+# Every request pins standard ("global") routing. Omitting inference_geo uses
+# the workspace default, and "us" is billed at 1.1x on every token category
+# for Claude 4.6+; the llm_cost row prices neither. A reply whose
+# usage.inference_geo is not "global" is refused.
+ANTHROPIC_INFERENCE_GEO = "global"
 # Above this the input bound is refused: some models price a long prompt at a
 # higher tier than the base row this arm reserves at.
 _ANTHROPIC_INPUT_CEILING = 100_000
@@ -693,10 +701,12 @@ class HttpBackend:
         Thinking, when on, is exactly ``{"type": "adaptive"}``. No
         ``budget_tokens`` (current models reject it) and no ``cache_control``
         anywhere, so the response must report no cache tokens.
+        ``inference_geo`` is always ``"global"``, the standard-price routing.
         """
         body = {
             "model": self.model,
             "max_tokens": self.max_output_tokens,
+            "inference_geo": ANTHROPIC_INFERENCE_GEO,
             "messages": [{"role": "user", "content": prompt}],
         }
         if system:
@@ -710,7 +720,8 @@ class HttpBackend:
         raw = encode_outbound_json(body, caller="bench.HttpBackend.generate")
         wire = json.loads(raw)
         if (set(wire) != set(body)
-                or any(wire.get(k) != body[k] for k in ("model", "max_tokens", "thinking")
+                or any(wire.get(k) != body[k]
+                       for k in ("model", "max_tokens", "thinking", "inference_geo")
                        if k in body)):
             raise ValueError("outbound scrub changed bounded generation controls")
         # A token is at least one byte of the text it encodes, so the UTF-8
@@ -823,7 +834,10 @@ class HttpBackend:
                     text="", tokens_in=0, tokens_thought=0, tokens_out=0,
                     latency_s=round(time.perf_counter() - t0, 6),
                     estimated=False, error=("rate_limit" if deepseek and status == 429 else
-                                            _redact(f"HTTP {status} {reason}", secrets)))
+                                            _redact(f"HTTP {status} {reason}", secrets)),
+                    # A 400 (e.g. a workspace that disallows global routing)
+                    # would repeat on every later task: stop the arm.
+                    stop_arm=anthropic and status == 400)
             payload = (json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_invalid_json)
                        if native else json.loads(raw.decode() or "{}"))
             if not isinstance(payload, dict):
@@ -953,6 +967,11 @@ def _anthropic_result(payload: dict, secrets, latency: float) -> BackendResult:
         # Refused: the attempt keeps its whole reservation and the run stops.
         return BackendResult("", 0, 0, 0, latency, True,
                              error="billing:cache_tokens (no cache tier is priced)")
+    if usage.get("inference_geo") != ANTHROPIC_INFERENCE_GEO:
+        # Missing, null, "us" or anything else: the routing the reservation
+        # priced is not proven. Refused like the cache tokens above.
+        return BackendResult("", 0, 0, 0, latency, True,
+                             error="billing:inference_geo (only global routing is priced)")
     tin, generated = usage.get("input_tokens"), usage.get("output_tokens")
     # output_tokens already includes thinking; this API reports no split.
     verified = (all(type(n) is int and n >= 0 for n in (tin, generated)) and tin > 0

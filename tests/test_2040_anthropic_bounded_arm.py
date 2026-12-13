@@ -91,7 +91,14 @@ class Double:
         return reply
 
 
-def _ok(usage, text="YES"):
+_NO_GEO = object()
+
+
+def _ok(usage, text="YES", geo="global"):
+    """A 200 reply. usage.inference_geo is "global" unless ``geo`` says otherwise."""
+    usage = dict(usage)
+    if geo is not _NO_GEO:
+        usage.setdefault("inference_geo", geo)
     return 200, "OK", json.dumps({
         "type": "message", "role": "assistant", "model": OPUS,
         "content": [{"type": "thinking", "thinking": ""}, {"type": "text", "text": text}],
@@ -197,7 +204,9 @@ def test_request_body_and_headers():
     assert call["headers"]["anthropic-version"] == "2023-06-01"
     assert "Authorization" not in call["headers"]
     body = call["body"]
-    assert set(body) == {"model", "max_tokens", "messages", "system", "thinking"}
+    assert set(body) == {"model", "max_tokens", "inference_geo", "messages", "system",
+                         "thinking"}
+    assert body["inference_geo"] == "global"
     assert body["model"] == OPUS
     assert body["max_tokens"] == 600
     assert body["thinking"] == {"type": "adaptive"}
@@ -465,6 +474,7 @@ def test_help_lists_the_anthropic_provider(capsys):
     assert "anthropic" in out
     assert "x-api-key" in out
     assert "https://api.anthropic.com" in out
+    assert "inference_geo pinned to global" in out
 
 
 # --- the real urllib path, with no socket ------------------------------------------
@@ -528,6 +538,8 @@ def test_socket_guard_is_live(no_network):
     lambda w: {**w, "max_tokens": 128000},
     lambda w: {**w, "thinking": {"type": "enabled", "budget_tokens": 1}},
     lambda w: {**w, "cache_control": {"type": "ephemeral"}},
+    lambda w: {**w, "inference_geo": "us"},
+    lambda w: {k: v for k, v in w.items() if k != "inference_geo"},
     lambda w: {k: v for k, v in w.items() if k != "max_tokens"},
 ])
 def test_outbound_scrub_cannot_change_the_bounded_controls(monkeypatch, change):
@@ -541,3 +553,126 @@ def test_outbound_scrub_cannot_change_the_bounded_controls(monkeypatch, change):
     with pytest.raises(ValueError, match="scrub changed bounded generation controls"):
         _arm(double).bounded_attempt("opus", "short", SYSTEM)
     assert double.calls == []
+
+
+# --- inference_geo: the arm pins global routing (plan-review #9143) ----------------
+
+def test_body_always_pins_global_routing_even_when_the_registry_omits_it(tmp_path):
+    reg = tmp_path / "p.toml"
+    reg.write_text(REGISTRY % OPUS)
+    entry = load_registry(reg)["opus"]
+    assert "inference_geo" not in entry
+    arm = provider_arm("opus", entry, None)
+    double = Double(_ok({"input_tokens": 9, "output_tokens": 3}),
+                    _ok({"input_tokens": 9, "output_tokens": 3}))
+    arm.transport = double
+    _run(arm, "short", "again", max_usd=1)
+    assert [c["body"]["inference_geo"] for c in double.calls] == ["global", "global"]
+    double = Double(_ok({"input_tokens": 9, "output_tokens": 3}))
+    _run(_arm(double, thinking=False), "short")  # uncapped path too
+    assert double.calls[0]["body"]["inference_geo"] == "global"
+
+
+def test_registry_accepts_explicit_global(tmp_path):
+    reg = tmp_path / "p.toml"
+    reg.write_text(REGISTRY % OPUS + 'inference_geo = "global"\n')
+    arm = provider_arm("opus", load_registry(reg)["opus"], None)
+    assert arm.supports_bounded_attempt("opus")
+
+
+@pytest.mark.parametrize("value", ['"us"', '"US"', '"eu"', '""', "true", "1"])
+def test_registry_refuses_any_routing_but_global(tmp_path, value):
+    reg = tmp_path / "p.toml"
+    reg.write_text(REGISTRY % OPUS + f"inference_geo = {value}\n")
+    with pytest.raises(RegistryError, match="US-only routing is not supported"):
+        load_registry(reg)
+
+
+def test_registry_refuses_inference_geo_off_the_anthropic_entry(tmp_path):
+    reg = tmp_path / "p.toml"
+    reg.write_text("""
+[flash]
+kind = "semantic"
+base_url = "https://api.deepseek.com"
+model = "deepseek-flash"
+inference_geo = "global"
+""")
+    with pytest.raises(RegistryError, match="only to Anthropic Messages"):
+        load_registry(reg)
+
+
+@pytest.mark.parametrize("geo", ["us", None, _NO_GEO, "", "GLOBAL", 1])
+def test_routing_other_than_global_is_refused_and_stops_the_run(geo):
+    double = Double(_ok({"input_tokens": 9, "output_tokens": 3}, geo=geo))
+    output = _run(_arm(double), "short", "next", max_usd=1)
+    assert len(double.calls) == 1
+    rows = output["detail"]["opus"]
+    assert rows[0]["error"].startswith("billing:inference_geo")
+    assert rows[0]["text"] == ""
+    assert [r["not_run"] for r in rows] == ["aborted", "aborted"]
+    assert output["aborted"]
+    entry = output["admission"]["ledger"][0]
+    assert not entry["usage_verified"]
+    assert entry["accounted_usd"] == entry["reserved_usd"]
+
+
+def test_us_usage_at_a_base_priced_reservation_is_caught():
+    """gpt-lc's counterexample: usage that exactly fills a base-price reservation.
+
+    At base price it costs the reservation; billed at 1.1x for "us" routing it
+    costs 10% more than was reserved. The cap must not record it as fitting.
+    """
+    bound = _bound("short")
+    reserved = _usd(bound, 600)
+    usage = {"input_tokens": bound, "output_tokens": 600}
+    assert _usd(usage["input_tokens"], usage["output_tokens"]) == pytest.approx(reserved)
+    assert 1.1 * reserved > reserved
+    double = Double(_ok(usage, geo="us"))
+    output = _run(_arm(double), "short", max_usd=reserved)
+    entry = output["admission"]["ledger"][0]
+    assert not entry["usage_verified"]
+    assert entry["accounted_usd"] == pytest.approx(reserved)
+    assert output["detail"]["opus"][0]["error"].startswith("billing:inference_geo")
+    assert output["aborted"]
+    # Control: the same usage on global routing is accepted at the base price.
+    double = Double(_ok(usage, geo="global"))
+    output = _run(_arm(double), "short", max_usd=reserved)
+    assert output["admission"]["ledger"][0]["usage_verified"]
+    assert not output["aborted"]
+
+
+def test_http_400_is_reported_without_the_body_and_stops_the_arm():
+    body = json.dumps({"type": "error", "error": {
+        "type": "invalid_request_error",
+        "message": f"inference_geo global is not allowed for this workspace {CANARY}"}}).encode()
+    double = Double((400, "Bad Request", body))
+    other = Double(_ok({"input_tokens": 9, "output_tokens": 3}))
+    output = run_pack(
+        [ModelSpec("opus", "provider", "opus", arm=_arm(double)),
+         ModelSpec("opus", "provider", "other", arm=_arm(other))],
+        _pack("first", "second"), {}, sleeper=lambda _: None, max_usd=1)
+    assert len(double.calls) == 1, "task 2 was dispatched after a 400"
+    rows = output["detail"]["opus"]
+    assert rows[0]["error"] == "HTTP 400 Bad Request"
+    assert rows[1]["not_run"] == "provider_refused"
+    assert output["partial"] == "provider_refused"
+    assert CANARY not in json.dumps(output)
+    # Only this arm stops; the other arm still runs both tasks.
+    assert len(other.calls) == 2
+    assert [r["error"] for r in output["detail"]["other"]] == [None, None]
+
+
+def test_http_400_stops_the_arm_without_a_cap_too():
+    double = Double((400, "Bad Request", b"{}"))
+    output = _run(_arm(double), "first", "second")
+    assert len(double.calls) == 1
+    assert output["detail"]["opus"][1]["not_run"] == "provider_refused"
+
+
+@pytest.mark.parametrize("status,reason", [(401, "Unauthorized"), (429, "Too Many Requests"),
+                                           (500, "Internal Server Error"), (529, "Overloaded")])
+def test_other_non_2xx_fail_the_task_and_the_arm_goes_on(status, reason):
+    double = Double((status, reason, b"{}"), _ok({"input_tokens": 9, "output_tokens": 3}))
+    output = _run(_arm(double), "first", "second", max_usd=1)
+    assert len(double.calls) == 2
+    assert [r["error"] for r in output["detail"]["opus"]] == [f"HTTP {status} {reason}", None]

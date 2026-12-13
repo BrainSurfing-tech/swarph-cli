@@ -198,7 +198,8 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="TOML provider registry (env-var names only). Entries: typed or semantic "
                         "HTTP, openai decisions, native DeepSeek, and anthropic (Anthropic "
                         "Messages: base_url https://api.anthropic.com, path /v1/messages, "
-                        "auth header x-api-key, env ANTHROPIC_API_KEY, egress external); "
+                        "auth header x-api-key, env ANTHROPIC_API_KEY, inference_geo pinned to global, "
+                        "egress external); "
                         "see docs/examples/bench_providers.toml")
     r.add_argument("--max-usd", type=_usd, default=None, help="hard run-wide metered spend ceiling")
     r.add_argument("--max-usd-per-arm", type=_usd, default=None, help="hard metered ceiling per arm")
