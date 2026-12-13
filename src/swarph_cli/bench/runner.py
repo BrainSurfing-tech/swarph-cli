@@ -167,8 +167,11 @@ def _arm_egress(spec: ModelSpec, backend) -> str:
     return "external"
 
 
-def _is_codex(spec: ModelSpec, backend) -> bool:
-    return spec.backend == "codex" and isinstance(backend, SubscriptionBackend)
+def _subscription_cli(spec: ModelSpec, backend) -> Optional[str]:
+    """The CLI a subscription arm launches; each launch is counted, not priced (#2039)."""
+    if not isinstance(backend, SubscriptionBackend):
+        return None
+    return {"codex": "codex", "subscription": "claude"}.get(spec.backend)
 
 
 def _limit(value) -> Optional[Decimal]:
@@ -190,7 +193,8 @@ def _count_limit(value, name):
 
 
 class _Admission:
-    def __init__(self, max_usd, max_usd_per_arm, max_tokens, max_calls, max_codex_calls):
+    def __init__(self, max_usd, max_usd_per_arm, max_tokens, max_calls, max_codex_calls,
+                 max_claude_calls):
         self.max_usd = _limit(max_usd)
         self.max_usd_per_arm = _limit(max_usd_per_arm)
         self.max_tokens = _count_limit(max_tokens, "max_tokens")
@@ -198,18 +202,21 @@ class _Admission:
         self.max_codex_calls = _count_limit(max_codex_calls, "max_codex_calls")
         if self.max_codex_calls is None:
             raise ValueError("a Codex call ceiling is required")
+        self.max_claude_calls = _count_limit(max_claude_calls, "max_claude_calls")
+        if self.max_claude_calls is None:
+            raise ValueError("a Claude call ceiling is required")
         self.hard = any(x is not None for x in (max_usd, max_usd_per_arm, max_tokens, max_calls))
         self.usd = Decimal(0)
         self.arm_usd: dict[str, Decimal] = {}
         self.tokens = 0
-        self.codex_calls = 0
+        self.cli_calls = {"codex": 0, "claude": 0}
         self.entries: list[dict] = []
 
-    def reserve(self, label, task_id, attempt: Optional[BoundedAttempt], codex):
+    def reserve(self, label, task_id, attempt: Optional[BoundedAttempt], cli: Optional[str]):
         # The runner is serial: this check + debit has no I/O, callback,
         # or suspension between it and the next attempt's use of the totals.
         if (self.max_calls is not None and len(self.entries) >= self.max_calls
-                or codex and self.codex_calls >= self.max_codex_calls):
+                or cli and self.cli_calls[cli] >= self._cli_ceiling(cli)):
             return "call_cap", None
         tokens = attempt.input_limit + attempt.output_limit if attempt else 0
         usd = attempt.cost(attempt.input_limit, attempt.output_limit) if attempt else Decimal(0)
@@ -219,16 +226,20 @@ class _Admission:
             return "spend_cap", None
         if self.max_tokens is not None and self.tokens + tokens > self.max_tokens:
             return "token_cap", None
-        entry = {"arm": label, "task_id": task_id, "kind": "subscription" if codex else "metered",
+        entry = {"arm": label, "task_id": task_id, "kind": "subscription" if cli else "metered",
                  "reserved_tokens": tokens if attempt else None, "reserved_usd": float(usd),
                  "accounted_tokens": tokens if attempt else None, "accounted_usd": float(usd),
                  "usage_verified": False}
         self.usd += usd
         self.arm_usd[label] = arm_usd + usd
         self.tokens += tokens
-        self.codex_calls += int(codex)
+        if cli:
+            self.cli_calls[cli] += 1
         self.entries.append(entry)
         return None, entry
+
+    def _cli_ceiling(self, cli):
+        return self.max_codex_calls if cli == "codex" else self.max_claude_calls
 
     def reconcile(self, entry, attempt: BoundedAttempt, result: BackendResult) -> Optional[str]:
         if not result.usage_verified:
@@ -246,7 +257,8 @@ class _Admission:
         return None
 
     def report(self):
-        return {"attempts": len(self.entries), "subscription_attempts": self.codex_calls,
+        return {"attempts": len(self.entries), "subscription_attempts": sum(self.cli_calls.values()),
+                "subscription_attempts_by_cli": dict(self.cli_calls),
                 "accounted_usd": float(self.usd), "accounted_metered_tokens": self.tokens,
                 "ledger": self.entries}
 
@@ -298,7 +310,7 @@ def preflight(specs: list[ModelSpec], backends: dict[str, Backend], *,
                     f"pass --allow-egress {who} to override")
                 continue
         supports = getattr(backend, "supports_bounded_attempt", None)
-        if hard and not (_is_codex(spec, backend) or (supports and supports(spec.id))):
+        if hard and not (_subscription_cli(spec, backend) or (supports and supports(spec.id))):
             warnings.append(f"{spec.label}: backend has no proven single-attempt cost bound — skipped")
             continue
         runnable.append(spec)
@@ -365,6 +377,7 @@ def run_pack(
     max_tokens: Optional[int] = None,
     max_calls: Optional[int] = None,
     max_codex_calls: int = 56,
+    max_claude_calls: int = 56,
     allow_egress: Optional[set[str]] = None,
     ledger_path: Optional[str] = None,
     sleeper=None,
@@ -389,7 +402,8 @@ def run_pack(
 
     board: list[ModelBoardRow] = []
     detail: dict[str, list[TaskRow]] = {}
-    admission = _Admission(max_usd, max_usd_per_arm, max_tokens, max_calls, max_codex_calls)
+    admission = _Admission(max_usd, max_usd_per_arm, max_tokens, max_calls, max_codex_calls,
+                           max_claude_calls)
     if admission.hard and len({s.label for s in specs}) != len(specs):
         raise ValueError("hard limits require distinct arm labels")
     partial = None
@@ -431,7 +445,8 @@ def run_pack(
         rows: list[TaskRow] = []
         signal_obs: list[dict] = []
         arm_stopped = None
-        codex = _is_codex(spec, backend)
+        cli = _subscription_cli(spec, backend)
+        codex = cli == "codex"
         price = getattr(backend, "price", None)
         price_source = price.get("source", "") if isinstance(price, dict) else ""
         for task in tasks:
@@ -448,15 +463,15 @@ def run_pack(
             attempt = prepare(spec.id, task["prompt"], system) if prepare else None
             if attempt:
                 price_source = DEEPSEEK_PEAK_SOURCE
-            if admission.hard and not (attempt or codex):
+            if admission.hard and not (attempt or cli):
                 partial = arm_stopped = "uncapped_backend"
                 rows.append(_skipped(task, arm_stopped))
                 continue
             refusal = None
             receipt = None
-            for retry in range(1 if codex else 3):
-                if attempt or codex:
-                    refusal, receipt = admission.reserve(spec.label, task["id"], attempt, codex)
+            for retry in range(1 if cli else 3):
+                if attempt or cli:
+                    refusal, receipt = admission.reserve(spec.label, task["id"], attempt, cli)
                     if refusal:
                         break
                 if retry:
@@ -593,11 +608,13 @@ def run_pack(
         payload["transport_error"] = True
     if admission.hard or admission.entries:
         payload["admission"] = admission.report()
-        if any(_is_codex(spec, _bound(spec, backends)) for spec in specs):
-            payload["admission"]["subscription_note"] = (
-                "Codex: subscription, not metered, no token ceiling; "
-                f"at most {max_codex_calls} CLI launches across arms, 300s per launch."
-            )
+        clis = {_subscription_cli(spec, _bound(spec, backends)) for spec in specs}
+        notes = [f"{name}: subscription, not metered, no token ceiling; "
+                 f"at most {ceiling} CLI launches across arms, 300s per launch."
+                 for cli, name, ceiling in (("codex", "Codex", max_codex_calls),
+                                            ("claude", "Claude", max_claude_calls)) if cli in clis]
+        if notes:
+            payload["admission"]["subscription_note"] = " ".join(notes)
     text = _redact(json.dumps(payload), secrets)
     if ledger_path:
         Path(ledger_path).write_text(text, encoding="utf-8")

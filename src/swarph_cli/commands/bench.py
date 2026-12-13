@@ -202,6 +202,8 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="hard run-wide ceiling on wire attempts and subscription CLI launches")
     r.add_argument("--max-codex-calls", type=int, default=56,
                    help="Codex launches across subscription arms (default 56; no token ceiling)")
+    r.add_argument("--max-claude-calls", type=int, default=56,
+                   help="claude -p launches across subscription arms (default 56; no token ceiling)")
     r.add_argument("--allow-egress", action="append", default=[], help="provider allowed off-box")
     r.add_argument("--allow-unpriced", action="append", default=[],
                    help="legacy flag; cannot bypass hard limits")
@@ -296,6 +298,7 @@ def _cmd_run(args) -> int:
             runnable, pack, backends, max_usd=args.max_usd,
             max_usd_per_arm=args.max_usd_per_arm, max_tokens=args.max_tokens,
             max_calls=args.max_calls, max_codex_calls=args.max_codex_calls,
+            max_claude_calls=args.max_claude_calls,
             allow_egress=allow_egress, ledger_path=args.ledger)
     except (OSError, ValueError) as exc:
         print(f"swarph bench run: {_s(exc)}", file=sys.stderr)

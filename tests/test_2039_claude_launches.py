@@ -1,0 +1,107 @@
+"""Card #2039 part 1: a claude :subscription arm is bounded by its launch count.
+
+Before this change a hard limit skipped every claude arm, and an uncapped claude arm
+retried a usage limit twice with 60 s and 300 s sleeps.
+"""
+import json
+import subprocess
+
+import pytest
+
+from swarph_cli.bench.backends import SubscriptionBackend
+from swarph_cli.bench.claude_cli import call as call_claude
+from swarph_cli.bench.runner import ModelSpec, preflight, run_pack
+from swarph_cli.commands.bench import _build_parser
+
+_OK = [{"type": "system", "subtype": "init", "apiKeySource": "none"},
+       {"type": "result", "result": "{\"answer\": \"YES\"}", "is_error": False,
+        "usage": {"input_tokens": 10, "output_tokens": 1}}]
+_LIMIT = [{"type": "system", "subtype": "init", "apiKeySource": "none"},
+          {"type": "result", "result": "Claude usage limit reached", "is_error": True,
+           "subtype": "success", "usage": {}}]
+
+
+def _pack(n):
+    return {"theme": "launches", "system": "Return YES", "tasks": [
+        {"id": f"item-{i}", "type": "categorical", "expected": "YES", "prompt": f"q{i}"}
+        for i in range(n)]}
+
+
+def _claude(launches, stream=_OK):
+    def runner(argv, **kwargs):
+        launches.append(argv)
+        out = "\n".join(json.dumps(e) for e in stream)
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+    return SubscriptionBackend(call_fn=lambda mid, prompt, system: call_claude(
+        mid, prompt, system, runner=runner))
+
+
+def _no_sleep(seconds):
+    raise AssertionError(f"a subscription arm slept {seconds}s for a bench retry")
+
+
+def test_a_capped_run_runs_the_claude_arm_until_its_launch_ceiling():
+    launches = []
+    result = run_pack([ModelSpec("claude-haiku-5-5", "subscription")], _pack(3),
+                      {"subscription": _claude(launches)}, max_usd=1, max_claude_calls=2,
+                      sleeper=_no_sleep)
+    rows = result["detail"]["claude-haiku-5-5"]
+    assert len(launches) == 2
+    assert launches[0][:2] == ["claude", "-p"] and "--max-turns" in launches[0]
+    assert [r["not_run"] for r in rows] == [None, None, "call_cap"]
+    assert [r["distance"] for r in rows[:2]] == [0.0, 0.0]
+    assert result["partial"] == "call_cap"
+    assert "Claude: subscription, not metered" in result["admission"]["subscription_note"]
+
+
+def test_preflight_keeps_a_claude_arm_under_a_hard_limit():
+    specs = [ModelSpec("claude-haiku-5-5", "subscription")]
+    runnable, warnings = preflight(specs, {"subscription": _claude([])}, pack=_pack(1), max_usd=1)
+    assert runnable == specs
+    assert warnings == []
+
+
+def test_the_ledger_counts_claude_and_codex_launches_separately():
+    claude, codex = [], []
+    specs = [ModelSpec("claude-haiku-5-5", "subscription"), ModelSpec("claude-opus-5-5", "subscription"),
+             ModelSpec("codex-model", "codex")]
+    backends = {"subscription": _claude(claude),
+                "codex": SubscriptionBackend(call_fn=lambda *a: codex.append(a) or "YES")}
+    result = run_pack(specs, _pack(2), backends, max_calls=10, sleeper=_no_sleep)
+    admission = result["admission"]
+    assert len(claude) == 4 and len(codex) == 2
+    assert admission["subscription_attempts_by_cli"] == {"claude": 4, "codex": 2}
+    assert admission["subscription_attempts"] == 6
+    assert [e["kind"] for e in admission["ledger"]] == ["subscription"] * 6
+    assert admission["accounted_usd"] == 0.0
+
+
+def test_an_uncapped_claude_arm_launches_once_per_task_and_never_retries():
+    launches = []
+    result = run_pack([ModelSpec("claude-haiku-5-5", "subscription")], _pack(3),
+                      {"subscription": _claude(launches, _LIMIT)}, sleeper=_no_sleep)
+    assert len(launches) == 1
+    assert [r["not_run"] for r in result["detail"]["claude-haiku-5-5"]] == ["rate_limit"] * 3
+    assert result["admission"]["subscription_attempts_by_cli"] == {"codex": 0, "claude": 1}
+
+
+def test_the_claude_ceiling_applies_without_hard_limits():
+    launches = []
+    result = run_pack([ModelSpec("claude-haiku-5-5", "subscription")], _pack(3),
+                      {"subscription": _claude(launches)}, max_claude_calls=1, sleeper=_no_sleep)
+    assert len(launches) == 1
+    assert result["detail"]["claude-haiku-5-5"][-1]["not_run"] == "call_cap"
+
+
+@pytest.mark.parametrize("bad", [0, None, 1.5])
+def test_the_claude_ceiling_must_be_a_positive_integer(bad):
+    with pytest.raises(ValueError, match="max_claude_calls|Claude call ceiling"):
+        run_pack([], _pack(1), {}, max_claude_calls=bad)
+
+
+def test_bench_run_takes_max_claude_calls():
+    parser = _build_parser()
+    assert parser.parse_args(["run", "--models", "m:subscription", "--pack", "p"]).max_claude_calls == 56
+    args = parser.parse_args(["run", "--models", "m:subscription", "--pack", "p", "--max-claude-calls", "3"])
+    assert args.max_claude_calls == 3 and args.max_codex_calls == 56
