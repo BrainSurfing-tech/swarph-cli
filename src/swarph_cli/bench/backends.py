@@ -838,14 +838,14 @@ class HttpBackend:
                     # A 400 (e.g. a workspace that disallows global routing)
                     # would repeat on every later task: stop the arm.
                     stop_arm=anthropic and status == 400)
+            if anthropic:
+                return _anthropic_2xx(raw, secrets, round(time.perf_counter() - t0, 6))
             payload = (json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_invalid_json)
                        if native else json.loads(raw.decode() or "{}"))
             if not isinstance(payload, dict):
                 raise ValueError("response is not an object")
             if deepseek:
                 return _deepseek_result(payload, secrets, round(time.perf_counter() - t0, 6))
-            if anthropic:
-                return _anthropic_result(payload, secrets, round(time.perf_counter() - t0, 6))
             if self.KIND == "typed":
                 label, p_true = _typed_value(payload, body, self.noul_threshold)
                 rendered = {"answer": label}
@@ -950,37 +950,68 @@ def _llm_cost_prices(model: str) -> Optional[tuple[Decimal, Decimal]]:
 _ANTHROPIC_CACHE_FIELDS = ("cache_creation_input_tokens", "cache_read_input_tokens")
 
 
+def _billing_refusal(latency: float, reason: str) -> BackendResult:
+    """A 2xx the reservation cannot be settled against.
+
+    ``billing:`` is the runner's abort path: the attempt keeps its whole
+    reservation (usage is not verified) and no later task is dispatched.
+    The reason never carries response content.
+    """
+    return BackendResult("", 0, 0, 0, latency, True, error=f"billing:{reason}")
+
+
+def _anthropic_2xx(raw, secrets, latency: float) -> BackendResult:
+    """Every Anthropic 2xx goes through here; nothing in it falls through to
+    a generic task error before routing and usage are verified."""
+    try:
+        payload = json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_invalid_json)
+    except Exception:
+        return _billing_refusal(latency, "unreadable_response (2xx body is not JSON)")
+    if not isinstance(payload, dict):
+        return _billing_refusal(latency, "unreadable_response (2xx body is not an object)")
+    try:
+        return _anthropic_result(payload, secrets, latency)
+    except Exception:
+        # _anthropic_result handles every shape it knows. Anything else is
+        # an unverified 2xx: refuse it rather than let the next task go.
+        return _billing_refusal(latency, "unreadable_response (2xx could not be settled)")
+
+
 def _anthropic_result(payload: dict, secrets, latency: float) -> BackendResult:
-    content = payload.get("content")
-    if not isinstance(content, list) or not all(isinstance(b, dict) for b in content):
-        raise ValueError("expected a list of provider content blocks")
-    texts = [b.get("text") for b in content if b.get("type") == "text"]
-    if not all(isinstance(t, str) for t in texts):
-        raise ValueError("non-text provider text block")
-    text = _redact("".join(texts), secrets)
+    """Settle a parsed 2xx: routing, then usage, then cache, ONLY THEN content.
+
+    Content is read last so a malformed answer cannot hide an unpriced
+    routing or an unreadable usage block.
+    """
     usage = payload.get("usage")
-    if not isinstance(usage, dict):
-        usage = {}
+    if not isinstance(usage, dict) or usage.get("inference_geo") != ANTHROPIC_INFERENCE_GEO:
+        # No usage object, or routing missing, null, "us" or anything else:
+        # the routing the reservation priced is not proven.
+        return _billing_refusal(latency, "inference_geo (only global routing is priced)")
+    tin, generated = usage.get("input_tokens"), usage.get("output_tokens")
+    # output_tokens already includes thinking; this API reports no split.
+    if not (all(type(n) is int and n >= 0 for n in (tin, generated)) and tin > 0):
+        return _billing_refusal(latency, "unreadable_usage (input/output tokens)")
     cache = [usage.get(field) for field in _ANTHROPIC_CACHE_FIELDS]
     if any(value is not None and (type(value) is not int or value != 0) for value in cache):
         # No cache_control is sent, so the reservation priced no cache tier.
-        # Refused: the attempt keeps its whole reservation and the run stops.
-        return BackendResult("", 0, 0, 0, latency, True,
-                             error="billing:cache_tokens (no cache tier is priced)")
-    if usage.get("inference_geo") != ANTHROPIC_INFERENCE_GEO:
-        # Missing, null, "us" or anything else: the routing the reservation
-        # priced is not proven. Refused like the cache tokens above.
-        return BackendResult("", 0, 0, 0, latency, True,
-                             error="billing:inference_geo (only global routing is priced)")
-    tin, generated = usage.get("input_tokens"), usage.get("output_tokens")
-    # output_tokens already includes thinking; this API reports no split.
-    verified = (all(type(n) is int and n >= 0 for n in (tin, generated)) and tin > 0
-                and (generated > 0 or not text))
-    if not verified:
-        tin = generated = 0
-    return BackendResult(text, tin, 0, generated, latency, not verified,
+        return _billing_refusal(latency, "cache_tokens (no cache tier is priced)")
+    # Routing and usage are verified: the attempt is priced. A content shape
+    # problem from here on is a task error, not a billing one, and carries
+    # no content.
+    content = payload.get("content")
+    if (not isinstance(content, list) or not all(isinstance(b, dict) for b in content)
+            or not all(isinstance(b.get("text"), str)
+                       for b in content if b.get("type") == "text")):
+        return BackendResult("", tin, 0, generated, latency, False,
+                             error="semantic response content is malformed",
+                             usage_verified=True)
+    text = _redact("".join(b["text"] for b in content if b.get("type") == "text"), secrets)
+    if text and generated == 0:
+        return _billing_refusal(latency, "unreadable_usage (text with zero output tokens)")
+    return BackendResult(text, tin, 0, generated, latency, False,
                          error=None if text else "semantic response has no content",
-                         usage_verified=verified)
+                         usage_verified=True)
 
 
 # The Decisions endpoint documents one model. ``provider:openai`` puts the

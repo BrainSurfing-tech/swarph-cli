@@ -682,3 +682,110 @@ def test_other_non_2xx_fail_the_task_and_the_arm_goes_on(status, reason):
     output = _run(_arm(double), "first", "second", max_usd=1)
     assert len(double.calls) == 2
     assert [r["error"] for r in output["detail"]["opus"]] == [f"HTTP {status} {reason}", None]
+
+
+# --- 2xx settlement order: routing and usage before content (plan-review #9175) ----
+
+def _raw(payload):
+    return 200, "OK", json.dumps(payload).encode()
+
+
+MALFORMED_CONTENT = [
+    "not-a-list",
+    [{"type": "text", "text": 7}],
+    ["not-a-block"],
+    {"type": "text", "text": CANARY},
+]
+
+
+def _assert_one_dispatch_full_reserve_aborted(double, output, prefix):
+    assert len(double.calls) == 1, "a second task was dispatched"
+    rows = output["detail"]["opus"]
+    assert rows[0]["error"].startswith(prefix), rows[0]["error"]
+    assert [r["not_run"] for r in rows] == ["aborted", "aborted", "aborted"]
+    assert output["aborted"] is True
+    (entry,) = output["admission"]["ledger"]
+    assert not entry["usage_verified"]
+    assert entry["accounted_usd"] == entry["reserved_usd"] == pytest.approx(
+        _usd(_bound("first"), 600))
+    assert CANARY not in json.dumps(output)
+
+
+@pytest.mark.parametrize("content", MALFORMED_CONTENT)
+@pytest.mark.parametrize("geo", ["us", _NO_GEO])
+def test_malformed_content_with_unpriced_or_missing_geo_is_a_billing_abort(content, geo):
+    usage = {"input_tokens": 9, "output_tokens": 3}
+    if geo is not _NO_GEO:
+        usage["inference_geo"] = geo
+    double = Double(_raw({"content": content, "usage": usage}),
+                    _ok({"input_tokens": 9, "output_tokens": 3}))
+    output = _run(_arm(double), "first", "second", "third", max_usd=1)
+    _assert_one_dispatch_full_reserve_aborted(double, output, "billing:inference_geo")
+
+
+@pytest.mark.parametrize("raw", [b"not json", b"[1, 2]", b"", b"null", b'"text"',
+                                 b'{"usage": {"inference_geo": "global"}, "usage": {}}',
+                                 b'{"usage": NaN}', b"\xff\xfe"])
+def test_unreadable_2xx_body_is_a_billing_abort(raw):
+    double = Double((200, "OK", raw), _ok({"input_tokens": 9, "output_tokens": 3}))
+    output = _run(_arm(double), "first", "second", "third", max_usd=1)
+    _assert_one_dispatch_full_reserve_aborted(double, output, "billing:unreadable_response")
+
+
+@pytest.mark.parametrize("usage", [None, [], "global", 7, [{"inference_geo": "global"}]])
+def test_usage_that_is_not_an_object_is_a_billing_abort(usage):
+    double = Double(_raw({"content": [{"type": "text", "text": "YES"}], "usage": usage}),
+                    _ok({"input_tokens": 9, "output_tokens": 3}))
+    output = _run(_arm(double), "first", "second", "third", max_usd=1)
+    _assert_one_dispatch_full_reserve_aborted(double, output, "billing:inference_geo")
+
+
+@pytest.mark.parametrize("tokens", [
+    {"output_tokens": 3},
+    {"input_tokens": "9", "output_tokens": 3},
+    {"input_tokens": True, "output_tokens": 3},
+    {"input_tokens": 0, "output_tokens": 3},
+    {"input_tokens": 9, "output_tokens": -1},
+    {"input_tokens": 9, "output_tokens": 0},   # text with zero output tokens
+])
+def test_unreadable_usage_after_global_is_a_billing_abort(tokens):
+    double = Double(_ok(tokens), _ok({"input_tokens": 9, "output_tokens": 3}))
+    output = _run(_arm(double), "first", "second", "third", max_usd=1)
+    _assert_one_dispatch_full_reserve_aborted(double, output, "billing:unreadable_usage")
+
+
+def test_handler_exception_before_verification_is_a_billing_abort(monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError(f"unexpected handler failure {CANARY}")
+
+    monkeypatch.setattr(bk, "_anthropic_result", boom)
+    double = Double(_ok({"input_tokens": 9, "output_tokens": 3}),
+                    _ok({"input_tokens": 9, "output_tokens": 3}))
+    output = _run(_arm(double), "first", "second", "third", max_usd=1)
+    _assert_one_dispatch_full_reserve_aborted(double, output, "billing:unreadable_response")
+
+
+@pytest.mark.parametrize("content", MALFORMED_CONTENT)
+def test_control_malformed_content_with_verified_global_is_a_task_error(content):
+    """gpt-lc's control: routing and usage are proven, so the attempt is
+    priced at its measured usage, the task fails, and the run goes on."""
+    double = Double(_raw({"content": content, "usage": {
+                        "input_tokens": 9, "output_tokens": 3, "inference_geo": "global"}}),
+                    _ok({"input_tokens": 9, "output_tokens": 3}))
+    output = _run(_arm(double), "first", "second", max_usd=1)
+    assert len(double.calls) == 2
+    assert not output["aborted"]
+    rows = output["detail"]["opus"]
+    assert rows[0]["error"] == "semantic response content is malformed"
+    assert rows[1]["error"] is None
+    first = output["admission"]["ledger"][0]
+    assert first["usage_verified"]
+    assert first["accounted_usd"] == pytest.approx(_usd(9, 3))
+    assert CANARY not in json.dumps(output)
+
+
+def test_geo_is_checked_before_content_even_when_content_is_fine():
+    double = Double(_ok({"input_tokens": 9, "output_tokens": 3}, geo="us"),
+                    _ok({"input_tokens": 9, "output_tokens": 3}))
+    output = _run(_arm(double), "first", "second", "third", max_usd=1)
+    _assert_one_dispatch_full_reserve_aborted(double, output, "billing:inference_geo")
