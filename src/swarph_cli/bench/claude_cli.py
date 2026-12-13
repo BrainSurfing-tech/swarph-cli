@@ -6,6 +6,8 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Optional
 
@@ -15,6 +17,14 @@ from typing import Optional
 _STRIP_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_USE_", "SWARPH_CHANNEL")
 _STATUS_ARGV = ["claude", "auth", "status", "--json"]
 _LABEL = re.compile(r"[A-Za-z_.]{1,32}")
+# Plans seen on a working subscription launch; any other value is refused until observed.
+_PLANS = frozenset({"max"})
+# Managed settings apply whatever --setting-sources says, and can route the CLI through a
+# gateway or custom endpoint that `auth status` does not report (plan-review #9148). Only keys
+# seen to carry no routing are allowed (lab-ovh /etc/claude-code, 2026-12-13); any other refuses.
+_MANAGED_DIRS = {"linux": "/etc/claude-code", "darwin": "/Library/Application Support/ClaudeCode",
+                 "win32": r"C:\Program Files\ClaudeCode"}
+_MANAGED_SAFE_KEYS = frozenset({"channelsEnabled", "allowedChannelPlugins"})
 _RATE = ("usage limit", "rate limit", "429", "overloaded")
 
 
@@ -42,6 +52,29 @@ def clean_env(env: dict) -> dict:
     return {k: v for k, v in env.items() if not k.startswith(_STRIP_PREFIXES)}
 
 
+def _managed_root() -> Optional[Path]:
+    root = _MANAGED_DIRS.get(sys.platform)
+    return Path(root) if root else None
+
+
+def managed_settings_refusal(root: Optional[Path]) -> Optional[str]:
+    """None when the file-based managed settings set only keys known to carry no routing.
+    MDM profiles and server-managed settings are not files here and are not checked."""
+    if root is None:
+        return "managed_settings_unknown_platform"
+    files = [root / "managed-settings.json", *sorted((root / "managed-settings.d").glob("*.json"))]
+    for f in files:
+        if not f.exists():
+            continue
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return "managed_settings"
+        if not isinstance(data, dict) or set(data) - _MANAGED_SAFE_KEYS:
+            return "managed_settings"
+    return None
+
+
 def subscription_route(env: dict, *, status_runner=subprocess.run, timeout: int = 30) -> Optional[str]:
     """None only when `claude auth status` reports a stored claude.ai subscription login on the
     first-party API, checked BEFORE the model launch (#2039 plan-review #9140). Anything else,
@@ -52,10 +85,10 @@ def subscription_route(env: dict, *, status_runner=subprocess.run, timeout: int 
         d = json.loads(p.stdout or "")
     except Exception:
         return "unknown"
-    if not isinstance(d, dict):
+    if getattr(p, "returncode", None) != 0 or not isinstance(d, dict):
         return "unknown"
     if (d.get("loggedIn") is True and d.get("authMethod") == "claude.ai"
-            and d.get("apiProvider") == "firstParty" and d.get("subscriptionType")):
+            and d.get("apiProvider") == "firstParty" and d.get("subscriptionType") in _PLANS):
         return None
     parts = [str(d.get(k)) for k in ("authMethod", "apiProvider")]
     return "/".join(parts) if all(_LABEL.fullmatch(x) for x in parts) else "unknown"
@@ -93,7 +126,7 @@ def call(model_id: str, prompt: str, system: str, *, runner=subprocess.run,
          status_runner=subprocess.run, timeout: int = 300) -> CliResult:
     import os
     env = clean_env(dict(os.environ))
-    refused = subscription_route(env, status_runner=status_runner)
+    refused = managed_settings_refusal(_managed_root()) or subscription_route(env, status_runner=status_runner)
     if refused:
         return CliResult("", 0, 0, None, None, error=f"billing:{refused}")
     p = runner(build_argv(model_id, system), input=prompt, capture_output=True, text=True,

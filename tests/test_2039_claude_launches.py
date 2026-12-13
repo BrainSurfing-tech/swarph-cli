@@ -21,6 +21,13 @@ _LIMIT = [{"type": "system", "subtype": "init", "apiKeySource": "none"},
            "subtype": "success", "usage": {}}]
 
 
+@pytest.fixture(autouse=True)
+def _no_managed_settings(tmp_path, monkeypatch):
+    # The real managed-settings directory differs per box; tests pin an empty one.
+    import swarph_cli.bench.claude_cli as C
+    monkeypatch.setattr(C, "_managed_root", lambda: tmp_path / "managed")
+
+
 def _pack(n):
     return {"theme": "launches", "system": "Return YES", "tasks": [
         {"id": f"item-{i}", "type": "categorical", "expected": "YES", "prompt": f"q{i}"}
@@ -203,3 +210,57 @@ def test_the_child_env_drops_routing_names_the_status_check_cannot_see(monkeypat
     assert len(seen) == 2
     for env in seen:
         assert not [k for k in env if k.startswith(("ANTHROPIC_", "CLAUDE_CODE_USE_"))]
+
+
+@pytest.mark.parametrize("plan", ["pro", "team", "enterprise", True, ""])
+def test_a_plan_not_yet_observed_on_a_subscription_launch_is_refused(plan):
+    launches = []
+    result = call_claude("claude-haiku-5-5", "q", "s", runner=lambda *a, **k: launches.append(a),
+                         status_runner=_status({**_SUBSCRIBED, "subscriptionType": plan}))
+    assert launches == [] and result.error == "billing:claude.ai/firstParty"
+
+
+def test_a_failed_status_process_is_refused_even_with_subscription_json():
+    def status_runner(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 1, stdout=json.dumps(_SUBSCRIBED), stderr="")
+
+    launches = []
+    result = call_claude("claude-haiku-5-5", "q", "s", runner=lambda *a, **k: launches.append(a),
+                         status_runner=status_runner)
+    assert launches == [] and result.error == "billing:unknown"
+
+
+def _managed(tmp_path, name, payload):
+    path = tmp_path / "managed" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(payload if isinstance(payload, str) else json.dumps(payload))
+
+
+@pytest.mark.parametrize("name, payload", [
+    ("managed-settings.json", {"channelsEnabled": True, "env": {"CLAUDE_CODE_USE_GATEWAY": "1"}}),
+    ("managed-settings.json", {"apiKeyHelper": "/usr/local/bin/key"}),
+    ("managed-settings.d/10-gateway.json", {"env": {"ANTHROPIC_BASE_URL": "https://gateway.invalid"}}),
+    ("managed-settings.json", "not json"),
+    ("managed-settings.json", ["channelsEnabled"]),
+])
+def test_managed_settings_beyond_the_known_safe_keys_refuse_before_any_probe(tmp_path, name, payload):
+    _managed(tmp_path, name, payload)
+    probes, launches = [], []
+    result = call_claude("claude-haiku-5-5", "q", "s", runner=lambda *a, **k: launches.append(a),
+                         status_runner=lambda *a, **k: probes.append(a))
+    assert probes == [] and launches == []
+    assert result.error == "billing:managed_settings"
+
+
+def test_managed_settings_with_only_channel_keys_still_launch(tmp_path):
+    _managed(tmp_path, "managed-settings.json", {"channelsEnabled": True, "allowedChannelPlugins": ["x"]})
+    launches = []
+    run_pack([ModelSpec("claude-haiku-5-5", "subscription")], _pack(1),
+             {"subscription": _claude(launches)}, max_usd=1, sleeper=_no_sleep)
+    assert len(launches) == 1
+
+
+def test_an_unknown_platform_refuses():
+    import swarph_cli.bench.claude_cli as C
+    assert "plan9" not in C._MANAGED_DIRS
+    assert C.managed_settings_refusal(None) == "managed_settings_unknown_platform"

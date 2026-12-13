@@ -60,7 +60,8 @@ def test_rate_limit_is_retryable_not_abstain():
     assert r.error == "rate_limit"
 
 
-def test_call_passes_prompt_on_stdin():
+def test_call_passes_prompt_on_stdin(tmp_path, monkeypatch):
+    monkeypatch.setattr(C, "_managed_root", lambda: tmp_path)  # this box's real managed settings vary
     seen = {}
 
     def runner(argv, input, capture_output, text, env, timeout):

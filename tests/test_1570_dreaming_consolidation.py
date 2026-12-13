@@ -47,6 +47,8 @@ else:
         path.chmod(0o755)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PATH", str(binary) + os.pathsep + os.environ["PATH"])
+    from swarph_cli.bench import claude_cli
+    monkeypatch.setattr(claude_cli, "_managed_root", lambda: tmp_path / "managed")  # #2039; real dir varies per box
     return {"home": home, "corpus": corpus, "state": state, "out": out,
             "reply": reply, "log": log}
 
