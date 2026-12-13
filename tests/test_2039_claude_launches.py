@@ -27,14 +27,25 @@ def _pack(n):
         for i in range(n)]}
 
 
-def _claude(launches, stream=_OK):
+_SUBSCRIBED = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+               "subscriptionType": "max", "email": "cell@example.invalid", "orgId": "org-fixture"}
+
+
+def _status(payload):
+    def status_runner(argv, **kwargs):
+        assert argv == ["claude", "auth", "status", "--json"]
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+    return status_runner
+
+
+def _claude(launches, stream=_OK, status=_SUBSCRIBED):
     def runner(argv, **kwargs):
         launches.append(argv)
         out = "\n".join(json.dumps(e) for e in stream)
         return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
 
     return SubscriptionBackend(call_fn=lambda mid, prompt, system: call_claude(
-        mid, prompt, system, runner=runner))
+        mid, prompt, system, runner=runner, status_runner=_status(status)))
 
 
 def _no_sleep(seconds):
@@ -129,3 +140,66 @@ def test_a_metered_init_without_a_result_stops_every_arm_after_one_launch():
     assert result["detail"]["claude-haiku-5-5"][0]["error"] == "billing:ANTHROPIC_API_KEY"
     rest = result["detail"]["claude-haiku-5-5"][1:] + result["detail"]["claude-opus-5-5"]
     assert [r["not_run"] for r in rest] == ["aborted"] * 5
+
+
+@pytest.mark.parametrize("status, label", [
+    ({**_SUBSCRIBED, "authMethod": "api_key", "subscriptionType": None}, "api_key/firstParty"),
+    ({**_SUBSCRIBED, "authMethod": "oauth_token", "subscriptionType": None}, "oauth_token/firstParty"),
+    ({**_SUBSCRIBED, "authMethod": "third_party", "apiProvider": "bedrock", "subscriptionType": None},
+     "third_party/bedrock"),
+    ({**_SUBSCRIBED, "loggedIn": False}, "claude.ai/firstParty"),
+    ({**_SUBSCRIBED, "subscriptionType": None}, "claude.ai/firstParty"),
+    ({**_SUBSCRIBED, "authMethod": "cell@example.invalid"}, "unknown"),
+    ([], "unknown"),
+])
+def test_a_route_other_than_a_claude_ai_subscription_is_refused_before_launch(status, label):
+    launches = []
+    result = call_claude("claude-haiku-5-5", "q", "s", runner=lambda *a, **k: launches.append(a),
+                         status_runner=_status(status))
+    assert launches == []
+    assert result.error == f"billing:{label}"
+    assert "example.invalid" not in result.error and "org-fixture" not in result.error
+
+
+@pytest.mark.parametrize("failure", [subprocess.TimeoutExpired(["claude"], 30), FileNotFoundError("claude"),
+                                     "not json"])
+def test_an_unreadable_status_is_refused_before_launch(failure):
+    def status_runner(argv, **kwargs):
+        if isinstance(failure, str):
+            return subprocess.CompletedProcess(argv, 0, stdout=failure, stderr="")
+        raise failure
+
+    launches = []
+    result = call_claude("claude-haiku-5-5", "q", "s", runner=lambda *a, **k: launches.append(a),
+                         status_runner=status_runner)
+    assert launches == [] and result.error == "billing:unknown"
+
+
+def test_a_refused_route_makes_no_model_launch_and_stops_every_arm():
+    launches = []
+    specs = [ModelSpec("claude-haiku-5-5", "subscription"), ModelSpec("claude-opus-5-5", "subscription")]
+    api_key = {**_SUBSCRIBED, "authMethod": "api_key", "subscriptionType": None}
+    result = run_pack(specs, _pack(3), {"subscription": _claude(launches, status=api_key)},
+                      max_usd=0, max_calls=5, sleeper=_no_sleep)
+    assert launches == []
+    assert result["aborted"] is True
+    assert result["detail"]["claude-haiku-5-5"][0]["error"] == "billing:api_key/firstParty"
+
+
+def test_the_child_env_drops_routing_names_the_status_check_cannot_see(monkeypatch):
+    for name in ("ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_GATEWAY", "CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_API_KEY"):
+        monkeypatch.setenv(name, "1")
+    seen = []
+
+    def status_runner(argv, **kwargs):
+        seen.append(kwargs["env"])
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(_SUBSCRIBED), stderr="")
+
+    def runner(argv, **kwargs):
+        seen.append(kwargs["env"])
+        return subprocess.CompletedProcess(argv, 0, stdout="\n".join(json.dumps(e) for e in _OK), stderr="")
+
+    assert call_claude("claude-haiku-5-5", "q", "s", runner=runner, status_runner=status_runner).error is None
+    assert len(seen) == 2
+    for env in seen:
+        assert not [k for k in env if k.startswith(("ANTHROPIC_", "CLAUDE_CODE_USE_"))]

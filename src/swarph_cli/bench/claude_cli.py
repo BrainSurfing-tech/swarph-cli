@@ -4,11 +4,17 @@ isolated, billing-guarded. Measured 2026-09-29: without the isolation flags one 
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from dataclasses import dataclass
 from typing import Optional
 
-_STRIP_EXACT = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+# Every ANTHROPIC_* and CLAUDE_CODE_USE_* name: keys, tokens, base URLs and provider switches.
+# Measured 2026-12-13 on 2.1.332: `auth status` reports ANTHROPIC_BASE_URL and
+# CLAUDE_CODE_USE_GATEWAY as a claude.ai login, so the pre-launch check cannot see them.
+_STRIP_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_USE_", "SWARPH_CHANNEL")
+_STATUS_ARGV = ["claude", "auth", "status", "--json"]
+_LABEL = re.compile(r"[A-Za-z_.]{1,32}")
 _RATE = ("usage limit", "rate limit", "429", "overloaded")
 
 
@@ -32,11 +38,27 @@ def build_argv(model_id: str, system: str) -> list:
 
 
 def clean_env(env: dict) -> dict:
-    """Drop billing keys and every SWARPH_CHANNEL* name, including ones not listed yet."""
-    return {
-        k: v for k, v in env.items()
-        if k not in _STRIP_EXACT and not k.startswith("SWARPH_CHANNEL")
-    }
+    """Drop every ANTHROPIC_*, CLAUDE_CODE_USE_* and SWARPH_CHANNEL* name, including ones not listed yet."""
+    return {k: v for k, v in env.items() if not k.startswith(_STRIP_PREFIXES)}
+
+
+def subscription_route(env: dict, *, status_runner=subprocess.run, timeout: int = 30) -> Optional[str]:
+    """None only when `claude auth status` reports a stored claude.ai subscription login on the
+    first-party API, checked BEFORE the model launch (#2039 plan-review #9140). Anything else,
+    including a timeout or non-JSON, is the refusal label. The label is the method and provider
+    names only: the status JSON also carries the account's email and org id."""
+    try:
+        p = status_runner(_STATUS_ARGV, capture_output=True, text=True, env=env, timeout=timeout)
+        d = json.loads(p.stdout or "")
+    except Exception:
+        return "unknown"
+    if not isinstance(d, dict):
+        return "unknown"
+    if (d.get("loggedIn") is True and d.get("authMethod") == "claude.ai"
+            and d.get("apiProvider") == "firstParty" and d.get("subscriptionType")):
+        return None
+    parts = [str(d.get(k)) for k in ("authMethod", "apiProvider")]
+    return "/".join(parts) if all(_LABEL.fullmatch(x) for x in parts) else "unknown"
 
 
 def parse_stream(lines) -> CliResult:
@@ -67,8 +89,13 @@ def parse_stream(lines) -> CliResult:
     return out
 
 
-def call(model_id: str, prompt: str, system: str, *, runner=subprocess.run, timeout: int = 300) -> CliResult:
+def call(model_id: str, prompt: str, system: str, *, runner=subprocess.run,
+         status_runner=subprocess.run, timeout: int = 300) -> CliResult:
     import os
+    env = clean_env(dict(os.environ))
+    refused = subscription_route(env, status_runner=status_runner)
+    if refused:
+        return CliResult("", 0, 0, None, None, error=f"billing:{refused}")
     p = runner(build_argv(model_id, system), input=prompt, capture_output=True, text=True,
-               env=clean_env(dict(os.environ)), timeout=timeout)
+               env=env, timeout=timeout)
     return parse_stream((p.stdout or "").splitlines())

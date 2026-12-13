@@ -27,6 +27,9 @@ def dream(tmp_path, monkeypatch):
     reply.write_text("[]")
     fake = f"""#!{sys.executable}
 import json, os, pathlib, sys
+if sys.argv[1:3] == ['auth', 'status']:  # #2039: the pre-launch subscription check
+    print(json.dumps({{'loggedIn':True,'authMethod':'claude.ai','apiProvider':'firstParty','subscriptionType':'max'}}))
+    sys.exit(0)
 prompt = sys.stdin.read()
 with open({str(log)!r}, 'a') as f:
     f.write(json.dumps({{'argv':sys.argv, 'env':{{k:'present' for k in os.environ}}, 'prompt':prompt, 'cwd':os.getcwd()}})+'\\n')
@@ -312,6 +315,14 @@ def test_claude_billing_source_refusal_produces_no_edit_list(dream):
     binary = dream["log"].parent / "bin/claude"
     binary.write_text(binary.read_text().replace("'apiKeySource':'none'", "'apiKeySource':'env'"))
     assert propose(dream) == 2
+    assert not (dream["out"] / "edits.json").exists()
+
+
+def test_claude_api_key_route_is_refused_before_any_model_launch(dream):
+    binary = dream["log"].parent / "bin/claude"
+    binary.write_text(binary.read_text().replace("'authMethod':'claude.ai'", "'authMethod':'api_key'"))
+    assert propose(dream) == 2
+    assert not dream["log"].exists()  # the model launch never ran
     assert not (dream["out"] / "edits.json").exists()
 
 

@@ -67,7 +67,11 @@ def test_call_passes_prompt_on_stdin():
         seen.update(argv=argv, input=input, env=env)
         return types.SimpleNamespace(returncode=0, stdout="\n".join(lines()), stderr="")
 
-    C.call("claude-sonnet-5-5", "PROMPT TEXT", "SYS", runner=runner)
+    def status_runner(argv, **kwargs):
+        return types.SimpleNamespace(returncode=0, stdout=json.dumps(
+            {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max"}))
+
+    C.call("claude-sonnet-5-5", "PROMPT TEXT", "SYS", runner=runner, status_runner=status_runner)
     assert seen["input"] == "PROMPT TEXT" and "PROMPT TEXT" not in seen["argv"]
     assert "ANTHROPIC_API_KEY" not in seen["env"]
 
