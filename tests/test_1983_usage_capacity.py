@@ -150,7 +150,10 @@ def test_bad_history_counted_without_echo_rewrite_or_invented_coverage(tmp_path,
            if localized else b"private-marker\xff")
     history.write_bytes(valid + bad)
     assert reading(tmp_path, 10, "2026-01-01T01:01:00Z", "2026-01-01T05:00:00Z") == 0
-    assert history.read_bytes().startswith(valid + bad + b"\n{")
+    updated = history.read_bytes()
+    original = valid + bad
+    assert updated.startswith(original)
+    assert updated[len(original):].startswith((b"\n{", b"\r\n{"))
     recorded = capsys.readouterr()
     assert "skipped 1 malformed" in recorded.err and "private-marker" not in recorded.err + recorded.out
     assert run_usage(["capacity", "--pool", "OpenAI", "--state-root", str(tmp_path),

@@ -136,7 +136,8 @@ def test_redact_text_forced_ignores_env_and_context_optout_and_preserves_receipt
         _OPT_OUT_CTX.reset(ctx_tok)
 
 
-def test_run_memory_sync_redacts_task_and_checkpoints_even_with_optout(tmp_path, monkeypatch):
+@pytest.mark.parametrize("eol", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_run_memory_sync_redacts_task_and_checkpoints_even_with_optout(tmp_path, monkeypatch, eol):
     ghp = _ghp_token()
     dsn = _dsn_cred()
     monkeypatch.setenv("SWARPH_REDACT_OPTOUT", "1")
@@ -144,8 +145,8 @@ def test_run_memory_sync_redacts_task_and_checkpoints_even_with_optout(tmp_path,
     cell_cwd = tmp_path / "cwd"
     cell_cwd.mkdir()
     (cell_cwd / "AGENTS.md").write_text("# Guard\n", encoding="utf-8")
-    (cell_cwd / "CURRENT_TASK.md").write_text(f"Task {ghp}\nHEAD=abc1234\n", encoding="utf-8")
-    (cell_cwd / "checkpoints.md").write_text(f"cp {dsn}\nPASS=42\n", encoding="utf-8")
+    (cell_cwd / "CURRENT_TASK.md").write_bytes(f"Task {ghp}{eol}HEAD=abc1234{eol}".encode("utf-8"))
+    (cell_cwd / "checkpoints.md").write_bytes(f"cp {dsn}{eol}PASS=42{eol}".encode("utf-8"))
     arch_name = "checkpoints.archive-20261201T010203Z-00.md"
     (cell_cwd / arch_name).write_text(f"arch {ghp}\n", encoding="utf-8")
 
@@ -166,17 +167,17 @@ def test_run_memory_sync_redacts_task_and_checkpoints_even_with_optout(tmp_path,
         rc = run_memory_sync([str(cell_yaml)])
     assert rc == 0
 
-    synced_task = (repo_dir / "CURRENT_TASK.md").read_text(encoding="utf-8")
-    synced_cp = (repo_dir / "checkpoints.md").read_text(encoding="utf-8")
+    raw_task = (repo_dir / "CURRENT_TASK.md").read_bytes()
+    raw_cp = (repo_dir / "checkpoints.md").read_bytes()
     synced_arch = (repo_dir / arch_name).read_text(encoding="utf-8")
 
-    assert ghp not in synced_task
-    assert "[REDACTED:GITHUB_TOKEN]" in synced_task
-    assert "HEAD=abc1234" in synced_task
-
+    assert raw_task == f"Task [REDACTED:GITHUB_TOKEN]{eol}HEAD=abc1234{eol}".encode("utf-8")
+    synced_cp = raw_cp.decode("utf-8")
     assert "s3cr3tPass" not in synced_cp
     assert "[REDACTED:URI_CREDENTIAL]" in synced_cp
-    assert "PASS=42" in synced_cp
+    assert synced_cp.split(eol)[1:] == ["PASS=42", ""]
+    assert "\r" not in synced_cp.replace(eol, "")
+    assert "\n" not in synced_cp.replace(eol, "")
 
     assert ghp not in synced_arch
     assert "[REDACTED:GITHUB_TOKEN]" in synced_arch
