@@ -202,8 +202,9 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="hard run-wide ceiling on wire attempts and subscription CLI launches")
     r.add_argument("--max-codex-calls", type=int, default=56,
                    help="Codex launches across subscription arms (default 56; no token ceiling)")
-    r.add_argument("--max-claude-calls", type=int, default=56,
-                   help="claude -p launches across subscription arms (default 56; no token ceiling)")
+    r.add_argument("--max-claude-calls", type=int, default=None,
+                   help="claude -p launches across subscription arms (default 56; setting it "
+                        "is a launch cap, so the route check runs; no token ceiling)")
     r.add_argument("--allow-egress", action="append", default=[], help="provider allowed off-box")
     r.add_argument("--allow-unpriced", action="append", default=[],
                    help="legacy flag; cannot bypass hard limits")
@@ -290,7 +291,7 @@ def _cmd_run(args) -> int:
               "aborting before any dispatch", file=sys.stderr)
         return 1
     if not runnable:
-        print("swarph bench run: no runnable models (all lack credentials)", file=sys.stderr)
+        print("swarph bench run: no runnable models (see the warnings above)", file=sys.stderr)
         return 1
 
     try:

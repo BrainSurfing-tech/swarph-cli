@@ -202,9 +202,9 @@ class _Admission:
         self.max_codex_calls = _count_limit(max_codex_calls, "max_codex_calls")
         if self.max_codex_calls is None:
             raise ValueError("a Codex call ceiling is required")
-        self.max_claude_calls = _count_limit(max_claude_calls, "max_claude_calls")
-        if self.max_claude_calls is None:
-            raise ValueError("a Claude call ceiling is required")
+        # None is the default ceiling; an explicit one is a cap like --max-calls (#2039 #9156).
+        self.claude_capped = max_claude_calls is not None
+        self.max_claude_calls = _count_limit(max_claude_calls, "max_claude_calls") or 56
         self.hard = any(x is not None for x in (max_usd, max_usd_per_arm, max_tokens, max_calls))
         # A claude launch has no proven $ or token bound, so those caps keep it out (#2039).
         self.spend_capped = any(x is not None for x in (max_usd, max_usd_per_arm, max_tokens))
@@ -387,7 +387,7 @@ def run_pack(
     max_tokens: Optional[int] = None,
     max_calls: Optional[int] = None,
     max_codex_calls: int = 56,
-    max_claude_calls: int = 56,
+    max_claude_calls: Optional[int] = None,
     allow_egress: Optional[set[str]] = None,
     ledger_path: Optional[str] = None,
     sleeper=None,
@@ -461,7 +461,7 @@ def run_pack(
         price_source = price.get("source", "") if isinstance(price, dict) else ""
         if cli == "claude" and admission.spend_capped:
             partial = arm_stopped = "launch_cap_only"
-        elif cli == "claude" and admission.hard and tasks and not run_aborted:
+        elif cli == "claude" and (admission.hard or admission.claude_capped) and tasks and not run_aborted:
             check = getattr(backend, "route_check", None)
             try:
                 refused = check() if check else "unverified_route"
@@ -627,13 +627,13 @@ def run_pack(
     }
     if transport_error:
         payload["transport_error"] = True
-    if admission.hard or admission.entries:
+    if admission.hard or admission.entries or admission.route_refusals:
         payload["admission"] = admission.report()
         clis = {_subscription_cli(spec, _bound(spec, backends)) for spec in specs}
         notes = [f"{name}: subscription, not metered, no token ceiling; "
                  f"at most {ceiling} CLI launches across arms, 300s per launch."
                  for cli, name, ceiling in (("codex", "Codex", max_codex_calls),
-                                            ("claude", "Claude", max_claude_calls)) if cli in clis]
+                                            ("claude", "Claude", admission.max_claude_calls)) if cli in clis]
         if notes:
             payload["admission"]["subscription_note"] = " ".join(notes)
     text = _redact(json.dumps(payload), secrets)

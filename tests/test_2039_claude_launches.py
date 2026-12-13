@@ -100,15 +100,48 @@ def test_an_uncapped_claude_arm_launches_once_per_task_and_never_retries():
     assert result["admission"]["subscription_attempts_by_cli"] == {"codex": 0, "claude": 1}
 
 
-def test_the_claude_ceiling_applies_without_hard_limits():
-    launches = []
-    result = run_pack([_CLAUDE[0]], _pack(3), {"subscription": _claude(launches)},
-                      max_claude_calls=1, sleeper=_no_sleep)
-    assert len(launches) == 1
+def test_the_default_claude_ceiling_is_56_and_needs_no_route_check():
+    launches, checks = [], []
+    result = run_pack([_CLAUDE[0]], _pack(57), {"subscription": _claude(launches, checks=checks)},
+                      sleeper=_no_sleep)
+    assert len(launches) == 56 and checks == []
     assert result["detail"]["claude-haiku-5-5"][-1]["not_run"] == "call_cap"
 
 
-@pytest.mark.parametrize("bad", [0, None, 1.5])
+def test_an_explicit_claude_ceiling_alone_is_a_cap_and_runs_the_route_check():
+    launches, checks = [], []
+    result = run_pack([_CLAUDE[0]], _pack(3), {"subscription": _claude(launches, checks=checks)},
+                      max_claude_calls=1, sleeper=_no_sleep)
+    assert len(launches) == 1 and checks == [1]
+    assert result["detail"]["claude-haiku-5-5"][-1]["not_run"] == "call_cap"
+
+
+@pytest.mark.parametrize("caps", [{"max_claude_calls": 1}, {"max_calls": 1}, {"max_calls": 1, "max_claude_calls": 1}])
+def test_a_refusal_under_either_call_cap_makes_no_launch_and_is_reported(caps):
+    launches, checks = [], []
+    result = run_pack([_CLAUDE[0]], _pack(2), {"subscription": _claude(launches, route="api_key/firstParty",
+                                                                        checks=checks)},
+                      sleeper=_no_sleep, **caps)
+    assert launches == [] and checks == [1]
+    assert result["admission"]["route_refusals"] == [{"arm": "claude-haiku-5-5", "refusal": "api_key/firstParty"}]
+    assert [r["not_run"] for r in result["detail"]["claude-haiku-5-5"]] == ["route_refused"] * 2
+
+
+def test_the_cli_flag_spellings_reach_the_route_check(monkeypatch, tmp_path):
+    import swarph_cli.commands.bench as bench_cmd
+    seen = {}
+    monkeypatch.setattr(bench_cmd, "run_pack", lambda *a, **k: seen.update(k) or {"board": [], "detail": {}})
+    monkeypatch.setattr(bench_cmd, "preflight", lambda specs, *a, **k: (specs, []))
+    pack = tmp_path / "pack.json"
+    pack.write_text(json.dumps({"theme": "t", "system": "s", "tasks": [
+        {"id": "a", "type": "categorical", "expected": "YES", "prompt": "q"}]}))
+    for argv, want in ((["--max-claude-calls", "2"], 2), ([], None)):
+        bench_cmd._cmd_run(_build_parser().parse_args(
+            ["run", "--models", "m:subscription", "--pack", str(pack), "--report", "json", *argv]))
+        assert seen["max_claude_calls"] == want
+
+
+@pytest.mark.parametrize("bad", [0, -1, 1.5, True])
 def test_the_claude_ceiling_must_be_a_positive_integer(bad):
     with pytest.raises(ValueError, match="max_claude_calls|Claude call ceiling"):
         run_pack([], _pack(1), {}, max_claude_calls=bad)
@@ -116,7 +149,7 @@ def test_the_claude_ceiling_must_be_a_positive_integer(bad):
 
 def test_bench_run_takes_max_claude_calls():
     parser = _build_parser()
-    assert parser.parse_args(["run", "--models", "m:subscription", "--pack", "p"]).max_claude_calls == 56
+    assert parser.parse_args(["run", "--models", "m:subscription", "--pack", "p"]).max_claude_calls is None
     args = parser.parse_args(["run", "--models", "m:subscription", "--pack", "p", "--max-claude-calls", "3"])
     assert args.max_claude_calls == 3 and args.max_codex_calls == 56
 
