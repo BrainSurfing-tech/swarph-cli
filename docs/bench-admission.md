@@ -32,10 +32,18 @@ A Claude `:subscription` arm (`claude -p`, #999) is counted the same way: one
 launch per task without a bench retry, a 300-second child timeout and at most
 56 launches across Claude arms by default (`--max-claude-calls`). Each launch is
 one tool-less turn (`--max-turns 1`, no tools, no MCP servers, no setting
-sources). The child environment drops `ANTHROPIC_API_KEY` and
-`ANTHROPIC_AUTH_TOKEN`. If a launch still reports an `apiKeySource` other than
-`none`, with or without a result, the run aborts on every arm. That check
-runs after the launch, so it limits a metered leak to one launch; it cannot
+sources). The child environment drops every `ANTHROPIC_*` and
+`CLAUDE_CODE_USE_*` name. Before each launch the arm runs `claude auth status
+--json` in that environment and launches only when it reports a stored
+claude.ai login (`authMethod` `claude.ai`) on the first-party API with a
+subscription; anything else, or a status it cannot read, is
+`billing:<method>/<provider>` or `billing:unknown`, and no launch runs. That
+status is the CLI's own report: measured on 2.1.332, it does not move for a
+custom base URL or the gateway switch, which is why those names are dropped.
+A `setup-token` login reports `oauth_token` like any bearer token, so it is
+refused. If a launch still reports an `apiKeySource` other than `none`, with
+or without a result, the run aborts on every arm; that check runs after the
+launch, so it limits a leak the status check missed to one launch and cannot
 prevent that launch's spend. The report's `subscription_attempts_by_cli`
 counts Claude and Codex launches separately.
 
