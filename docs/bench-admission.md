@@ -33,19 +33,36 @@ launch per task without a bench retry, a 300-second child timeout and at most
 56 launches across Claude arms by default (`--max-claude-calls`). Each launch is
 one tool-less turn (`--max-turns 1`, no tools, no MCP servers, no setting
 sources). The child environment drops every `ANTHROPIC_*` and
-`CLAUDE_CODE_USE_*` name. Before each launch the arm runs `claude auth status
---json` in that environment and launches only when it reports a stored
-claude.ai login (`authMethod` `claude.ai`) on the first-party API with a
-subscription; anything else, or a status it cannot read, is
-`billing:<method>/<provider>` or `billing:unknown`, and no launch runs. That
-status is the CLI's own report: measured on 2.1.332, it does not move for a
-custom base URL or the gateway switch, which is why those names are dropped.
+`CLAUDE_CODE_USE_*` name. Before each launch the arm checks, in order:
+
+1. The file-based managed settings (`managed-settings.json` and
+   `managed-settings.d/*.json` under `/etc/claude-code`,
+   `/Library/Application Support/ClaudeCode` or `C:\Program Files\ClaudeCode`).
+   They apply whatever `--setting-sources` says and can route the CLI through
+   a gateway. Any key other than `channelsEnabled` and `allowedChannelPlugins`,
+   or a file it cannot read, is `billing:managed_settings`. MDM profiles and
+   server-managed settings are not checked.
+2. `claude auth status --json` in the cleaned environment. It must exit 0 and
+   report a stored claude.ai login on the first-party API with plan `max`, the
+   only plan seen on a working launch so far. Anything else is
+   `billing:<method>/<provider>` or `billing:unknown`.
+
+A refusal makes no launch and aborts the run. These checks read the CLI's own
+report and the local files. Measured on 2.1.332, the status does not move for
+a custom base URL or the gateway switch, which is why those names are dropped.
 A `setup-token` login reports `oauth_token` like any bearer token, so it is
-refused. If a launch still reports an `apiKeySource` other than `none`, with
-or without a result, the run aborts on every arm; that check runs after the
-launch, so it limits a leak the status check missed to one launch and cannot
-prevent that launch's spend. The report's `subscription_attempts_by_cli`
-counts Claude and Codex launches separately.
+refused. Neither check can see an account setting such as extra usage beyond
+the plan.
+
+If a launch still reports an `apiKeySource` other than `none`, with or without
+a result, the run aborts on every arm. That check runs after the launch, so it
+limits a leak the checks above missed to one launch and cannot prevent that
+launch's spend.
+
+The report's `subscription_attempts_by_cli` counts admitted launches for
+Claude and Codex separately. A launch refused before it starts is still
+counted, and it aborts the run, so the count is at most one above the
+launches that ran.
 
 Legacy Gemini/Mistral and typed/Decisions HTTP adapters have no proven
 single-attempt cost bound. They remain available *without* hard limits and
