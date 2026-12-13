@@ -206,7 +206,8 @@ class _Admission:
         self.claude_capped = max_claude_calls is not None
         self.max_claude_calls = _count_limit(max_claude_calls, "max_claude_calls") or 56
         self.hard = any(x is not None for x in (max_usd, max_usd_per_arm, max_tokens, max_calls))
-        # A claude launch has no proven $ or token bound, so those caps keep it out (#2039).
+        # A claude or codex launch has no proven $ or token bound, so those caps keep it out
+        # (#2039, #2042). The default Codex ceiling and the auth_mode guard stay.
         self.spend_capped = any(x is not None for x in (max_usd, max_usd_per_arm, max_tokens))
         self.route_refusals: list[dict] = []
         self.usd = Decimal(0)
@@ -314,11 +315,14 @@ def preflight(specs: list[ModelSpec], backends: dict[str, Backend], *,
                     f"pass --allow-egress {who} to override")
                 continue
         supports = getattr(backend, "supports_bounded_attempt", None)
-        if (_subscription_cli(spec, backend) == "claude"
-                and any(x is not None for x in (max_usd, max_usd_per_arm, max_tokens))):
-            warnings.append(f"{spec.label}: a claude subscription arm runs only under launch-count "
-                            "caps (--max-calls, --max-claude-calls); --max-usd, --max-usd-per-arm "
-                            "and --max-tokens skip it")
+        cli_name = _subscription_cli(spec, backend)
+        if cli_name in ("claude", "codex") and any(
+                x is not None for x in (max_usd, max_usd_per_arm, max_tokens)):
+            ceiling = "--max-claude-calls" if cli_name == "claude" else "--max-codex-calls"
+            warnings.append(
+                f"{spec.label}: a {cli_name} subscription arm runs only under launch-count "
+                f"caps (--max-calls, {ceiling}); --max-usd, --max-usd-per-arm "
+                f"and --max-tokens skip it")
             continue
         if hard and not (_subscription_cli(spec, backend) or (supports and supports(spec.id))):
             warnings.append(f"{spec.label}: backend has no proven single-attempt cost bound — skipped")
@@ -459,7 +463,7 @@ def run_pack(
         codex = cli == "codex"
         price = getattr(backend, "price", None)
         price_source = price.get("source", "") if isinstance(price, dict) else ""
-        if cli == "claude" and admission.spend_capped:
+        if cli in ("claude", "codex") and admission.spend_capped:
             partial = arm_stopped = "launch_cap_only"
         elif cli == "claude" and (admission.hard or admission.claude_capped) and tasks and not run_aborted:
             check = getattr(backend, "route_check", None)

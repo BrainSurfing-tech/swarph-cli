@@ -217,14 +217,13 @@ def test_codex_is_bounded_by_launches_and_timeout_not_the_metered_tokens(tmp_pat
     def stub_cli(mid, prompt, system):
         return call_codex(mid, prompt, system, runner=runner, env={"CODEX_HOME": str(cfg)})
 
-    sent = []
-    metered = _arm(iter([]), sent)
+    # A $ or token cap no longer admits codex (#2042). This is the launch-count path:
+    # one real launch, the 300s timeout, then the call ceiling. auth_mode still runs inside call.
     codex = SubscriptionBackend(call_fn=stub_cli)
     result = run_pack(
-        [ModelSpec("flash", "provider", arm=metered), ModelSpec("codex-model", "codex")],
-        _pack("one", "two"), {"codex": codex}, max_tokens=1, max_codex_calls=1,
+        [ModelSpec("codex-model", "codex")],
+        _pack("one", "two"), {"codex": codex}, max_codex_calls=1,
     )
-    assert sent == []
     assert len(launches) == 1
     assert launches[0][0][:2] == ["codex", "exec"]
     assert launches[0][1] == 300
