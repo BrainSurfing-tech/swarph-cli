@@ -1013,10 +1013,15 @@ def _anthropic_after_status(status, reason, response, secrets, t0: float) -> Bac
         try:
             raw = response.read()
             response.close()
-            return _anthropic_2xx(raw, secrets, latency())
         except Exception:
             _close_quietly(response)
             return _billing_refusal(latency(), "unreadable_response (2xx body could not be read)")
+        try:
+            return _anthropic_2xx(raw, secrets, latency())
+        except Exception:
+            # _anthropic_2xx handles every shape it knows. Anything else is an
+            # unverified 2xx: refuse it rather than let the next task go.
+            return _billing_refusal(latency(), "unreadable_response (2xx could not be settled)")
     _close_quietly(response)
     try:
         error = _redact(f"HTTP {status} {reason}", secrets)
@@ -1036,20 +1041,15 @@ def _billing_refusal(latency: float, reason: str) -> BackendResult:
 
 
 def _anthropic_2xx(raw, secrets, latency: float) -> BackendResult:
-    """Every Anthropic 2xx goes through here; nothing in it falls through to
-    a generic task error before routing and usage are verified."""
+    """Parse and settle a 2xx body that was read in full. Only called from the
+    total 2xx handler in :func:`_anthropic_after_status`."""
     try:
         payload = json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_invalid_json)
     except Exception:
         return _billing_refusal(latency, "unreadable_response (2xx body is not JSON)")
     if not isinstance(payload, dict):
         return _billing_refusal(latency, "unreadable_response (2xx body is not an object)")
-    try:
-        return _anthropic_result(payload, secrets, latency)
-    except Exception:
-        # _anthropic_result handles every shape it knows. Anything else is
-        # an unverified 2xx: refuse it rather than let the next task go.
-        return _billing_refusal(latency, "unreadable_response (2xx could not be settled)")
+    return _anthropic_result(payload, secrets, latency)
 
 
 def _anthropic_result(payload: dict, secrets, latency: float) -> BackendResult:
