@@ -4,6 +4,7 @@ isolated, billing-guarded. Measured 2026-09-29: without the isolation flags one 
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -52,22 +53,41 @@ def clean_env(env: dict) -> dict:
     return {k: v for k, v in env.items() if not k.startswith(_STRIP_PREFIXES)}
 
 
+def _is_wsl() -> bool:
+    if os.environ.get("WSL_DISTRO_NAME"):
+        return True
+    try:
+        return "microsoft" in Path("/proc/version").read_text(encoding="utf-8").lower()
+    except OSError:
+        return False
+
+
 def _managed_root() -> Optional[Path]:
+    # WSL can also apply a Windows file policy (plan-review #9150), which is not verified here.
+    if sys.platform == "linux" and _is_wsl():
+        return None
     root = _MANAGED_DIRS.get(sys.platform)
     return Path(root) if root else None
 
 
 def managed_settings_refusal(root: Optional[Path]) -> Optional[str]:
     """None when the file-based managed settings set only keys known to carry no routing.
-    MDM profiles and server-managed settings are not files here and are not checked."""
+    Absence is a pass; any other read or listing error refuses. MDM profiles and
+    server-managed settings are not files here and are not checked."""
     if root is None:
-        return "managed_settings_unknown_platform"
-    files = [root / "managed-settings.json", *sorted((root / "managed-settings.d").glob("*.json"))]
-    for f in files:
-        if not f.exists():
-            continue
+        return "managed_settings_unverified_platform"
+    drop_in = root / "managed-settings.d"
+    try:
+        names = sorted(os.listdir(drop_in))
+    except FileNotFoundError:
+        names = []
+    except OSError:
+        return "managed_settings"
+    for f in [root / "managed-settings.json", *(drop_in / n for n in names if n.endswith(".json"))]:
         try:
             data = json.loads(f.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
         except (OSError, ValueError):
             return "managed_settings"
         if not isinstance(data, dict) or set(data) - _MANAGED_SAFE_KEYS:
@@ -88,7 +108,8 @@ def subscription_route(env: dict, *, status_runner=subprocess.run, timeout: int 
     if getattr(p, "returncode", None) != 0 or not isinstance(d, dict):
         return "unknown"
     if (d.get("loggedIn") is True and d.get("authMethod") == "claude.ai"
-            and d.get("apiProvider") == "firstParty" and d.get("subscriptionType") in _PLANS):
+            and d.get("apiProvider") == "firstParty"
+            and isinstance(d.get("subscriptionType"), str) and d["subscriptionType"] in _PLANS):
         return None
     parts = [str(d.get(k)) for k in ("authMethod", "apiProvider")]
     return "/".join(parts) if all(_LABEL.fullmatch(x) for x in parts) else "unknown"
@@ -124,7 +145,6 @@ def parse_stream(lines) -> CliResult:
 
 def call(model_id: str, prompt: str, system: str, *, runner=subprocess.run,
          status_runner=subprocess.run, timeout: int = 300) -> CliResult:
-    import os
     env = clean_env(dict(os.environ))
     refused = managed_settings_refusal(_managed_root()) or subscription_route(env, status_runner=status_runner)
     if refused:

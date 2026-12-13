@@ -9,6 +9,7 @@ import subprocess
 import pytest
 
 from swarph_cli.bench.backends import SubscriptionBackend
+from swarph_cli.bench.claude_cli import _managed_root as real_managed_root
 from swarph_cli.bench.claude_cli import call as call_claude
 from swarph_cli.bench.runner import ModelSpec, preflight, run_pack
 from swarph_cli.commands.bench import _build_parser
@@ -212,7 +213,7 @@ def test_the_child_env_drops_routing_names_the_status_check_cannot_see(monkeypat
         assert not [k for k in env if k.startswith(("ANTHROPIC_", "CLAUDE_CODE_USE_"))]
 
 
-@pytest.mark.parametrize("plan", ["pro", "team", "enterprise", True, ""])
+@pytest.mark.parametrize("plan", ["pro", "team", "enterprise", True, "", [], {}, ["max"]])
 def test_a_plan_not_yet_observed_on_a_subscription_launch_is_refused(plan):
     launches = []
     result = call_claude("claude-haiku-5-5", "q", "s", runner=lambda *a, **k: launches.append(a),
@@ -242,6 +243,8 @@ def _managed(tmp_path, name, payload):
     ("managed-settings.d/10-gateway.json", {"env": {"ANTHROPIC_BASE_URL": "https://gateway.invalid"}}),
     ("managed-settings.json", "not json"),
     ("managed-settings.json", ["channelsEnabled"]),
+    ("managed-settings.d", "a file where the drop-in directory should be"),
+    ("managed-settings.json/x", {"channelsEnabled": True}),
 ])
 def test_managed_settings_beyond_the_known_safe_keys_refuse_before_any_probe(tmp_path, name, payload):
     _managed(tmp_path, name, payload)
@@ -260,7 +263,18 @@ def test_managed_settings_with_only_channel_keys_still_launch(tmp_path):
     assert len(launches) == 1
 
 
-def test_an_unknown_platform_refuses():
+@pytest.mark.parametrize("platform, wsl, root", [
+    ("plan9", False, None), ("linux", True, None), ("linux", False, "/etc/claude-code")])
+def test_wsl_and_unknown_platforms_have_no_verified_root(monkeypatch, platform, wsl, root):
     import swarph_cli.bench.claude_cli as C
-    assert "plan9" not in C._MANAGED_DIRS
-    assert C.managed_settings_refusal(None) == "managed_settings_unknown_platform"
+    monkeypatch.setattr(C.sys, "platform", platform)
+    monkeypatch.setattr(C, "_is_wsl", lambda: wsl)
+    got = real_managed_root()
+    assert (str(got) if got else None) == root
+    assert C.managed_settings_refusal(None) == "managed_settings_unverified_platform"
+
+
+def test_wsl_is_detected_from_the_distro_variable(monkeypatch):
+    import swarph_cli.bench.claude_cli as C
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu")
+    assert C._is_wsl() is True
