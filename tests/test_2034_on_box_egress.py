@@ -10,6 +10,7 @@ from swarph_cli.bench.backends import (
     RuleBackend,
     SignalBackend,
     SubscriptionBackend,
+    TypedHttpBackend,
 )
 from swarph_cli.bench.runner import ModelSpec, _arm_egress, parse_models, preflight
 
@@ -116,3 +117,32 @@ def test_on_box_only_refuses_each_external_arm_until_named():
         specs, backends, pack=PACK, allow_egress={"gemini-2.5-pro"})
     assert [spec.id for spec in one] == ["gemini-2.5-pro"]
     assert len([w for w in quiet if "on_box_only" in w]) == 3
+
+
+def test_unknown_egress_is_refused_on_box_only():
+    class Inert:
+        egress = "unknown"
+
+        def missing_creds(self):
+            return []
+
+    spec = ModelSpec(id="odd", backend="odd", label="odd")
+    backend = Inert()
+    assert _arm_egress(spec, backend) == "external"
+    runnable, warnings = preflight([spec], {"odd": backend}, pack=PACK)
+    assert runnable == []
+    assert any("on_box_only" in w and "odd" in w for w in warnings)
+
+    for value in ("external", "Local", "", None, True):
+        backend.egress = value
+        assert _arm_egress(spec, backend) == "external"
+        runnable, warnings = preflight([spec], {"odd": backend}, pack=PACK)
+        assert runnable == []
+        assert any("on_box_only" in w for w in warnings)
+
+    bare = parse_models("typed-http:http://127.0.0.1:9")[0]
+    assert _arm_egress(bare, TypedHttpBackend()) == "local"
+    admitted, quiet = preflight(
+        [bare], {"typed-http": TypedHttpBackend()}, pack=PACK)
+    assert admitted == [bare]
+    assert not any("on_box_only" in w for w in quiet)

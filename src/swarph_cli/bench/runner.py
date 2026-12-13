@@ -146,20 +146,24 @@ def _bound(spec: ModelSpec, backends: dict[str, Backend]):
     return backends.get(spec.backend)
 
 
+_UNDECLARED = object()
+
+
 def _arm_egress(spec: ModelSpec, backend) -> str:
     """Where this arm sends the prompt.
 
-    A declared ``egress`` wins. Rule and signal declare local. Subscription
-    (claude -p), codex, metered Gemini and Mistral declare external. A
-    typed-http spec with no declaration follows its URL, so a loopback
-    target stays local. Anything else is external: a new backend does not
-    fall through to local.
+    Local only when ``egress`` is exactly ``"local"``. A declared
+    ``"external"``, any other value, or no declaration is external. A
+    typed-http spec with no ``egress`` attribute keeps its URL
+    classification, so a loopback target stays local.
     """
-    declared = getattr(backend, "egress", None)
-    if declared:
-        return declared
-    if spec.backend == "typed-http":
-        return egress_of_url(spec.id)
+    declared = getattr(backend, "egress", _UNDECLARED)
+    if declared is _UNDECLARED:
+        if spec.backend == "typed-http":
+            return egress_of_url(spec.id)
+        return "external"
+    if declared == "local":
+        return "local"
     return "external"
 
 
@@ -286,7 +290,7 @@ def preflight(specs: list[ModelSpec], backends: dict[str, Backend], *,
         if pack_kind and pack_kind != arm_kind:
             warnings.append(f"kind mismatch: pack={pack_kind} arm={arm_kind}")
             continue
-        if pack.get("egress") == "on_box_only" and _arm_egress(spec, backend) == "external":
+        if pack.get("egress") == "on_box_only" and _arm_egress(spec, backend) != "local":
             who = spec.provider or spec.label
             if who not in allow_egress:
                 warnings.append(
