@@ -295,9 +295,13 @@ class SubscriptionBackend:
     backend shape to validate against without hardcoding a real one.
     """
 
-    def __init__(self, call_fn: Optional[Callable[[str, str, str], str]] = None):
+    def __init__(self, call_fn: Optional[Callable[[str, str, str], str]] = None,
+                 route_check: Optional[Callable[[], Optional[str]]] = None):
         # call_fn(model_id, prompt, system) -> raw response text
         self._call_fn = call_fn
+        # route_check() -> None or a refusal label; the runner calls it before a capped
+        # claude arm's first launch (#2039). Without one, a capped claude arm is refused.
+        self.route_check = route_check
 
     def missing_creds(self) -> list[str]:
         """Not env-checkable (the credential is a node's own CLI/OIDC

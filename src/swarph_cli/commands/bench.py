@@ -60,8 +60,8 @@ def _default_backends() -> dict[str, Backend]:
     # (card #999). Without the binary the stub stays, and preflight skips it.
     subscription = SubscriptionBackend()
     if shutil.which("claude"):
-        from swarph_cli.bench.claude_cli import call as claude_call
-        subscription = SubscriptionBackend(call_fn=claude_call)
+        from swarph_cli.bench.claude_cli import call as claude_call, route_refusal
+        subscription = SubscriptionBackend(call_fn=claude_call, route_check=route_refusal)
     # codex on PATH wires its own lane to an isolated `codex exec`. Its own key,
     # like mistral: `id:subscription` keeps meaning claude.
     codex = SubscriptionBackend()
@@ -202,6 +202,9 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="hard run-wide ceiling on wire attempts and subscription CLI launches")
     r.add_argument("--max-codex-calls", type=int, default=56,
                    help="Codex launches across subscription arms (default 56; no token ceiling)")
+    r.add_argument("--max-claude-calls", type=int, default=None,
+                   help="claude -p launches across subscription arms (default 56; setting it "
+                        "is a launch cap, so the route check runs; no token ceiling)")
     r.add_argument("--allow-egress", action="append", default=[], help="provider allowed off-box")
     r.add_argument("--allow-unpriced", action="append", default=[],
                    help="legacy flag; cannot bypass hard limits")
@@ -288,7 +291,7 @@ def _cmd_run(args) -> int:
               "aborting before any dispatch", file=sys.stderr)
         return 1
     if not runnable:
-        print("swarph bench run: no runnable models (all lack credentials)", file=sys.stderr)
+        print("swarph bench run: no runnable models (see the warnings above)", file=sys.stderr)
         return 1
 
     try:
@@ -296,6 +299,7 @@ def _cmd_run(args) -> int:
             runnable, pack, backends, max_usd=args.max_usd,
             max_usd_per_arm=args.max_usd_per_arm, max_tokens=args.max_tokens,
             max_calls=args.max_calls, max_codex_calls=args.max_codex_calls,
+            max_claude_calls=args.max_claude_calls,
             allow_egress=allow_egress, ledger_path=args.ledger)
     except (OSError, ValueError) as exc:
         print(f"swarph bench run: {_s(exc)}", file=sys.stderr)
