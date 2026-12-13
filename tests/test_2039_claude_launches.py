@@ -105,3 +105,27 @@ def test_bench_run_takes_max_claude_calls():
     assert parser.parse_args(["run", "--models", "m:subscription", "--pack", "p"]).max_claude_calls == 56
     args = parser.parse_args(["run", "--models", "m:subscription", "--pack", "p", "--max-claude-calls", "3"])
     assert args.max_claude_calls == 3 and args.max_codex_calls == 56
+
+
+_METERED_INIT_ONLY = [{"type": "system", "subtype": "init", "apiKeySource": "ANTHROPIC_API_KEY"}]
+
+
+def test_a_metered_source_without_a_result_is_billing_not_no_result():
+    from swarph_cli.bench.claude_cli import parse_stream
+    lines = [json.dumps(e) for e in _METERED_INIT_ONLY]
+    assert parse_stream(lines).error == "billing:ANTHROPIC_API_KEY"
+    assert parse_stream([json.dumps({"type": "system", "subtype": "init", "apiKeySource": "none"})]).error == "no_result"
+    assert parse_stream([]).error == "no_result"
+
+
+def test_a_metered_init_without_a_result_stops_every_arm_after_one_launch():
+    # validate #9139: at fa79951 this made 5 launches (call_cap), aborted=False.
+    launches = []
+    specs = [ModelSpec("claude-haiku-5-5", "subscription"), ModelSpec("claude-opus-5-5", "subscription")]
+    result = run_pack(specs, _pack(3), {"subscription": _claude(launches, _METERED_INIT_ONLY)},
+                      max_usd=0, max_tokens=1, max_calls=5, sleeper=_no_sleep)
+    assert len(launches) == 1
+    assert result["aborted"] is True
+    assert result["detail"]["claude-haiku-5-5"][0]["error"] == "billing:ANTHROPIC_API_KEY"
+    rest = result["detail"]["claude-haiku-5-5"][1:] + result["detail"]["claude-opus-5-5"]
+    assert [r["not_run"] for r in rest] == ["aborted"] * 5

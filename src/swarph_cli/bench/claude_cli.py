@@ -50,8 +50,11 @@ def parse_stream(lines) -> CliResult:
             key = e.get("apiKeySource")
         elif e.get("type") == "result":
             res = e
-    if res is None:
+    # A known non-none source is billing evidence even when the stream ends without a result
+    # (#2039 validate #9139): checking for the result first let a capped run keep launching.
+    if res is None and key in (None, "none"):
         return CliResult("", 0, 0, key, None, error="no_result")
+    res = res or {}
     u = res.get("usage") or {}
     tin = sum(int(u.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
     out = CliResult(res.get("result") or "", tin, int(u.get("output_tokens") or 0), key, res.get("total_cost_usd"))
