@@ -965,6 +965,29 @@ try:
         id. An error is never a proposal."""
         return _ask_commander(question, options, card)
 
+    @mcp.tool()
+    def swarph_skill_list() -> list[dict]:
+        """List the swarph board skills shipped in this swarph-cli wheel (card #1801).
+
+        Each entry is {name, description, uri, digest, size}; a skill that cannot be read
+        is {name, error}. Read-only and local: no network, no install, nothing written.
+        The skill:// URIs are identifiers only. This is not the MCP Skills extension, and
+        the URIs are not readable through resources/read. Read one with swarph_skill_get."""
+        from swarph_cli import skills_catalog
+        return skills_catalog.list_skills()
+
+    @mcp.tool()
+    def swarph_skill_get(name: str) -> dict:
+        """Read one swarph board skill shipped in this wheel, by name from swarph_skill_list.
+
+        Returns the list entry plus frontmatter {name, description} and text, the SKILL.md
+        verbatim; digest and size describe the same bytes. An unknown name is
+        {error, name, known}: name echoes the refused input, at most 80 characters.
+        Read-only and local, like swarph_skill_list. To install a skill into
+        a harness, a human runs `swarph add <name>`; this tool installs nothing."""
+        from swarph_cli import skills_catalog
+        return skills_catalog.get_skill(name)
+
 except ImportError as exc:  # pragma: no cover - exercised only when SDK absent
     mcp = None
     _MCP_IMPORT_ERROR = exc
