@@ -28,44 +28,44 @@ child timeout and at most 56 launches across Codex arms by default
 nor enforces a token ceiling on Codex. Verify the subscription's no-overage
 settings before authorizing a spend-sensitive comparison.
 
-A Claude `:subscription` arm (`claude -p`, #999) is counted the same way: one
-launch per task without a bench retry, a 300-second child timeout and at most
-56 launches across Claude arms by default (`--max-claude-calls`). Each launch is
-one tool-less turn (`--max-turns 1`, no tools, no MCP servers, no setting
-sources). The child environment drops every `ANTHROPIC_*` and
-`CLAUDE_CODE_USE_*` name. Before each launch the arm checks, in order:
+A Claude `:subscription` arm (`claude -p`, #999) carries a **launch bound,
+not a spend bound**. Each task gets one launch with no bench retry and a
+300-second child timeout, and at most 56 launches run across Claude arms by
+default (`--max-claude-calls`), with or without hard limits. Each launch is one
+tool-less turn (`--max-turns 1`, no tools, no MCP servers, no setting sources),
+and the child environment drops every `ANTHROPIC_*` and `CLAUDE_CODE_USE_*`
+name.
 
-1. The file-based managed settings (`managed-settings.json` and
-   `managed-settings.d/*.json` under `/etc/claude-code`,
-   `/Library/Application Support/ClaudeCode` or `C:\Program Files\ClaudeCode`).
-   They apply whatever `--setting-sources` says and can route the CLI through
-   a gateway. Any key other than `channelsEnabled` and `allowedChannelPlugins`,
-   or a file or drop-in directory that exists but cannot be read, is
-   `billing:managed_settings`. Under WSL, where the CLI can also apply a
-   Windows file policy, and on any other platform, the arm refuses as
-   `billing:managed_settings_unverified_platform`. MDM profiles and
-   server-managed settings are not checked.
-2. `claude auth status --json` in the cleaned environment. It must exit 0 and
-   report a stored claude.ai login on the first-party API with plan `max`, the
-   only plan seen on a working launch so far. Anything else is
-   `billing:<method>/<provider>` or `billing:unknown`.
+- Under `--max-usd`, `--max-usd-per-arm` or `--max-tokens`, at any value and
+  alone or with a call cap, the Claude arm does not run. Preflight skips it,
+  and the run marks its tasks `launch_cap_only`. A Claude launch has no proven
+  dollar or token bound: the effective routing, and any usage credits on the
+  account, cannot be verified from outside the CLI.
+- Under `--max-calls`, each launch counts toward that cap. Before an arm's
+  first launch, the bench checks two things:
+  1. the file-based managed settings (`managed-settings.json` and
+     `managed-settings.d/*.json` under `/etc/claude-code`,
+     `/Library/Application Support/ClaudeCode` or
+     `C:\Program Files\ClaudeCode`) set nothing beyond `channelsEnabled` and
+     `allowedChannelPlugins`;
+  2. `claude auth status --json` exits 0 and reports a stored claude.ai login on
+     the first-party API with plan `max`.
+  If either fails, the arm is marked `route_refused`, no launch runs, and the
+  report lists it under `route_refusals`, apart from the launch counts. Under
+  WSL, and on platforms other than Linux, macOS and Windows, the managed check
+  refuses.
+- These checks read local files and the CLI's own report. **They do not prove
+  the effective routing.** Not checked: Windows registry policy (HKLM and the
+  user-writable HKCU), macOS MDM profiles, server-managed settings, and extra
+  usage or usage credits on the account. Verify the account's subscription and
+  no-overage settings before a spend-sensitive comparison.
+- After a launch, an `apiKeySource` other than `none`, with or without a
+  result, aborts the run on every arm. That check runs after the launch, so it
+  limits a leak to one launch and cannot prevent that launch's spend.
+- Uncapped runs skip the route check and keep the post-launch abort.
 
-A refusal makes no launch and aborts the run. These checks read the CLI's own
-report and the local files. Measured on 2.1.332, the status does not move for
-a custom base URL or the gateway switch, which is why those names are dropped.
-A `setup-token` login reports `oauth_token` like any bearer token, so it is
-refused. Neither check can see an account setting such as extra usage beyond
-the plan.
-
-If a launch still reports an `apiKeySource` other than `none`, with or without
-a result, the run aborts on every arm. That check runs after the launch, so it
-limits a leak the checks above missed to one launch and cannot prevent that
-launch's spend.
-
-The report's `subscription_attempts_by_cli` counts admitted launches for
-Claude and Codex separately. A launch refused before it starts is still
-counted, and it aborts the run, so the count is at most one above the
-launches that ran.
+The report's `subscription_attempts_by_cli` counts launches for Claude and
+Codex separately; `subscription_attempts` stays the total.
 
 Legacy Gemini/Mistral and typed/Decisions HTTP adapters have no proven
 single-attempt cost bound. They remain available *without* hard limits and
