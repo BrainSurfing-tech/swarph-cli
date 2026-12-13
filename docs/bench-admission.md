@@ -40,7 +40,10 @@ sources). The child environment drops every `ANTHROPIC_*` and
    `/Library/Application Support/ClaudeCode` or `C:\Program Files\ClaudeCode`).
    They apply whatever `--setting-sources` says and can route the CLI through
    a gateway. Any key other than `channelsEnabled` and `allowedChannelPlugins`,
-   or a file it cannot read, is `billing:managed_settings`. MDM profiles and
+   or a file or drop-in directory that exists but cannot be read, is
+   `billing:managed_settings`. Under WSL, where the CLI can also apply a
+   Windows file policy, and on any other platform, the arm refuses as
+   `billing:managed_settings_unverified_platform`. MDM profiles and
    server-managed settings are not checked.
 2. `claude auth status --json` in the cleaned environment. It must exit 0 and
    report a stored claude.ai login on the first-party API with plan `max`, the
