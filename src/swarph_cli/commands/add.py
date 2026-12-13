@@ -731,6 +731,32 @@ _PACKAGED_SKILLS: dict = {
         "rule 0 (act, do not announce). Invoke with /i-have-adhd.",
         ("SKILL.md", "LICENSE"),
     ),
+    # Card #1801: the board rituals, also served read-only by swarph_skill_list/get.
+    # Each description matches its SKILL.md frontmatter (pinned by test_1801).
+    "board-close-formats": (
+        "How to close a swarph board row so the gateway and the PR merger accept it - verdict "
+        "first, the cited ref, the Relationship line, and full 40-hex head tokens. Use before "
+        "any `swarph board obligations close`.",
+        ("SKILL.md",),
+    ),
+    "board-writing-an-accept": (
+        "How to write the accept on a swarph board row so it can be closed and judged - named "
+        "PASS and FAIL conditions, set before the row is taken. Use before `swarph board cards "
+        "ask` or `swarph board obligations amend --accept`.",
+        ("SKILL.md",),
+    ),
+    "board-review-protocol": (
+        "How reviews and re-reviews run on the swarph board - a new row per head, linking a "
+        "superseded FAIL, and agreeing the bar when fix rounds stop converging. Use when a "
+        "review row FAILs or a pull request head moves.",
+        ("SKILL.md",),
+    ),
+    "durable-first": (
+        "Where swarph findings go - onto the board card that owns them, with a DM only as the "
+        "doorbell. Use before a DM or message that carries a finding, a decision, a "
+        "measurement or a result.",
+        ("SKILL.md",),
+    ),
 }
 
 #: Where packaged skill files live inside the installed package.

@@ -271,6 +271,7 @@ def test_every_registered_tool_is_in_the_auth_inventory():
         "swarph_memory_navigate", "swarph_timeline_navigate", "swarph_dm_unread",
         "swarph_dm_reply", "swarph_dm_ack", "swarph_dm_thread", "swarph_ask_commander",
         "swarph_dm_send", "swarph_card_say", "swarph_dm_mark_read_old",
+        "swarph_skill_list", "swarph_skill_get",  # #1801: local files, no credential
     }
 
 
