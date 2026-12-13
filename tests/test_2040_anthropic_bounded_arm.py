@@ -521,3 +521,22 @@ def test_socket_guard_is_live(no_network):
     assert no_network, "the arm did not try to connect, so the guard proved nothing"
     assert "refused by the #2040 test guard" in result.error
     assert result.tokens_in == 0 and not result.usage_verified
+
+
+@pytest.mark.parametrize("change", [
+    lambda w: {**w, "max_tokens": 128000},
+    lambda w: {**w, "thinking": {"type": "enabled", "budget_tokens": 1}},
+    lambda w: {**w, "cache_control": {"type": "ephemeral"}},
+    lambda w: {k: v for k, v in w.items() if k != "max_tokens"},
+])
+def test_outbound_scrub_cannot_change_the_bounded_controls(monkeypatch, change):
+    real = bk.encode_outbound_json
+
+    def altered(body, **kwargs):
+        return json.dumps(change(json.loads(real(body, **kwargs)))).encode()
+
+    monkeypatch.setattr(bk, "encode_outbound_json", altered)
+    double = Double()
+    with pytest.raises(ValueError, match="scrub changed bounded generation controls"):
+        _arm(double).bounded_attempt("opus", "short", SYSTEM)
+    assert double.calls == []
