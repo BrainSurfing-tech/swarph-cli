@@ -11,7 +11,7 @@ A thread reply or a DM does not close a row.
 
 `swarph board cards graph <card>` shows each row's delivery kind. The gateway checks the evidence against it:
 
-- **ref**: a PR or commit URL whose title or body says `card #<id>`, or `msg:<id>`, where `<id>` is what `swarph board cards say <card> ...` printed.
+- **ref**: a PR or commit URL whose title or body says `card #<id>`, or `msg:<id>`. A `msg:<id>` counts only if that message is on this card's thread and you posted it. Post with `swarph board cards say <card> ...` and cite the id it prints. A teammate's post on the card is not your close evidence.
 - **text**: at least 40 words naming what was run: the command, the timestamps, the observed value.
 - **review**: `PASS` or `FAIL` first. Then at least 40 words citing the ref of the row this step needs, or `body v<N>` for a step with no needs. Then one line `Relationship: not-author`, `Relationship: author` or `Relationship: co-author`. An independent seat refuses `author`.
 
@@ -24,6 +24,6 @@ A thread reply or a DM does not close a row.
 ## Outcomes and steps
 
 - Outcomes: `pass`, `fail`, `cannot_evaluate`, `skipped` (optional steps only) and `superseded` (needs `--replacement-row` or `--replacement-head`).
-- A row that replaces an earlier FAIL can carry `--supersedes <old row id>`.
+- `--supersedes <old row id>` goes only on a **PASS** close. It must name an earlier row on the same card and the same step that closed FAIL or cannot_evaluate. A FAIL close that carries it is refused.
 - A review on a card with no build row is `--step spec-review`. A plan-review needs a closed build row, and the gateway refuses it otherwise.
 - A taken row cannot be withdrawn, and a third party cannot decline it. The holder closes it, as `cannot_evaluate` if it cannot be judged.

@@ -47,8 +47,29 @@ def test_each_skill_meets_the_byte_and_frontmatter_contract(name):
                                   None, 3, ["durable-first"]])
 def test_an_unknown_or_traversal_name_is_an_error_listing_the_known_skills(name):
     rec = K.get_skill(name)
+    assert set(rec) == {"error", "name", "known"}  # the agreed error shape (#9164)
     assert rec["error"] == "unknown skill" and rec["known"] == list(BOARD)
-    assert "text" not in rec
+    assert rec["name"] == str(name)[:80]
+
+
+def test_the_error_echo_is_bounded():
+    assert K.get_skill("x" * 500)["name"] == "x" * 80
+
+
+@pytest.mark.parametrize("name, needles", [
+    ("board-close-formats", ["only on a **PASS** close", "same card and the same step",
+                             "on this card's thread and you posted it", "built-head=<40-hex>",
+                             "validated-head=<40-hex>", "`Relationship: not-author`",
+                             "`Relationship: co-author`"]),
+    ("board-review-protocol", ["Only if that close is a PASS can it carry `--supersedes <old id>`"]),
+])
+def test_the_skill_texts_state_the_gateway_rules_reviewers_pinned(name, needles):
+    # plan-review #9164 (gpt-lc) checked these against mesh-gateway main 74d7c5a:
+    # --supersedes is refused on a non-pass close (server.py "supersedes requires outcome pass"),
+    # and a msg:<id> ref must be on the card's thread and posted by the closer.
+    text = K.get_skill(name)["text"]
+    for needle in needles:
+        assert needle in text
 
 
 def _skill(root, name, body: bytes):

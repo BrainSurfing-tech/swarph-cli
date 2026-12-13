@@ -982,7 +982,8 @@ try:
 
         Returns the list entry plus frontmatter {name, description} and text, the SKILL.md
         verbatim; digest and size describe the same bytes. An unknown name is
-        {error, known}. Read-only and local, like swarph_skill_list. To install a skill into
+        {error, name, known}: name echoes the refused input, at most 80 characters.
+        Read-only and local, like swarph_skill_list. To install a skill into
         a harness, a human runs `swarph add <name>`; this tool installs nothing."""
         from swarph_cli import skills_catalog
         return skills_catalog.get_skill(name)

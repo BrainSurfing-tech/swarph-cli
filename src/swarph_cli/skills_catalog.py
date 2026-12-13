@@ -78,8 +78,10 @@ def list_skills() -> list[dict]:
 
 
 def get_skill(name) -> dict:
-    """The list entry plus frontmatter and the verbatim text, or an error naming the known skills.
-    The name is matched against BOARD_SKILLS, never used to build a path."""
+    """The list entry plus frontmatter and the verbatim text. An unknown name is
+    {error: "unknown skill", name: <the input as str, at most 80 characters>, known: [...]};
+    the name only echoes what was refused. The name is matched against BOARD_SKILLS and never
+    used to build a path."""
     if not isinstance(name, str) or name not in BOARD_SKILLS:
         return _unknown(name)
     return _load(name)
