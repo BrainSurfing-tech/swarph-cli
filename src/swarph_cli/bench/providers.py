@@ -16,6 +16,10 @@ _USAGE = {"in", "out"}
 _PRICE = {"in_per_mtok", "out_per_mtok", "source"}
 
 
+# Mirrors backends.ANTHROPIC_BASE_URL; kept here so loading a registry imports no backend.
+_ANTHROPIC_BASE = "https://api.anthropic.com"
+
+
 class RegistryError(ValueError):
     pass
 
@@ -68,6 +72,8 @@ def _check(name: str, entry: dict) -> dict:
     if not isinstance(base, str) or not base.strip():
         raise RegistryError(f"{name}: base_url is required")
     path = entry.get("path")
+    if path is None and kind == "semantic" and base.rstrip("/") == _ANTHROPIC_BASE:
+        path = "/v1/messages"
     if path is None:
         path = {
             "typed": "/v1/systemone",
@@ -130,6 +136,18 @@ def provider_arm(name: str, entry: dict, noul_threshold):
         return DecisionsBackend(**common)
     arm = HttpBackend(kind=entry["kind"], **common,
                       **{k: entry[k] for k in _GENERATION if k in entry})
+    if arm.is_anthropic():
+        # Anthropic Messages (#2040): the key goes only in x-api-key, never as
+        # a Bearer token, and the model is exact so it has a price row. The
+        # price is read at preflight, not here.
+        auth = entry.get("auth") or {}
+        if str(auth.get("header") or "").lower() != "x-api-key" or auth.get("scheme"):
+            raise RegistryError(f"{name}: Anthropic Messages needs auth = "
+                                '{ env = "ANTHROPIC_API_KEY", header = "x-api-key" } with no scheme')
+        if not entry.get("model"):
+            raise RegistryError(f"{name}: Anthropic Messages needs an exact model")
+        return arm
     if set(entry) & {"max_output_tokens", "thinking"} and not arm.supports_bounded_attempt(name):
-        raise RegistryError(f"{name}: output and thinking controls require native DeepSeek")
+        raise RegistryError(
+            f"{name}: output and thinking controls require native DeepSeek or Anthropic Messages")
     return arm

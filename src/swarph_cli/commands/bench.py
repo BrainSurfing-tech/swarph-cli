@@ -194,7 +194,12 @@ def _build_parser() -> argparse.ArgumentParser:
     r.add_argument("--models", required=True, help="comma list, id[:backend[:label]]")
     r.add_argument("--pack", required=True, help="path to a pack JSON file")
     r.add_argument("--report", choices=["json", "table"], default="table")
-    r.add_argument("--providers", default=None, help="TOML provider registry (env-var names only)")
+    r.add_argument("--providers", default=None,
+                   help="TOML provider registry (env-var names only). Entries: typed or semantic "
+                        "HTTP, openai decisions, native DeepSeek, and anthropic (Anthropic "
+                        "Messages: base_url https://api.anthropic.com, path /v1/messages, "
+                        "auth header x-api-key, env ANTHROPIC_API_KEY, egress external); "
+                        "see docs/examples/bench_providers.toml")
     r.add_argument("--max-usd", type=_usd, default=None, help="hard run-wide metered spend ceiling")
     r.add_argument("--max-usd-per-arm", type=_usd, default=None, help="hard metered ceiling per arm")
     r.add_argument("--max-tokens", type=int, default=None, help="hard run-wide metered token ceiling")
