@@ -70,7 +70,11 @@ def test_parse_models_keeps_signal_payload():
     ]
 
 
-def test_signal_run_reports_per_cell_then_pooled():
+def test_signal_run_reports_per_cell_then_pooled(monkeypatch):
+    from swarph_cli.commands import bench as bench_cmd
+    monkeypatch.setattr(
+        bench_cmd.shutil, "which",
+        lambda name: rf"C:\fake\{name}.exe" if name in ("codex", "claude") else None)
     tasks = [
         _task("a", 8, 0.04, "2026-01-01", "CALM", "Tech", "UP"),
         _task("b", 8, 0.03, "2026-01-02", "CALM", "Tech", "UP"),

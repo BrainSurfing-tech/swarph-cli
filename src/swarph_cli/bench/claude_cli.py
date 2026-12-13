@@ -37,6 +37,7 @@ class CliResult:
     api_key_source: Optional[str]
     cost_equiv: Optional[float]
     error: Optional[str] = None
+    never_started: bool = False
 
 
 def build_argv(model_id: str, system: str) -> list:
@@ -152,7 +153,20 @@ def route_refusal(*, status_runner=subprocess.run) -> Optional[str]:
         clean_env(dict(os.environ)), status_runner=status_runner)
 
 
-def call(model_id: str, prompt: str, system: str, *, runner=subprocess.run, timeout: int = 300) -> CliResult:
-    p = runner(build_argv(model_id, system), input=prompt, capture_output=True, text=True,
-               env=clean_env(dict(os.environ)), timeout=timeout)
-    return parse_stream((p.stdout or "").splitlines())
+def call(model_id: str, prompt: str, system: str, *, runner=None, spawn=None,
+         timeout: int = 300) -> CliResult:
+    argv = build_argv(model_id, system)
+    env = clean_env(dict(os.environ))
+    # A supplied runner is a completed-run double. It cannot prove the child
+    # never existed, so an error from it stays a normal result.
+    if runner is not None:
+        p = runner(argv, input=prompt, capture_output=True, text=True, env=env, timeout=timeout)
+        return parse_stream((p.stdout or "").splitlines())
+    try:
+        proc = (spawn or subprocess.Popen)(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=env, text=True)
+    except OSError as exc:
+        return CliResult("", 0, 0, None, None, error=str(exc), never_started=True)
+    stdout, _stderr = proc.communicate(input=prompt, timeout=timeout)
+    return parse_stream((stdout or "").splitlines())

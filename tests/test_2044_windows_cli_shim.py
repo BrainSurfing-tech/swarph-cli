@@ -83,26 +83,136 @@ def test_preflight_keeps_an_exe_and_a_non_windows_resolution(monkeypatch):
     assert runnable == spec and warnings == []
 
 
-@pytest.mark.parametrize("exc", [
-    FileNotFoundError(2, "file not found", "codex"),
-    OSError(2, "file not found"),
-    PermissionError(13, "access"),
-])
-def test_a_process_that_never_starts_stops_the_arm_and_is_not_counted(exc):
+def _creation_failure(model, prompt, system):
+    from swarph_cli.bench import claude_cli as claude
+
+    def spawn(argv, **kwargs):
+        raise FileNotFoundError(2, "file not found", argv[0])
+
+    return claude.call(model, prompt, system, spawn=spawn)
+
+
+@pytest.mark.parametrize("caps", [{"max_calls": 1}, {"max_codex_calls": 1}])
+def test_a_completed_child_and_a_cleanup_error_count_and_honor_the_cap(caps):
     calls = []
 
-    def boom(model, prompt, system):
+    def completed(model, prompt, system):
         calls.append(model)
-        raise exc
+        return "YES"
+
+    def cleanup(model, prompt, system):
+        calls.append(model)
+        raise PermissionError(13, "cleanup")
+
+    specs = [
+        ModelSpec("codex-done", "codex", arm=SubscriptionBackend(call_fn=completed)),
+        ModelSpec("codex-cleanup", "codex", arm=SubscriptionBackend(call_fn=cleanup)),
+    ]
+    result = run_pack(specs, _pack(1), {"codex": SubscriptionBackend()}, sleeper=_no_sleep, **caps)
+    assert calls == ["codex-done"]
+    assert result["detail"]["codex-done"][0]["not_run"] is None
+    assert result["detail"]["codex-cleanup"][0]["not_run"] == "call_cap"
+    assert result["admission"]["subscription_attempts_by_cli"]["codex"] == 1
+
+    # The creation-failure control still refunds, and the second task does not launch.
+    launched = []
+
+    def missing(model, prompt, system):
+        launched.append(model)
+        return _creation_failure(model, prompt, system)
+
+    refunded = run_pack(
+        [ModelSpec("codex-missing", "codex", arm=SubscriptionBackend(call_fn=missing))],
+        _pack(2), {"codex": SubscriptionBackend()}, sleeper=_no_sleep,
+    )
+    assert launched == ["codex-missing"]
+    assert [r["not_run"] for r in refunded["detail"]["codex-missing"]] == ["never started"] * 2
+    assert refunded["admission"]["subscription_attempts_by_cli"]["codex"] == 0
+
+
+def test_cleanup_after_a_completed_codex_child_stays_counted(tmp_path, monkeypatch):
+    import swarph_cli.bench.codex_cli as codex
+
+    home = tmp_path / "codex"
+    home.mkdir()
+    (home / "auth.json").write_text('{"auth_mode": "chatgpt"}', encoding="utf-8")
+
+    class _Dir:
+        def __enter__(self):
+            return str(tmp_path / "cwd")
+
+        def __exit__(self, *args):
+            raise PermissionError(13, "cleanup")
+
+    monkeypatch.setattr(codex.tempfile, "TemporaryDirectory", lambda *a, **k: _Dir())
+    seen = []
+
+    def runner(argv, **kwargs):
+        seen.append(argv)
+        return type("P", (), {"stdout": "", "stderr": ""})()
+
+    calls = []
+
+    def call_fn(model, prompt, system):
+        calls.append(model)
+        return codex.call(model, prompt, system, runner=runner, env={"CODEX_HOME": str(home)})
 
     result = run_pack(
-        [ModelSpec("codex-model", "codex")], _pack(2),
-        {"codex": SubscriptionBackend(call_fn=boom)}, sleeper=_no_sleep,
+        [ModelSpec("codex-model", "codex", arm=SubscriptionBackend(call_fn=call_fn))],
+        _pack(1), {"codex": SubscriptionBackend()}, sleeper=_no_sleep, max_codex_calls=1,
     )
+    assert seen and seen[0][0] == "codex"
     assert calls == ["codex-model"]
-    assert [r["not_run"] for r in result["detail"]["codex-model"]] == ["never started", "never started"]
-    assert result["admission"]["subscription_attempts_by_cli"]["codex"] == 0
-    assert result["admission"]["subscription_attempts"] == 0
+    assert result["admission"]["subscription_attempts_by_cli"]["codex"] == 1
+    assert result["detail"]["codex-model"][0]["not_run"] != "never started"
+
+
+def test_an_oserror_after_spawn_stays_counted(tmp_path):
+    import swarph_cli.bench.codex_cli as codex
+
+    home = tmp_path / "codex"
+    home.mkdir()
+    (home / "auth.json").write_text('{"auth_mode": "chatgpt"}', encoding="utf-8")
+    calls = []
+
+    class _Proc:
+        def communicate(self, input=None, timeout=None):
+            raise OSError("pipe closed after spawn")
+
+    def spawn(argv, **kwargs):
+        calls.append(argv)
+        return _Proc()
+
+    def call_fn(model, prompt, system):
+        return codex.call(model, prompt, system, spawn=spawn, env={"CODEX_HOME": str(home)})
+
+    result = run_pack(
+        [ModelSpec("codex-model", "codex", arm=SubscriptionBackend(call_fn=call_fn))],
+        _pack(1), {"codex": SubscriptionBackend()}, sleeper=_no_sleep, max_codex_calls=1,
+    )
+    assert calls and calls[0][0] == "codex"
+    assert result["admission"]["subscription_attempts_by_cli"]["codex"] == 1
+    assert result["detail"]["codex-model"][0]["not_run"] != "never started"
+
+    from swarph_cli.bench import claude_cli as claude
+
+    def claude_spawn(argv, **kwargs):
+        return _Proc()
+
+    try:
+        claude.call("claude-haiku", "q", "s", spawn=claude_spawn)
+    except OSError as exc:
+        assert "pipe closed" in str(exc)
+    else:
+        raise AssertionError("post-spawn I/O error did not surface")
+
+    def missing(argv, **kwargs):
+        raise FileNotFoundError(2, "file not found", argv[0])
+
+    created = codex.call("codex-model", "p", "s", spawn=missing, env={"CODEX_HOME": str(home)})
+    assert created.never_started is True
+    created = claude.call("claude-haiku", "q", "s", spawn=missing)
+    assert created.never_started is True
 
 
 def test_a_later_error_still_counts_and_does_not_stop_the_arm():

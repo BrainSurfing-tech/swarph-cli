@@ -12,6 +12,20 @@ import pytest
 
 import swarph_cli.bench.claude_cli as C
 from swarph_cli.bench.backends import SubscriptionBackend
+
+
+@pytest.fixture(autouse=True)
+def _cli_resolution_ignores_the_host_path(monkeypatch):
+    import swarph_cli.bench.runner as runner
+    from swarph_cli.commands import bench as bench_cmd
+
+    def which(name):
+        if name in ("codex", "claude"):
+            return rf"C:\fake\{name}.exe"
+        return None
+
+    monkeypatch.setattr(runner.shutil, "which", which)
+    monkeypatch.setattr(bench_cmd.shutil, "which", which)
 from swarph_cli.bench.claude_cli import _managed_root as real_managed_root
 from swarph_cli.bench.runner import ModelSpec, preflight, run_pack
 from swarph_cli.commands.bench import _build_parser

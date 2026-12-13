@@ -214,7 +214,11 @@ def test_the_pricing_PATH_works_for_a_mistral_key_without_the_cache(monkeypatch)
 #
 # Asserted over EVERY backend rather than over mistral specifically: a test that
 # names one lane cannot catch the next lane somebody forgets.
-def test_every_backend_class_is_actually_SELECTABLE():
+def test_every_backend_class_is_actually_SELECTABLE(monkeypatch):
+    from swarph_cli.commands import bench as bench_cmd
+    monkeypatch.setattr(
+        bench_cmd.shutil, "which",
+        lambda name: rf"C:\fake\{name}.exe" if name in ("codex", "claude") else None)
     import inspect
     from swarph_cli.bench import backends as backends_mod
     from swarph_cli.commands.bench import _default_backends, _provider_arm
@@ -259,7 +263,11 @@ def test_every_backend_class_is_actually_SELECTABLE():
     )
 
 
-def test_the_existing_metered_key_still_means_GEMINI():
+def test_the_existing_metered_key_still_means_GEMINI(monkeypatch):
+    from swarph_cli.commands import bench as bench_cmd
+    monkeypatch.setattr(
+        bench_cmd.shutil, "which",
+        lambda name: rf"C:\fake\{name}.exe" if name in ("codex", "claude") else None)
     """>>> THE CONTROL, and it guards a real hazard. <<<
 
     The lazy way to wire mistral would have been to rebind `metered`. Every

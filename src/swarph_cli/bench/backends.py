@@ -329,13 +329,6 @@ class SubscriptionBackend:
         t0 = time.time()
         try:
             raw = self._call_fn(model_id, prompt, system)
-        except OSError as exc:
-            # The process was not created. The runner does not count this as a launch.
-            return BackendResult(
-                text="", tokens_in=0, tokens_thought=0, tokens_out=0,
-                latency_s=round(time.time() - t0, 2), estimated=True, error=str(exc),
-                never_started=True,
-            )
         except Exception as exc:
             return BackendResult(
                 text="", tokens_in=0, tokens_thought=0, tokens_out=0,
@@ -364,6 +357,7 @@ class SubscriptionBackend:
             latency_s=latency_s,
             estimated=False,
             error=err,
+            never_started=bool(getattr(raw, "never_started", False)),
         )
 
 
