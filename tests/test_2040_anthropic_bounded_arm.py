@@ -1,0 +1,543 @@
+"""Card #2040: the bounded Anthropic Messages bench arm.
+
+Transport doubles only. No test here reaches Anthropic, LiteLLM or any other
+host: the autouse guard makes every real socket connect raise, and
+``test_socket_guard_is_live`` shows the guard fires on the real urllib path.
+The price comes from the real ``swarph_shared.llm_cost.fetch_price_base``
+reading a fresh fixture cache, so no price fetch is attempted either.
+"""
+import json
+import socket
+from decimal import Decimal
+
+import pytest
+
+from swarph_cli.bench import backends as bk
+from swarph_cli.bench.backends import ANTHROPIC_PRICE_SOURCE, HttpBackend
+from swarph_cli.bench.providers import RegistryError, load_registry, provider_arm
+from swarph_cli.bench.runner import ModelSpec, preflight, run_pack
+from swarph_cli.commands.bench import run_bench
+
+KEY_ENV = "ANTHROPIC_API_KEY"
+DUMMY_KEY = "dummy-2040-key-not-real"
+SECOND_DUMMY = "second-dummy-2040"
+CANARY = "BODY-CANARY-2040"
+SYSTEM = "Return YES"
+OPUS = "claude-opus-5-5"
+# LiteLLM's unit: USD per token. $4 / $20 per 1M.
+PRICE_BASE = {
+    OPUS: {
+        "litellm_provider": "anthropic",
+        "input_cost_per_token": 4e-06,
+        "output_cost_per_token": 2e-05,
+        "cache_read_input_token_cost": 4e-07,
+        "cache_creation_input_token_cost": 5e-06,
+        "cache_creation_input_token_cost_above_1hr": 8e-06,
+    },
+    "claude-listed-without-price": {"litellm_provider": "anthropic", "mode": "chat"},
+}
+REGISTRY = """
+[opus]
+kind = "semantic"
+base_url = "https://api.anthropic.com"
+path = "/v1/messages"
+model = "%s"
+max_output_tokens = 600
+thinking = true
+auth = { env = "ANTHROPIC_API_KEY", header = "x-api-key" }
+"""
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch, tmp_path):
+    """Every real connect raises; the price base is a fresh local fixture."""
+    hits = []
+
+    def refuse(*args, **kwargs):
+        hits.append(args)
+        raise RuntimeError("real socket refused by the #2040 test guard")
+
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket.socket, "connect_ex", refuse)
+    from swarph_shared import llm_cost
+    cache = tmp_path / "llm_price_base.json"
+    cache.write_text(json.dumps(PRICE_BASE))
+    monkeypatch.setattr(llm_cost, "CACHE_PATH", cache)
+    monkeypatch.setenv(KEY_ENV, DUMMY_KEY)
+    return hits
+
+
+def _pack(*prompts):
+    return {"theme": "anthropic", "system": SYSTEM, "tasks": [
+        {"id": f"item-{i}", "type": "categorical", "expected": "YES", "prompt": p}
+        for i, p in enumerate(prompts)
+    ]}
+
+
+class Double:
+    """POST /v1/messages double. Records what the arm put on the wire."""
+
+    def __init__(self, *replies):
+        self.replies = iter(replies)
+        self.calls = []
+
+    def __call__(self, endpoint, headers, raw):
+        self.calls.append({"endpoint": endpoint, "headers": dict(headers), "raw": raw,
+                           "body": json.loads(raw)})
+        reply = next(self.replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+def _ok(usage, text="YES"):
+    return 200, "OK", json.dumps({
+        "type": "message", "role": "assistant", "model": OPUS,
+        "content": [{"type": "thinking", "thinking": ""}, {"type": "text", "text": text}],
+        "stop_reason": "end_turn", "usage": usage,
+    }).encode()
+
+
+def _arm(double, model=OPUS, **config):
+    config.setdefault("thinking", True)
+    return HttpBackend(
+        name="opus", kind="semantic", base_url="https://api.anthropic.com",
+        path="/v1/messages", model=model, max_output_tokens=600,
+        auth={"env": KEY_ENV, "header": "x-api-key"}, transport=double, **config)
+
+
+def _run(arm, *prompts, **caps):
+    return run_pack([ModelSpec("opus", "provider", arm=arm)], _pack(*prompts), {},
+                    sleeper=lambda _: None, **caps)
+
+
+def _bound(prompt, system=SYSTEM):
+    return 1024 + len(system.encode()) + len(prompt.encode())
+
+
+def _usd(tokens_in, generated):
+    return (tokens_in * 4 + generated * 20) / 1_000_000
+
+
+# --- admission and the reservation -------------------------------------------------
+
+def test_priced_arm_is_admitted_under_max_usd():
+    spec = ModelSpec("opus", "provider", arm=_arm(Double()))
+    runnable, warnings = preflight([spec], {}, max_usd=1)
+    assert runnable == [spec]
+    assert warnings == []
+
+
+def test_price_is_the_llm_cost_row_converted_to_per_million():
+    arm = _arm(Double())
+    assert arm.anthropic_prices(OPUS) == (Decimal("4"), Decimal("20"))
+    attempt = arm.bounded_attempt("opus", "short", SYSTEM)
+    assert attempt.prices == (Decimal("4"), Decimal("20"))
+    assert attempt.source == ANTHROPIC_PRICE_SOURCE
+
+
+def test_price_is_pinned_once_per_model(monkeypatch):
+    from swarph_shared import llm_cost
+    reads = []
+    real = llm_cost.fetch_price_base
+
+    def counted(**kwargs):
+        reads.append(1)
+        return real(**kwargs)
+
+    monkeypatch.setattr(llm_cost, "fetch_price_base", counted)
+    double = Double(*[_ok({"input_tokens": 9, "output_tokens": 3})] * 3)
+    _run(_arm(double), "a", "b", "c", max_usd=1)
+    assert len(double.calls) == 3
+    assert len(reads) == 1
+
+
+def test_reserves_input_bound_plus_max_tokens_at_the_pinned_price():
+    double = Double(TimeoutError("provider may still be billing"))
+    output = _run(_arm(double), "short", max_usd=1)
+    entry = output["admission"]["ledger"][0]
+    assert entry["reserved_tokens"] == _bound("short") + 600
+    assert entry["reserved_usd"] == pytest.approx(_usd(_bound("short"), 600))
+    # Unknown usage: the whole reservation stays charged.
+    assert entry["accounted_usd"] == entry["reserved_usd"]
+    assert not entry["usage_verified"]
+    assert output["detail"]["opus"][0]["error"]
+
+
+def test_reservation_refuses_an_attempt_the_cap_cannot_cover():
+    double = Double()
+    cap = _usd(_bound("short"), 600) * 0.99
+    output = _run(_arm(double), "short", max_usd=cap)
+    assert double.calls == []
+    assert output["detail"]["opus"][0]["not_run"] == "spend_cap"
+
+
+def test_verified_usage_reconciles_to_the_measured_cost():
+    double = Double(_ok({"input_tokens": 30, "output_tokens": 40}))
+    output = _run(_arm(double), "short", max_usd=1)
+    entry = output["admission"]["ledger"][0]
+    assert entry["usage_verified"]
+    assert entry["accounted_tokens"] == 70
+    assert entry["accounted_usd"] == pytest.approx(_usd(30, 40))
+    assert output["admission"]["accounted_usd"] == pytest.approx(_usd(30, 40))
+    row = output["detail"]["opus"][0]
+    assert (row["tokens_in"], row["tokens_out"], row["text"]) == (30, 40, "YES")
+    assert output["board"][0]["price_source"] == ANTHROPIC_PRICE_SOURCE
+
+
+# --- the wire: body and headers ----------------------------------------------------
+
+def test_request_body_and_headers():
+    double = Double(_ok({"input_tokens": 9, "output_tokens": 3}))
+    _run(_arm(double), "short", max_usd=1)
+    (call,) = double.calls
+    assert call["endpoint"] == "https://api.anthropic.com/v1/messages"
+    assert call["headers"]["x-api-key"] == DUMMY_KEY
+    assert call["headers"]["anthropic-version"] == "2023-06-01"
+    assert "Authorization" not in call["headers"]
+    body = call["body"]
+    assert set(body) == {"model", "max_tokens", "messages", "system", "thinking"}
+    assert body["model"] == OPUS
+    assert body["max_tokens"] == 600
+    assert body["thinking"] == {"type": "adaptive"}
+    assert body["system"] == SYSTEM
+    assert body["messages"] == [{"role": "user", "content": "short"}]
+    assert b"budget_tokens" not in call["raw"]
+    assert b"cache_control" not in call["raw"]
+
+
+def test_thinking_off_omits_the_field_and_keeps_max_tokens():
+    double = Double(_ok({"input_tokens": 9, "output_tokens": 3}))
+    _run(_arm(double, thinking=False), "short", max_usd=1)
+    body = double.calls[0]["body"]
+    assert "thinking" not in body
+    assert body["max_tokens"] == 600
+
+
+def test_key_is_read_from_the_env_name_at_dispatch(monkeypatch):
+    monkeypatch.setenv(KEY_ENV, SECOND_DUMMY)
+    double = Double(_ok({"input_tokens": 9, "output_tokens": 3}))
+    _run(_arm(double), "short", max_usd=1)
+    assert double.calls[0]["headers"]["x-api-key"] == SECOND_DUMMY
+
+
+def test_missing_key_is_skipped_at_preflight(monkeypatch):
+    monkeypatch.delenv(KEY_ENV)
+    spec = ModelSpec("opus", "provider", arm=_arm(Double()))
+    runnable, warnings = preflight([spec], {}, max_usd=1)
+    assert runnable == []
+    assert any(KEY_ENV in w for w in warnings)
+
+
+# --- usage over the reservation ----------------------------------------------------
+
+@pytest.mark.parametrize("usage", [
+    {"input_tokens": 5000, "output_tokens": 3},   # input above the byte bound
+    {"input_tokens": 9, "output_tokens": 601},    # output above max_tokens
+])
+def test_usage_over_the_reservation_aborts_the_run(usage):
+    double = Double(_ok(usage))
+    output = _run(_arm(double), "short", "next", max_usd=1)
+    assert len(double.calls) == 1
+    assert output["partial"] == "provider_bound_violation"
+    assert output["aborted"]
+    assert [r["not_run"] for r in output["detail"]["opus"]] == [
+        "provider_bound_violation", "aborted"]
+
+
+# --- cache -------------------------------------------------------------------------
+
+@pytest.mark.parametrize("field", ["cache_creation_input_tokens", "cache_read_input_tokens"])
+@pytest.mark.parametrize("value", [1, 4096, "7", True, -1])
+def test_cache_tokens_are_refused_and_stop_the_run(field, value):
+    double = Double(_ok({"input_tokens": 9, "output_tokens": 3, field: value}))
+    output = _run(_arm(double), "short", "next", max_usd=1)
+    assert len(double.calls) == 1
+    rows = output["detail"]["opus"]
+    assert rows[0]["error"].startswith("billing:cache_tokens")
+    assert rows[0]["text"] == ""
+    assert output["aborted"]
+    entry = output["admission"]["ledger"][0]
+    assert not entry["usage_verified"]
+    assert entry["accounted_usd"] == entry["reserved_usd"]
+
+
+@pytest.mark.parametrize("cache", [{}, {"cache_creation_input_tokens": 0,
+                                        "cache_read_input_tokens": None}])
+def test_absent_or_zero_cache_fields_count_as_zero(cache):
+    double = Double(_ok({"input_tokens": 9, "output_tokens": 3, **cache}))
+    output = _run(_arm(double), "short", max_usd=1)
+    assert output["admission"]["ledger"][0]["usage_verified"]
+    assert output["detail"]["opus"][0]["error"] is None
+
+
+# --- non-2xx -----------------------------------------------------------------------
+
+STATUSES = [
+    (400, "Bad Request"), (401, "Unauthorized"), (429, "Too Many Requests"),
+    (500, "Internal Server Error"), (529, "Overloaded"),
+]
+
+
+@pytest.mark.parametrize("status,reason", STATUSES)
+def test_non_2xx_is_status_and_reason_without_the_body(status, reason, capsys, caplog):
+    body = json.dumps({"type": "error", "error": {"type": "x", "message": CANARY}}).encode()
+    double = Double((status, reason, body))
+    output = _run(_arm(double), "short", max_usd=1)
+    row = output["detail"]["opus"][0]
+    assert row["error"] == f"HTTP {status} {reason}"
+    captured = capsys.readouterr()
+    for text in (json.dumps(output), captured.out, captured.err, caplog.text):
+        assert CANARY not in text
+        assert DUMMY_KEY not in text
+
+
+def test_a_key_echoed_in_the_reason_is_redacted():
+    double = Double((401, f"bad key {DUMMY_KEY}", b""))
+    output = _run(_arm(double), "short", max_usd=1)
+    assert DUMMY_KEY not in json.dumps(output)
+    assert output["detail"]["opus"][0]["error"] == f"HTTP 401 bad key <redacted:{KEY_ENV}>"
+
+
+@pytest.mark.parametrize("status,reason", [(429, "Too Many Requests"), (529, "Overloaded")])
+def test_rate_limit_and_overload_keep_the_whole_reservation(status, reason):
+    double = Double((status, reason, b'{"type":"error"}'), (status, reason, b"{}"))
+    output = _run(_arm(double), "short", "again", max_usd=1)
+    assert len(double.calls) == 2
+    reserved = _usd(_bound("short"), 600) + _usd(_bound("again"), 600)
+    assert output["admission"]["accounted_usd"] == pytest.approx(reserved)
+    for entry in output["admission"]["ledger"]:
+        assert not entry["usage_verified"]
+        assert entry["accounted_usd"] == entry["reserved_usd"]
+
+
+# --- an unpriced model fails closed ------------------------------------------------
+
+@pytest.mark.parametrize("model", ["claude-listed-without-price", "claude-not-in-the-base"])
+@pytest.mark.parametrize("cap", [{"max_usd": 1}, {"max_usd_per_arm": 1}, {"max_tokens": 10**6},
+                                 {"max_calls": 5}])
+def test_unpriced_model_is_refused_under_a_cap(model, cap):
+    double = Double()
+    spec = ModelSpec("opus", "provider", arm=_arm(double, model=model))
+    runnable, warnings = preflight([spec], {}, **cap)
+    assert runnable == []
+    assert any("no proven single-attempt cost bound" in w for w in warnings)
+    output = run_pack([spec], _pack("short"), {}, **cap)
+    assert double.calls == []
+    assert output["detail"]["opus"][0]["not_run"] == "uncapped_backend"
+
+
+def test_price_base_failure_is_unpriced(monkeypatch):
+    from swarph_shared import llm_cost
+
+    def no_base(**kwargs):
+        raise llm_cost.PriceFetchError("no live fetch and no usable cache")
+
+    monkeypatch.setattr(llm_cost, "fetch_price_base", no_base)
+    spec = ModelSpec("opus", "provider", arm=_arm(Double()))
+    runnable, _ = preflight([spec], {}, max_usd=1)
+    assert runnable == []
+
+
+@pytest.mark.parametrize("rate", [0.0, -4e-06, float("nan"), float("inf")])
+def test_nonpositive_or_nonfinite_rate_is_unpriced(monkeypatch, rate):
+    from swarph_shared import llm_cost
+    row = llm_cost.PriceRow(input=rate, output=2e-05)
+    monkeypatch.setattr(llm_cost, "fetch_price_base", lambda **kw: {OPUS: row})
+    assert _arm(Double()).anthropic_prices(OPUS) is None
+
+
+def test_partner_rows_are_not_first_party_prices(monkeypatch):
+    from swarph_shared import llm_cost
+    row = llm_cost.PriceRow(input=4e-06, output=2e-05)
+    monkeypatch.setattr(llm_cost, "fetch_price_base",
+                        lambda **kw: {f"vertex_ai/{OPUS}": row, f"bedrock/{OPUS}": row})
+    assert _arm(Double()).anthropic_prices(OPUS) is None
+    monkeypatch.setattr(llm_cost, "fetch_price_base", lambda **kw: {f"anthropic/{OPUS}": row})
+    assert _arm(Double()).anthropic_prices(OPUS) == (Decimal("4"), Decimal("20"))
+
+
+# --- the input bound ---------------------------------------------------------------
+
+def test_input_bound_counts_utf8_bytes_of_system_and_prompt():
+    prompt = "é" * 10 + "🙂"
+    attempt = _arm(Double()).bounded_attempt("opus", prompt, SYSTEM)
+    assert attempt.input_limit == 1024 + len(SYSTEM) + 20 + 4
+    assert attempt.output_limit == 600
+
+
+def test_prompt_over_the_input_ceiling_is_never_sent():
+    huge = "x" * 100_000
+    double = Double()
+    output = _run(_arm(double), huge, max_usd=100)
+    assert double.calls == []
+    assert output["detail"]["opus"][0]["not_run"] == "uncapped_backend"
+    result = _arm(double).generate("opus", huge, SYSTEM)
+    assert double.calls == []
+    assert "exceeds 100000" in result.error
+
+
+# --- egress ------------------------------------------------------------------------
+
+def test_on_box_only_refuses_without_allow_egress_and_admits_with_it():
+    arm = _arm(Double())
+    assert arm.egress == "external"
+    spec = ModelSpec("opus", "provider", provider="opus", arm=arm)
+    pack = {"egress": "on_box_only"}
+    runnable, warnings = preflight([spec], {}, pack=pack, max_usd=1)
+    assert runnable == []
+    assert any("on_box_only" in w and "--allow-egress opus" in w for w in warnings)
+    named, quiet = preflight([spec], {}, pack=pack, allow_egress={"opus"}, max_usd=1)
+    assert named == [spec]
+    assert quiet == []
+
+
+def test_registry_entry_is_external_and_cannot_claim_local(tmp_path):
+    reg = tmp_path / "p.toml"
+    reg.write_text(REGISTRY % OPUS)
+    entry = load_registry(reg)["opus"]
+    assert entry["egress"] == "external"
+    reg.write_text(REGISTRY % OPUS + 'egress = "local"\n')
+    with pytest.raises(RegistryError):
+        load_registry(reg)
+
+
+def test_cli_on_box_only_pack_refuses_then_allows(tmp_path, monkeypatch, capsys):
+    reg = tmp_path / "p.toml"
+    reg.write_text(REGISTRY % OPUS)
+    pack = tmp_path / "pack.json"
+    pack.write_text(json.dumps({**_pack("short"), "egress": "on_box_only"}))
+    sent = []
+    _fake_opener(monkeypatch, sent, 200, "OK", _ok({"input_tokens": 9, "output_tokens": 3})[2])
+    argv = ["run", "--models", "provider:opus", "--pack", str(pack), "--providers", str(reg),
+            "--max-usd", "1", "--report", "json"]
+    assert run_bench(argv) == 1
+    assert "--allow-egress opus" in capsys.readouterr().err
+    assert sent == []
+    assert run_bench(argv + ["--allow-egress", "opus"]) == 0
+    assert len(sent) == 1
+
+
+# --- registry ----------------------------------------------------------------------
+
+def test_example_registry_has_the_anthropic_entry():
+    entry = load_registry("docs/examples/bench_providers.toml")["opus"]
+    assert entry["base_url"] == "https://api.anthropic.com"
+    assert entry["path"] == "/v1/messages"
+    assert entry["auth"] == {"env": KEY_ENV, "header": "x-api-key"}
+    assert entry["model"] == OPUS
+    arm = provider_arm("opus", entry, None)
+    assert arm.is_anthropic()
+    assert arm.supports_bounded_attempt("opus")
+
+
+def test_path_defaults_to_messages_for_the_anthropic_base(tmp_path):
+    reg = tmp_path / "p.toml"
+    reg.write_text((REGISTRY % OPUS).replace('path = "/v1/messages"\n', ""))
+    assert load_registry(reg)["opus"]["path"] == "/v1/messages"
+
+
+@pytest.mark.parametrize("auth", [
+    'auth = { env = "ANTHROPIC_API_KEY", header = "Authorization", scheme = "Bearer" }',
+    'auth = { env = "ANTHROPIC_API_KEY", header = "x-api-key", scheme = "Bearer" }',
+    "",
+])
+def test_registry_refuses_any_other_key_placement(tmp_path, auth):
+    reg = tmp_path / "p.toml"
+    reg.write_text((REGISTRY % OPUS).replace(
+        'auth = { env = "ANTHROPIC_API_KEY", header = "x-api-key" }', auth))
+    with pytest.raises(RegistryError, match="x-api-key"):
+        provider_arm("opus", load_registry(reg)["opus"], None)
+
+
+def test_registry_refuses_an_anthropic_entry_without_a_model(tmp_path):
+    reg = tmp_path / "p.toml"
+    reg.write_text((REGISTRY % OPUS).replace(f'model = "{OPUS}"\n', ""))
+    with pytest.raises(RegistryError, match="exact model"):
+        provider_arm("opus", load_registry(reg)["opus"], None)
+
+
+def test_help_lists_the_anthropic_provider(capsys):
+    with pytest.raises(SystemExit):
+        run_bench(["run", "--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "anthropic" in out
+    assert "x-api-key" in out
+    assert "https://api.anthropic.com" in out
+
+
+# --- the real urllib path, with no socket ------------------------------------------
+
+class _Resp:
+    def __init__(self, status, reason, raw):
+        self.status, self.reason, self._raw = status, reason, raw
+
+    def read(self):
+        return self._raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _fake_opener(monkeypatch, sent, status, reason, raw):
+    def open_(req, timeout=None):
+        sent.append({"url": req.full_url, "headers": dict(req.header_items()),
+                     "body": json.loads(req.data)})
+        return _Resp(status, reason, raw)
+
+    monkeypatch.setattr(bk._AUTH_HTTP_OPENER, "open", open_)
+
+
+def test_cli_run_end_to_end_through_the_real_send_path(tmp_path, monkeypatch, capsys):
+    reg = tmp_path / "p.toml"
+    reg.write_text(REGISTRY % OPUS)
+    pack = tmp_path / "pack.json"
+    pack.write_text(json.dumps(_pack("short")))
+    sent = []
+    _fake_opener(monkeypatch, sent, 200, "OK", _ok({"input_tokens": 30, "output_tokens": 40})[2])
+    rc = run_bench(["run", "--models", "provider:opus", "--pack", str(pack),
+                    "--providers", str(reg), "--max-usd", "1", "--report", "json"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    (req,) = sent
+    assert req["url"] == "https://api.anthropic.com/v1/messages"
+    headers = {k.lower(): v for k, v in req["headers"].items()}
+    assert headers["x-api-key"] == DUMMY_KEY
+    assert headers["anthropic-version"] == "2023-06-01"
+    assert req["body"]["max_tokens"] == 600
+    assert req["body"]["thinking"] == {"type": "adaptive"}
+    result = json.loads(out)
+    assert result["admission"]["accounted_usd"] == pytest.approx(_usd(30, 40))
+    assert DUMMY_KEY not in out
+
+
+def test_socket_guard_is_live(no_network):
+    """Positive control: with no double, the arm reaches urllib and the guard."""
+    arm = _arm(None)
+    result = arm.generate("opus", "short", SYSTEM)
+    assert no_network, "the arm did not try to connect, so the guard proved nothing"
+    assert "refused by the #2040 test guard" in result.error
+    assert result.tokens_in == 0 and not result.usage_verified
+
+
+@pytest.mark.parametrize("change", [
+    lambda w: {**w, "max_tokens": 128000},
+    lambda w: {**w, "thinking": {"type": "enabled", "budget_tokens": 1}},
+    lambda w: {**w, "cache_control": {"type": "ephemeral"}},
+    lambda w: {k: v for k, v in w.items() if k != "max_tokens"},
+])
+def test_outbound_scrub_cannot_change_the_bounded_controls(monkeypatch, change):
+    real = bk.encode_outbound_json
+
+    def altered(body, **kwargs):
+        return json.dumps(change(json.loads(real(body, **kwargs)))).encode()
+
+    monkeypatch.setattr(bk, "encode_outbound_json", altered)
+    double = Double()
+    with pytest.raises(ValueError, match="scrub changed bounded generation controls"):
+        _arm(double).bounded_attempt("opus", "short", SYSTEM)
+    assert double.calls == []
