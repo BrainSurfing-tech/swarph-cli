@@ -32,9 +32,12 @@ A Claude `:subscription` arm (`claude -p`, #999) is counted the same way: one
 launch per task without a bench retry, a 300-second child timeout and at most
 56 launches across Claude arms by default (`--max-claude-calls`). Each launch is
 one tool-less turn (`--max-turns 1`, no tools, no MCP servers, no setting
-sources), and a launch whose `apiKeySource` is not `none` aborts the run, so a
-launch is spent on the subscription, never on a metered key. The report's
-`subscription_attempts_by_cli` counts Claude and Codex launches separately.
+sources). The child environment drops `ANTHROPIC_API_KEY` and
+`ANTHROPIC_AUTH_TOKEN`. If a launch still reports an `apiKeySource` other than
+`none`, with or without a result, the run aborts on every arm. That check
+runs after the launch, so it limits a metered leak to one launch; it cannot
+prevent that launch's spend. The report's `subscription_attempts_by_cli`
+counts Claude and Codex launches separately.
 
 Legacy Gemini/Mistral and typed/Decisions HTTP adapters have no proven
 single-attempt cost bound. They remain available *without* hard limits and
