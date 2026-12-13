@@ -54,12 +54,13 @@ def clean_env(env: dict) -> dict:
 
 
 def _is_wsl() -> bool:
+    """True on WSL, and when /proc/version cannot be read: unreadable evidence is not native."""
     if os.environ.get("WSL_DISTRO_NAME"):
         return True
     try:
         return "microsoft" in Path("/proc/version").read_text(encoding="utf-8").lower()
     except OSError:
-        return False
+        return True
 
 
 def _managed_root() -> Optional[Path]:
@@ -97,7 +98,7 @@ def managed_settings_refusal(root: Optional[Path]) -> Optional[str]:
 
 def subscription_route(env: dict, *, status_runner=subprocess.run, timeout: int = 30) -> Optional[str]:
     """None only when `claude auth status` reports a stored claude.ai subscription login on the
-    first-party API, checked BEFORE the model launch (#2039 plan-review #9140). Anything else,
+    first-party API (#2039 plan-review #9140). Anything else,
     including a timeout or non-JSON, is the refusal label. The label is the method and provider
     names only: the status JSON also carries the account's email and org id."""
     try:
@@ -143,12 +144,15 @@ def parse_stream(lines) -> CliResult:
     return out
 
 
-def call(model_id: str, prompt: str, system: str, *, runner=subprocess.run,
-         status_runner=subprocess.run, timeout: int = 300) -> CliResult:
-    env = clean_env(dict(os.environ))
-    refused = managed_settings_refusal(_managed_root()) or subscription_route(env, status_runner=status_runner)
-    if refused:
-        return CliResult("", 0, 0, None, None, error=f"billing:{refused}")
+def route_refusal(*, status_runner=subprocess.run) -> Optional[str]:
+    """The bench's check before a capped claude arm's first launch (#2039): None, or the refusal
+    label. It reads the file-based managed settings and the CLI's own login report, so it does
+    not prove the effective routing; registry, MDM and server-managed policy are not checked."""
+    return managed_settings_refusal(_managed_root()) or subscription_route(
+        clean_env(dict(os.environ)), status_runner=status_runner)
+
+
+def call(model_id: str, prompt: str, system: str, *, runner=subprocess.run, timeout: int = 300) -> CliResult:
     p = runner(build_argv(model_id, system), input=prompt, capture_output=True, text=True,
-               env=env, timeout=timeout)
+               env=clean_env(dict(os.environ)), timeout=timeout)
     return parse_stream((p.stdout or "").splitlines())

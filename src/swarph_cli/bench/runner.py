@@ -206,6 +206,9 @@ class _Admission:
         if self.max_claude_calls is None:
             raise ValueError("a Claude call ceiling is required")
         self.hard = any(x is not None for x in (max_usd, max_usd_per_arm, max_tokens, max_calls))
+        # A claude launch has no proven $ or token bound, so those caps keep it out (#2039).
+        self.spend_capped = any(x is not None for x in (max_usd, max_usd_per_arm, max_tokens))
+        self.route_refusals: list[dict] = []
         self.usd = Decimal(0)
         self.arm_usd: dict[str, Decimal] = {}
         self.tokens = 0
@@ -259,6 +262,7 @@ class _Admission:
     def report(self):
         return {"attempts": len(self.entries), "subscription_attempts": sum(self.cli_calls.values()),
                 "subscription_attempts_by_cli": dict(self.cli_calls),
+                "route_refusals": self.route_refusals,
                 "accounted_usd": float(self.usd), "accounted_metered_tokens": self.tokens,
                 "ledger": self.entries}
 
@@ -310,6 +314,12 @@ def preflight(specs: list[ModelSpec], backends: dict[str, Backend], *,
                     f"pass --allow-egress {who} to override")
                 continue
         supports = getattr(backend, "supports_bounded_attempt", None)
+        if (_subscription_cli(spec, backend) == "claude"
+                and any(x is not None for x in (max_usd, max_usd_per_arm, max_tokens))):
+            warnings.append(f"{spec.label}: a claude subscription arm runs only under launch-count "
+                            "caps (--max-calls, --max-claude-calls); --max-usd, --max-usd-per-arm "
+                            "and --max-tokens skip it")
+            continue
         if hard and not (_subscription_cli(spec, backend) or (supports and supports(spec.id))):
             warnings.append(f"{spec.label}: backend has no proven single-attempt cost bound — skipped")
             continue
@@ -449,6 +459,17 @@ def run_pack(
         codex = cli == "codex"
         price = getattr(backend, "price", None)
         price_source = price.get("source", "") if isinstance(price, dict) else ""
+        if cli == "claude" and admission.spend_capped:
+            partial = arm_stopped = "launch_cap_only"
+        elif cli == "claude" and admission.hard and tasks and not run_aborted:
+            check = getattr(backend, "route_check", None)
+            try:
+                refused = check() if check else "unverified_route"
+            except Exception:
+                refused = "unknown"
+            if refused:
+                admission.route_refusals.append({"arm": spec.label, "refusal": refused})
+                partial = arm_stopped = "route_refused"
         for task in tasks:
             if task["id"] in resumed:
                 rows.append(resumed[task["id"]])

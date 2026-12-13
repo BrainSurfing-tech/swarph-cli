@@ -60,8 +60,8 @@ def _default_backends() -> dict[str, Backend]:
     # (card #999). Without the binary the stub stays, and preflight skips it.
     subscription = SubscriptionBackend()
     if shutil.which("claude"):
-        from swarph_cli.bench.claude_cli import call as claude_call
-        subscription = SubscriptionBackend(call_fn=claude_call)
+        from swarph_cli.bench.claude_cli import call as claude_call, route_refusal
+        subscription = SubscriptionBackend(call_fn=claude_call, route_check=route_refusal)
     # codex on PATH wires its own lane to an isolated `codex exec`. Its own key,
     # like mistral: `id:subscription` keeps meaning claude.
     codex = SubscriptionBackend()

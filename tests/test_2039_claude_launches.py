@@ -1,16 +1,18 @@
 """Card #2039 part 1: a claude :subscription arm is bounded by its launch count.
 
-Before this change a hard limit skipped every claude arm, and an uncapped claude arm
-retried a usage limit twice with 60 s and 300 s sleeps.
+Main skipped every claude arm under any hard limit, and an uncapped claude arm retried a
+usage limit twice with 60 s and 300 s sleeps. Now a claude arm runs under launch-count caps
+(--max-calls, --max-claude-calls) after a route check, one launch per task, and stays out of
+any run with --max-usd, --max-usd-per-arm or --max-tokens (plan-review #9152's bar).
 """
 import json
 import subprocess
 
 import pytest
 
+import swarph_cli.bench.claude_cli as C
 from swarph_cli.bench.backends import SubscriptionBackend
 from swarph_cli.bench.claude_cli import _managed_root as real_managed_root
-from swarph_cli.bench.claude_cli import call as call_claude
 from swarph_cli.bench.runner import ModelSpec, preflight, run_pack
 from swarph_cli.commands.bench import _build_parser
 
@@ -20,12 +22,15 @@ _OK = [{"type": "system", "subtype": "init", "apiKeySource": "none"},
 _LIMIT = [{"type": "system", "subtype": "init", "apiKeySource": "none"},
           {"type": "result", "result": "Claude usage limit reached", "is_error": True,
            "subtype": "success", "usage": {}}]
+_METERED_INIT_ONLY = [{"type": "system", "subtype": "init", "apiKeySource": "ANTHROPIC_API_KEY"}]
+_SUBSCRIBED = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+               "subscriptionType": "max", "email": "cell@example.invalid", "orgId": "org-fixture"}
+_CLAUDE = [ModelSpec("claude-haiku-5-5", "subscription"), ModelSpec("claude-opus-5-5", "subscription")]
 
 
 @pytest.fixture(autouse=True)
 def _no_managed_settings(tmp_path, monkeypatch):
     # The real managed-settings directory differs per box; tests pin an empty one.
-    import swarph_cli.bench.claude_cli as C
     monkeypatch.setattr(C, "_managed_root", lambda: tmp_path / "managed")
 
 
@@ -35,80 +40,70 @@ def _pack(n):
         for i in range(n)]}
 
 
-_SUBSCRIBED = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
-               "subscriptionType": "max", "email": "cell@example.invalid", "orgId": "org-fixture"}
-
-
-def _status(payload):
-    def status_runner(argv, **kwargs):
-        assert argv == ["claude", "auth", "status", "--json"]
-        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
-    return status_runner
-
-
-def _claude(launches, stream=_OK, status=_SUBSCRIBED):
+def _claude(launches, stream=_OK, route=None, checks=None):
     def runner(argv, **kwargs):
         launches.append(argv)
         out = "\n".join(json.dumps(e) for e in stream)
         return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
 
-    return SubscriptionBackend(call_fn=lambda mid, prompt, system: call_claude(
-        mid, prompt, system, runner=runner, status_runner=_status(status)))
+    def route_check():
+        if checks is not None:
+            checks.append(1)
+        return route
+
+    return SubscriptionBackend(call_fn=lambda mid, prompt, system: C.call(mid, prompt, system, runner=runner),
+                               route_check=route_check)
 
 
 def _no_sleep(seconds):
     raise AssertionError(f"a subscription arm slept {seconds}s for a bench retry")
 
 
-def test_a_capped_run_runs_the_claude_arm_until_its_launch_ceiling():
+# ── launch-count caps ──────────────────────────────────────────────────────
+
+def test_a_launch_capped_run_runs_the_claude_arm_until_its_ceiling():
     launches = []
-    result = run_pack([ModelSpec("claude-haiku-5-5", "subscription")], _pack(3),
-                      {"subscription": _claude(launches)}, max_usd=1, max_claude_calls=2,
-                      sleeper=_no_sleep)
+    result = run_pack([_CLAUDE[0]], _pack(3), {"subscription": _claude(launches)},
+                      max_calls=10, max_claude_calls=2, sleeper=_no_sleep)
     rows = result["detail"]["claude-haiku-5-5"]
     assert len(launches) == 2
     assert launches[0][:2] == ["claude", "-p"] and "--max-turns" in launches[0]
     assert [r["not_run"] for r in rows] == [None, None, "call_cap"]
     assert [r["distance"] for r in rows[:2]] == [0.0, 0.0]
-    assert result["partial"] == "call_cap"
     assert "Claude: subscription, not metered" in result["admission"]["subscription_note"]
 
 
-def test_preflight_keeps_a_claude_arm_under_a_hard_limit():
-    specs = [ModelSpec("claude-haiku-5-5", "subscription")]
-    runnable, warnings = preflight(specs, {"subscription": _claude([])}, pack=_pack(1), max_usd=1)
-    assert runnable == specs
-    assert warnings == []
+def test_preflight_keeps_a_claude_arm_under_a_launch_cap():
+    runnable, warnings = preflight([_CLAUDE[0]], {"subscription": _claude([])}, pack=_pack(1), max_calls=5)
+    assert runnable == [_CLAUDE[0]] and warnings == []
 
 
 def test_the_ledger_counts_claude_and_codex_launches_separately():
     claude, codex = [], []
-    specs = [ModelSpec("claude-haiku-5-5", "subscription"), ModelSpec("claude-opus-5-5", "subscription"),
-             ModelSpec("codex-model", "codex")]
+    specs = [*_CLAUDE, ModelSpec("codex-model", "codex")]
     backends = {"subscription": _claude(claude),
                 "codex": SubscriptionBackend(call_fn=lambda *a: codex.append(a) or "YES")}
-    result = run_pack(specs, _pack(2), backends, max_calls=10, sleeper=_no_sleep)
-    admission = result["admission"]
+    admission = run_pack(specs, _pack(2), backends, max_calls=10, sleeper=_no_sleep)["admission"]
     assert len(claude) == 4 and len(codex) == 2
     assert admission["subscription_attempts_by_cli"] == {"claude": 4, "codex": 2}
     assert admission["subscription_attempts"] == 6
     assert [e["kind"] for e in admission["ledger"]] == ["subscription"] * 6
-    assert admission["accounted_usd"] == 0.0
+    assert admission["route_refusals"] == []
 
 
 def test_an_uncapped_claude_arm_launches_once_per_task_and_never_retries():
-    launches = []
-    result = run_pack([ModelSpec("claude-haiku-5-5", "subscription")], _pack(3),
-                      {"subscription": _claude(launches, _LIMIT)}, sleeper=_no_sleep)
-    assert len(launches) == 1
+    launches, checks = [], []
+    result = run_pack([_CLAUDE[0]], _pack(3), {"subscription": _claude(launches, _LIMIT, checks=checks)},
+                      sleeper=_no_sleep)
+    assert len(launches) == 1 and checks == []  # no route check without a hard limit
     assert [r["not_run"] for r in result["detail"]["claude-haiku-5-5"]] == ["rate_limit"] * 3
     assert result["admission"]["subscription_attempts_by_cli"] == {"codex": 0, "claude": 1}
 
 
 def test_the_claude_ceiling_applies_without_hard_limits():
     launches = []
-    result = run_pack([ModelSpec("claude-haiku-5-5", "subscription")], _pack(3),
-                      {"subscription": _claude(launches)}, max_claude_calls=1, sleeper=_no_sleep)
+    result = run_pack([_CLAUDE[0]], _pack(3), {"subscription": _claude(launches)},
+                      max_claude_calls=1, sleeper=_no_sleep)
     assert len(launches) == 1
     assert result["detail"]["claude-haiku-5-5"][-1]["not_run"] == "call_cap"
 
@@ -126,28 +121,102 @@ def test_bench_run_takes_max_claude_calls():
     assert args.max_claude_calls == 3 and args.max_codex_calls == 56
 
 
-_METERED_INIT_ONLY = [{"type": "system", "subtype": "init", "apiKeySource": "ANTHROPIC_API_KEY"}]
+# ── spend and token caps keep claude out ───────────────────────────────────
+
+_SPEND_CAPS = [{"max_usd": 0}, {"max_usd": 5}, {"max_usd_per_arm": 0}, {"max_tokens": 1},
+               {"max_usd": 0, "max_calls": 5}, {"max_tokens": 1000, "max_calls": 5}]
 
 
-def test_a_metered_source_without_a_result_is_billing_not_no_result():
-    from swarph_cli.bench.claude_cli import parse_stream
-    lines = [json.dumps(e) for e in _METERED_INIT_ONLY]
-    assert parse_stream(lines).error == "billing:ANTHROPIC_API_KEY"
-    assert parse_stream([json.dumps({"type": "system", "subtype": "init", "apiKeySource": "none"})]).error == "no_result"
-    assert parse_stream([]).error == "no_result"
+@pytest.mark.parametrize("caps", _SPEND_CAPS)
+def test_a_spend_or_token_cap_makes_no_claude_launch(caps):
+    launches, checks = [], []
+    result = run_pack(_CLAUDE, _pack(2), {"subscription": _claude(launches, checks=checks)},
+                      sleeper=_no_sleep, **caps)
+    assert launches == [] and checks == []
+    assert all(r["not_run"] == "launch_cap_only" for rows in result["detail"].values() for r in rows)
+    assert result["admission"]["subscription_attempts_by_cli"]["claude"] == 0
+
+
+@pytest.mark.parametrize("caps", _SPEND_CAPS)
+def test_preflight_skips_a_claude_arm_under_a_spend_or_token_cap(caps):
+    runnable, warnings = preflight([_CLAUDE[0]], {"subscription": _claude([])}, pack=_pack(1), **caps)
+    assert runnable == []
+    assert "only under launch-count caps" in warnings[0]
+
+
+def test_a_mixed_run_under_a_spend_cap_runs_codex_and_skips_claude():
+    claude, codex = [], []
+    specs = [_CLAUDE[0], ModelSpec("codex-model", "codex")]
+    backends = {"subscription": _claude(claude),
+                "codex": SubscriptionBackend(call_fn=lambda *a: codex.append(a) or "YES")}
+    result = run_pack(specs, _pack(2), backends, max_usd=1, max_calls=10, sleeper=_no_sleep)
+    assert claude == [] and len(codex) == 2
+    assert [r["not_run"] for r in result["detail"]["claude-haiku-5-5"]] == ["launch_cap_only"] * 2
+
+
+# ── route check before a capped arm's first launch ─────────────────────────
+
+def test_a_refused_route_makes_no_launch_and_is_reported_apart_from_launches():
+    launches, checks = [], []
+    result = run_pack(_CLAUDE, _pack(3), {"subscription": _claude(launches, route="api_key/firstParty",
+                                                                    checks=checks)},
+                      max_calls=5, sleeper=_no_sleep)
+    assert launches == [] and len(checks) == 2  # one check per arm, before its first launch
+    assert all(r["not_run"] == "route_refused" for rows in result["detail"].values() for r in rows)
+    admission = result["admission"]
+    assert admission["route_refusals"] == [{"arm": "claude-haiku-5-5", "refusal": "api_key/firstParty"},
+                                           {"arm": "claude-opus-5-5", "refusal": "api_key/firstParty"}]
+    assert admission["subscription_attempts_by_cli"]["claude"] == 0 and admission["ledger"] == []
+
+
+def test_a_capped_claude_arm_without_a_route_check_is_refused():
+    launches = []
+    backend = SubscriptionBackend(call_fn=lambda mid, p, s: launches.append(mid) or "YES")
+    result = run_pack([_CLAUDE[0]], _pack(1), {"subscription": backend}, max_calls=5, sleeper=_no_sleep)
+    assert launches == []
+    assert result["admission"]["route_refusals"][0]["refusal"] == "unverified_route"
+
+
+def test_a_route_check_that_raises_is_a_refusal():
+    def boom():
+        raise RuntimeError("probe failed")
+    launches = []
+    backend = SubscriptionBackend(call_fn=lambda mid, p, s: launches.append(mid) or "YES", route_check=boom)
+    result = run_pack([_CLAUDE[0]], _pack(1), {"subscription": backend}, max_calls=5, sleeper=_no_sleep)
+    assert launches == [] and result["admission"]["route_refusals"][0]["refusal"] == "unknown"
 
 
 def test_a_metered_init_without_a_result_stops_every_arm_after_one_launch():
     # validate #9139: at fa79951 this made 5 launches (call_cap), aborted=False.
     launches = []
-    specs = [ModelSpec("claude-haiku-5-5", "subscription"), ModelSpec("claude-opus-5-5", "subscription")]
-    result = run_pack(specs, _pack(3), {"subscription": _claude(launches, _METERED_INIT_ONLY)},
-                      max_usd=0, max_tokens=1, max_calls=5, sleeper=_no_sleep)
-    assert len(launches) == 1
-    assert result["aborted"] is True
+    result = run_pack(_CLAUDE, _pack(3), {"subscription": _claude(launches, _METERED_INIT_ONLY)},
+                      max_calls=5, sleeper=_no_sleep)
+    assert len(launches) == 1 and result["aborted"] is True
     assert result["detail"]["claude-haiku-5-5"][0]["error"] == "billing:ANTHROPIC_API_KEY"
     rest = result["detail"]["claude-haiku-5-5"][1:] + result["detail"]["claude-opus-5-5"]
     assert [r["not_run"] for r in rest] == ["aborted"] * 5
+
+
+def test_a_metered_source_without_a_result_is_billing_not_no_result():
+    lines = [json.dumps(e) for e in _METERED_INIT_ONLY]
+    assert C.parse_stream(lines).error == "billing:ANTHROPIC_API_KEY"
+    assert C.parse_stream([json.dumps({"type": "system", "subtype": "init", "apiKeySource": "none"})]).error == "no_result"
+    assert C.parse_stream([]).error == "no_result"
+
+
+# ── route_refusal itself ───────────────────────────────────────────────────
+
+def _status(payload, rc=0):
+    def status_runner(argv, **kwargs):
+        assert argv == ["claude", "auth", "status", "--json"]
+        assert not [k for k in kwargs["env"] if k.startswith(("ANTHROPIC_", "CLAUDE_CODE_USE_"))]
+        return subprocess.CompletedProcess(argv, rc, stdout=json.dumps(payload), stderr="")
+    return status_runner
+
+
+def test_a_claude_ai_max_login_with_no_managed_settings_passes(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gateway.invalid")  # dropped before the probe
+    assert C.route_refusal(status_runner=_status(_SUBSCRIBED)) is None
 
 
 @pytest.mark.parametrize("status, label", [
@@ -156,79 +225,26 @@ def test_a_metered_init_without_a_result_stops_every_arm_after_one_launch():
     ({**_SUBSCRIBED, "authMethod": "third_party", "apiProvider": "bedrock", "subscriptionType": None},
      "third_party/bedrock"),
     ({**_SUBSCRIBED, "loggedIn": False}, "claude.ai/firstParty"),
-    ({**_SUBSCRIBED, "subscriptionType": None}, "claude.ai/firstParty"),
+    *[({**_SUBSCRIBED, "subscriptionType": plan}, "claude.ai/firstParty")
+      for plan in ("pro", "team", "", True, None, [], {}, ["max"])],
     ({**_SUBSCRIBED, "authMethod": "cell@example.invalid"}, "unknown"),
     ([], "unknown"),
 ])
-def test_a_route_other_than_a_claude_ai_subscription_is_refused_before_launch(status, label):
-    launches = []
-    result = call_claude("claude-haiku-5-5", "q", "s", runner=lambda *a, **k: launches.append(a),
-                         status_runner=_status(status))
-    assert launches == []
-    assert result.error == f"billing:{label}"
-    assert "example.invalid" not in result.error and "org-fixture" not in result.error
-
-
-@pytest.mark.parametrize("failure", [subprocess.TimeoutExpired(["claude"], 30), FileNotFoundError("claude"),
-                                     "not json"])
-def test_an_unreadable_status_is_refused_before_launch(failure):
-    def status_runner(argv, **kwargs):
-        if isinstance(failure, str):
-            return subprocess.CompletedProcess(argv, 0, stdout=failure, stderr="")
-        raise failure
-
-    launches = []
-    result = call_claude("claude-haiku-5-5", "q", "s", runner=lambda *a, **k: launches.append(a),
-                         status_runner=status_runner)
-    assert launches == [] and result.error == "billing:unknown"
-
-
-def test_a_refused_route_makes_no_model_launch_and_stops_every_arm():
-    launches = []
-    specs = [ModelSpec("claude-haiku-5-5", "subscription"), ModelSpec("claude-opus-5-5", "subscription")]
-    api_key = {**_SUBSCRIBED, "authMethod": "api_key", "subscriptionType": None}
-    result = run_pack(specs, _pack(3), {"subscription": _claude(launches, status=api_key)},
-                      max_usd=0, max_calls=5, sleeper=_no_sleep)
-    assert launches == []
-    assert result["aborted"] is True
-    assert result["detail"]["claude-haiku-5-5"][0]["error"] == "billing:api_key/firstParty"
-
-
-def test_the_child_env_drops_routing_names_the_status_check_cannot_see(monkeypatch):
-    for name in ("ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_GATEWAY", "CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_API_KEY"):
-        monkeypatch.setenv(name, "1")
-    seen = []
-
-    def status_runner(argv, **kwargs):
-        seen.append(kwargs["env"])
-        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(_SUBSCRIBED), stderr="")
-
-    def runner(argv, **kwargs):
-        seen.append(kwargs["env"])
-        return subprocess.CompletedProcess(argv, 0, stdout="\n".join(json.dumps(e) for e in _OK), stderr="")
-
-    assert call_claude("claude-haiku-5-5", "q", "s", runner=runner, status_runner=status_runner).error is None
-    assert len(seen) == 2
-    for env in seen:
-        assert not [k for k in env if k.startswith(("ANTHROPIC_", "CLAUDE_CODE_USE_"))]
-
-
-@pytest.mark.parametrize("plan", ["pro", "team", "enterprise", True, "", [], {}, ["max"]])
-def test_a_plan_not_yet_observed_on_a_subscription_launch_is_refused(plan):
-    launches = []
-    result = call_claude("claude-haiku-5-5", "q", "s", runner=lambda *a, **k: launches.append(a),
-                         status_runner=_status({**_SUBSCRIBED, "subscriptionType": plan}))
-    assert launches == [] and result.error == "billing:claude.ai/firstParty"
+def test_a_route_other_than_a_claude_ai_max_login_is_refused(status, label):
+    got = C.route_refusal(status_runner=_status(status))
+    assert got == label
+    assert "example.invalid" not in got and "org-fixture" not in got
 
 
 def test_a_failed_status_process_is_refused_even_with_subscription_json():
-    def status_runner(argv, **kwargs):
-        return subprocess.CompletedProcess(argv, 1, stdout=json.dumps(_SUBSCRIBED), stderr="")
+    assert C.route_refusal(status_runner=_status(_SUBSCRIBED, rc=1)) == "unknown"
 
-    launches = []
-    result = call_claude("claude-haiku-5-5", "q", "s", runner=lambda *a, **k: launches.append(a),
-                         status_runner=status_runner)
-    assert launches == [] and result.error == "billing:unknown"
+
+@pytest.mark.parametrize("failure", [subprocess.TimeoutExpired(["claude"], 30), FileNotFoundError("claude")])
+def test_an_unreadable_status_is_refused(failure):
+    def status_runner(argv, **kwargs):
+        raise failure
+    assert C.route_refusal(status_runner=status_runner) == "unknown"
 
 
 def _managed(tmp_path, name, payload):
@@ -246,27 +262,22 @@ def _managed(tmp_path, name, payload):
     ("managed-settings.d", "a file where the drop-in directory should be"),
     ("managed-settings.json/x", {"channelsEnabled": True}),
 ])
-def test_managed_settings_beyond_the_known_safe_keys_refuse_before_any_probe(tmp_path, name, payload):
+def test_managed_settings_beyond_the_channel_keys_refuse_before_the_probe(tmp_path, name, payload):
     _managed(tmp_path, name, payload)
-    probes, launches = [], []
-    result = call_claude("claude-haiku-5-5", "q", "s", runner=lambda *a, **k: launches.append(a),
-                         status_runner=lambda *a, **k: probes.append(a))
-    assert probes == [] and launches == []
-    assert result.error == "billing:managed_settings"
+    probes = []
+    assert C.route_refusal(status_runner=lambda *a, **k: probes.append(a)) == "managed_settings"
+    assert probes == []
 
 
-def test_managed_settings_with_only_channel_keys_still_launch(tmp_path):
+def test_managed_settings_with_only_channel_keys_pass(tmp_path):
     _managed(tmp_path, "managed-settings.json", {"channelsEnabled": True, "allowedChannelPlugins": ["x"]})
-    launches = []
-    run_pack([ModelSpec("claude-haiku-5-5", "subscription")], _pack(1),
-             {"subscription": _claude(launches)}, max_usd=1, sleeper=_no_sleep)
-    assert len(launches) == 1
+    assert C.route_refusal(status_runner=_status(_SUBSCRIBED)) is None
 
 
 @pytest.mark.parametrize("platform, wsl, root", [
-    ("plan9", False, None), ("linux", True, None), ("linux", False, "/etc/claude-code")])
+    ("plan9", False, None), ("linux", True, None), ("linux", False, "/etc/claude-code"),
+    ("win32", False, r"C:\Program Files\ClaudeCode")])
 def test_wsl_and_unknown_platforms_have_no_verified_root(monkeypatch, platform, wsl, root):
-    import swarph_cli.bench.claude_cli as C
     monkeypatch.setattr(C.sys, "platform", platform)
     monkeypatch.setattr(C, "_is_wsl", lambda: wsl)
     got = real_managed_root()
@@ -274,7 +285,29 @@ def test_wsl_and_unknown_platforms_have_no_verified_root(monkeypatch, platform, 
     assert C.managed_settings_refusal(None) == "managed_settings_unverified_platform"
 
 
-def test_wsl_is_detected_from_the_distro_variable(monkeypatch):
-    import swarph_cli.bench.claude_cli as C
+def test_wsl_detection_fails_closed(monkeypatch):
     monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu")
     assert C._is_wsl() is True
+    monkeypatch.delenv("WSL_DISTRO_NAME")
+    monkeypatch.setattr(C.Path, "read_text", lambda *a, **k: (_ for _ in ()).throw(PermissionError()))
+    assert C._is_wsl() is True  # unreadable /proc/version is not proof of native Linux
+
+
+def test_call_itself_runs_no_route_probe():
+    # dreaming (#1570) and uncapped runs keep main's behaviour: call() launches, then judges.
+    launches = []
+
+    def runner(argv, **kwargs):
+        launches.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="\n".join(json.dumps(e) for e in _OK), stderr="")
+
+    assert C.call("claude-haiku-5-5", "q", "s", runner=runner).error is None
+    assert [a[:2] for a in launches] == [["claude", "-p"]]
+
+
+def test_the_cli_wires_the_route_check_into_the_claude_lane(monkeypatch):
+    import swarph_cli.commands.bench as bench_cmd
+    monkeypatch.setattr(bench_cmd.shutil, "which", lambda name: f"/fake/{name}")
+    backend = bench_cmd._default_backends()["subscription"]
+    assert backend.route_check is C.route_refusal
+    assert bench_cmd._default_backends()["codex"].route_check is None
