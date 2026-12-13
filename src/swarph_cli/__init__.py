@@ -16,6 +16,6 @@ The architecture splits CLI from substrate so:
 
 from __future__ import annotations
 
-__version__ = "0.89.17"
+__version__ = "0.89.18"
 
 __all__ = ["__version__"]
