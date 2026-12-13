@@ -3,15 +3,17 @@
 The gpt-ops 12-02 shape: swarph-monitor@gpt-ops was running, so the
 watchdog credited a reader, while the cell's DM unread count sat above 0
 for 30 h. These tests drive the REAL main() with a fake process listing
-(a live watcher), fake unread counts, and fake `systemctl`, `swarph`,
-`tmux` and `kill` binaries on PATH that log every argv they receive.
+(a live watcher), fake unread counts and a recorder at the subprocess
+boundary. They never need to launch the Linux systemd commands.
 """
 from __future__ import annotations
 
 import json
 import os
 import stat
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -25,19 +27,41 @@ UNIT = f"swarph-monitor@{CELL}.service"
 WAKER = f"codex-waker-{CELL}.timer"
 
 
+def _allowlist_mode(path, mode, monkeypatch):
+    if os.name != "nt":
+        path.chmod(mode)
+        return
+
+    # Windows chmod can toggle read-only, not POSIX owner/group/other bits.
+    # Simulate this one file's mode for the Linux allowlist policy under test.
+    class WatchdogOS:
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def lstat(self, candidate, *args, **kwargs):
+            info = os.lstat(candidate, *args, **kwargs)
+            if os.fspath(candidate) != os.fspath(path):
+                return info
+            return SimpleNamespace(st_mode=stat.S_IFMT(info.st_mode) | mode, st_uid=info.st_uid)
+
+    monkeypatch.setattr(w, "os", WatchdogOS())
+
+
 class Rig:
     def __init__(self, tmp_path: Path, monkeypatch, cells=(CELL,), watched=(CELL,), allow=None,
                  escalate="drop-on-meta-edge", sender="lab-ovh"):
         self.tmp = tmp_path
-        self.log = tmp_path / "argv.log"
-        bin_dir = tmp_path / "bin"
-        bin_dir.mkdir()
-        for name in ("systemctl", "swarph", "tmux", "kill", "pkill"):
-            f = bin_dir / name
-            f.write_text(f'#!/bin/sh\nprintf "%s\\n" "{name} $*" >> "{self.log}"\nexit 0\n')
-            f.chmod(0o755)
-        monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
-        monkeypatch.setenv("SWARPH_BIN", str(bin_dir / "swarph"))
+        self.monkeypatch = monkeypatch
+        self.calls = []
+
+        def record(argv, **kwargs):
+            self.calls.append(tuple(argv))
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(w, "subprocess", SimpleNamespace(
+            run=record, TimeoutExpired=subprocess.TimeoutExpired,
+        ))
+        monkeypatch.setenv("SWARPH_BIN", "swarph")
         root = tmp_path / "state"
         self.inboxes = {}
         for c in cells:
@@ -56,6 +80,7 @@ class Rig:
         self.clock = {"now": T0}
         monkeypatch.setattr(w, "_clock", lambda: self.clock["now"])
         monkeypatch.setattr(w, "enabled_peer_names", lambda gw, tok: set(cells) | {sender, escalate})
+        monkeypatch.setattr(w, "_bearer", lambda *_: "fixture-token")
         lines = [f"tail -n 0 -F {self.inboxes[c]} | python -m swarph_cli.scripts.dm_notify_filter"
                  for c in watched]
         monkeypatch.setattr(w, "_process_cmdlines", lambda proc_root=None: list(lines))
@@ -72,15 +97,15 @@ class Rig:
         self.args = ["--as", sender, "--escalate", escalate]
 
     def write_allow(self, data, mode=0o600):
-        self.allow_path.write_text(json.dumps(data))
-        os.chmod(self.allow_path, mode)
+        self.allow_path.write_text(json.dumps(data), encoding="utf-8")
+        _allowlist_mode(self.allow_path, mode, self.monkeypatch)
 
     def run(self, at_h: float, *extra: str) -> int:
         self.clock["now"] = T0 + at_h * H
         return w.main([*self.args, *extra])
 
     def argv(self) -> list[str]:
-        return self.log.read_text().splitlines() if self.log.exists() else []
+        return [" ".join(args) for args in self.calls]
 
     def restarts(self) -> list[str]:
         return [a for a in self.argv() if a.startswith("systemctl ")]
@@ -280,11 +305,11 @@ def test_own_identity_without_an_escalation_peer_is_not_marked_alerted(tmp_path,
     assert not any("--to lab-ovh" in a for a in rig.argv()), "never a self-addressed post"
 
 
-def test_the_shipped_example_allowlist_loads_cleanly(tmp_path):
+def test_the_shipped_example_allowlist_loads_cleanly(tmp_path, monkeypatch):
     src = Path(__file__).resolve().parents[1] / "deploy" / "wake-restart-allowlist.example.json"
     copy = tmp_path / "allow.json"
     copy.write_text(src.read_text())
-    os.chmod(copy, 0o600)
+    _allowlist_mode(copy, 0o600, monkeypatch)
     allowed, refused = w.load_restart_allowlist(copy)
     assert refused == []
     assert allowed == {CELL: [UNIT, WAKER]}
@@ -312,10 +337,10 @@ def test_a_duplicated_unit_line_gets_one_restart_per_outage(tmp_path, monkeypatc
     ("mistral", "mistral.service", True),
     ("mistral", "mistral.wake.service", True),
 ])
-def test_a_cell_name_must_be_bounded_in_the_unit(tmp_path, cell, unit, ok):
+def test_a_cell_name_must_be_bounded_in_the_unit(tmp_path, monkeypatch, cell, unit, ok):
     f = tmp_path / "allow.json"
     f.write_text(json.dumps({"cells": {cell: [unit]}}))
-    os.chmod(f, 0o600)
+    _allowlist_mode(f, 0o600, monkeypatch)
     allowed, refused = w.load_restart_allowlist(f)
     assert (allowed == {cell: [unit]}) is ok and (refused == []) is ok, (allowed, refused)
 

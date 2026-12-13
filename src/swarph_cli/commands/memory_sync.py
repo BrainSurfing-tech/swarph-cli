@@ -263,7 +263,9 @@ def run_memory_sync(argv: list[str]) -> int:
             content = raw_bytes.decode("utf-8", errors="replace")
         redacted = redact_text_forced(content, caller="memory-sync") or ""
         try:
-            dest.write_text(redacted, encoding="utf-8")
+            # The input was decoded from bytes; its line endings are already
+            # present. A second Windows newline translation makes CRLF CRCRLF.
+            dest.write_text(redacted, encoding="utf-8", newline="")
             subprocess.run(["git", "-C", str(repo_dir), "add", str(dest)], check=True)
         except OSError as exc:
             if is_cp:
