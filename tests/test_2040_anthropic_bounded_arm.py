@@ -789,3 +789,48 @@ def test_geo_is_checked_before_content_even_when_content_is_fine():
                     _ok({"input_tokens": 9, "output_tokens": 3}))
     output = _run(_arm(double), "first", "second", "third", max_usd=1)
     _assert_one_dispatch_full_reserve_aborted(double, output, "billing:inference_geo")
+
+
+# --- malformed content after verified usage still reconciles (gpt-lc 123484) -------
+
+@pytest.mark.parametrize("content", MALFORMED_CONTENT)
+def test_malformed_content_in_bound_counts_reconcile_and_task_two_runs(content):
+    """(a) verified global, in-bound counts: a task error, reconciled at the
+    measured counts, not a billing abort; task 2 is dispatched."""
+    usage = {"input_tokens": 120, "output_tokens": 45, "inference_geo": "global"}
+    double = Double(_raw({"content": content, "usage": usage}),
+                    _ok({"input_tokens": 9, "output_tokens": 3}))
+    output = _run(_arm(double), "first", "second", max_usd=1)
+    assert len(double.calls) == 2
+    assert not output["aborted"]
+    row = output["detail"]["opus"][0]
+    assert row["error"] == "semantic response content is malformed"
+    assert row["not_run"] is None
+    first, second = output["admission"]["ledger"]
+    assert first["usage_verified"]
+    assert first["accounted_tokens"] == 165
+    assert first["accounted_usd"] == pytest.approx(_usd(120, 45))
+    assert first["accounted_usd"] < first["reserved_usd"]
+    assert output["admission"]["accounted_usd"] == pytest.approx(_usd(120, 45) + _usd(9, 3))
+
+
+@pytest.mark.parametrize("content", MALFORMED_CONTENT)
+@pytest.mark.parametrize("usage", [
+    {"input_tokens": 5000, "output_tokens": 3},    # input above the byte bound
+    {"input_tokens": 9, "output_tokens": 601},     # output above max_tokens
+])
+def test_malformed_content_over_the_reservation_aborts_before_task_two(content, usage):
+    """(b) verified global, counts over the reservation: the existing
+    provider_bound_violation abort fires, and task 2 is never dispatched."""
+    double = Double(_raw({"content": content, "usage": {**usage, "inference_geo": "global"}}),
+                    _ok({"input_tokens": 9, "output_tokens": 3}))
+    output = _run(_arm(double), "first", "second", max_usd=1)
+    assert len(double.calls) == 1, "task 2 was dispatched after an over-reservation"
+    assert output["partial"] == "provider_bound_violation"
+    assert output["aborted"] is True
+    assert [r["not_run"] for r in output["detail"]["opus"]] == [
+        "provider_bound_violation", "aborted"]
+    (entry,) = output["admission"]["ledger"]
+    assert entry["usage_verified"]
+    assert entry["accounted_tokens"] == usage["input_tokens"] + usage["output_tokens"]
+    assert CANARY not in json.dumps(output)
