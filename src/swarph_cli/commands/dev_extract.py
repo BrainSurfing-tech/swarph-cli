@@ -834,7 +834,7 @@ def fed_docs_state(fed_docs_db: str) -> str:
     return (f"present ({fed_docs_db}) — citation lookup not linked yet")
 
 
-def build_extract(*, tokens: list, index_path: str = DEFAULT_INDEX,
+def build_extract(*, tokens: list, index_path: str | None = None,
                   fed_report: str = DEFAULT_FED_REPORT,
                   structurizr_ws: str = DEFAULT_STRUCTURIZR_WS,
                   fed_docs_db: str = DEFAULT_FED_DOCS_DB,
@@ -846,6 +846,11 @@ def build_extract(*, tokens: list, index_path: str = DEFAULT_INDEX,
                   card_allowlist_path: str | None = DEFAULT_CARD_ALLOWLIST,
                   entitled: bool = False) -> dict:
     """Assemble the extract dict. Never raises on bad sources (unavailable)."""
+    # Expand at call time. DEFAULT_INDEX is fixed when this module is
+    # imported, so a later HOME (a temp dir in tests, a different box
+    # user) would otherwise still point at the importer's home.
+    if index_path is None:
+        index_path = os.path.expanduser("~/.swarph/codegraph/index.db")
     merged_override = merged_lookup
     tokens = [_normalize_token(t) for t in (tokens or [])]
     tokens = [t for t in tokens if t and is_lookup_token(t)]
@@ -854,6 +859,13 @@ def build_extract(*, tokens: list, index_path: str = DEFAULT_INDEX,
         project_slug = card_project_slug(card)
     if card_allowlist is None:
         card_allowlist = load_card_allowlist(card_allowlist_path)
+    # A missing file is not a sqlite open. Name the cause. A file that is
+    # present and unreadable still surfaces the sqlite error below.
+    if not os.path.isfile(index_path):
+        return {"index": {"status": (
+            "unavailable: no local codegraph index on this box"
+            f" ({index_path}); the codegraph relay exists")},
+            "tokens": tokens, "fed_docs": fed_docs}
     try:
         con = open_ro_index(index_path)
     except sqlite3.Error as exc:
