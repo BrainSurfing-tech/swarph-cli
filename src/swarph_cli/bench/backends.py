@@ -819,6 +819,16 @@ class HttpBackend:
             if raw_body is None:
                 raw_body = encode_outbound_json(body, caller="bench.HttpBackend.generate")
             self.calls += 1
+            if anthropic:
+                # The status is read before any body read; every branch after
+                # it is total. An exception before a status exists falls to
+                # the except below: a task error, the reservation kept.
+                if self.transport is not None:
+                    status, reason, raw = self.transport(endpoint, headers, raw_body)
+                    response = _ReadBytes(raw)
+                else:
+                    status, reason, response = _anthropic_open(endpoint, raw_body, headers)
+                return _anthropic_after_status(status, reason, response, secrets, t0)
             if self.transport is not None:
                 status, reason, raw = self.transport(endpoint, headers, raw_body)
             else:
@@ -834,12 +844,7 @@ class HttpBackend:
                     text="", tokens_in=0, tokens_thought=0, tokens_out=0,
                     latency_s=round(time.perf_counter() - t0, 6),
                     estimated=False, error=("rate_limit" if deepseek and status == 429 else
-                                            _redact(f"HTTP {status} {reason}", secrets)),
-                    # A 400 (e.g. a workspace that disallows global routing)
-                    # would repeat on every later task: stop the arm.
-                    stop_arm=anthropic and status == 400)
-            if anthropic:
-                return _anthropic_2xx(raw, secrets, round(time.perf_counter() - t0, 6))
+                                            _redact(f"HTTP {status} {reason}", secrets)))
             payload = (json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_invalid_json)
                        if native else json.loads(raw.decode() or "{}"))
             if not isinstance(payload, dict):
@@ -948,6 +953,76 @@ def _llm_cost_prices(model: str) -> Optional[tuple[Decimal, Decimal]]:
 
 
 _ANTHROPIC_CACHE_FIELDS = ("cache_creation_input_tokens", "cache_read_input_tokens")
+
+
+class _ReadBytes:
+    """A transport double's body, read through the same interface as a response."""
+
+    def __init__(self, raw):
+        self._raw = raw
+
+    def read(self):
+        return self._raw
+
+    def close(self):
+        pass
+
+
+def _anthropic_open(endpoint: str, raw_body: bytes, headers: dict):
+    """POST and return ``(status, reason, response)`` without reading the body.
+
+    urllib raises ``HTTPError`` for a non-2xx; its ``code`` is the status and
+    it is the response. Any other exception means no status is known, and
+    propagates to the caller's no-status path.
+    """
+    req = urllib.request.Request(endpoint, data=raw_body, headers=headers, method="POST")
+    try:
+        resp = _AUTH_HTTP_OPENER.open(req, timeout=60)
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.reason, exc
+    try:
+        return resp.status, resp.reason, resp
+    except BaseException:
+        _close_quietly(resp)
+        raise
+
+
+def _close_quietly(response) -> None:
+    try:
+        response.close()
+    except Exception:
+        pass
+
+
+def _anthropic_after_status(status, reason, response, secrets, t0: float) -> BackendResult:
+    """One total handler per status class (card #2040 response-state table).
+
+    - 2xx: read, parse, verify routing and usage, then content. Any failure
+      before verification completes, the body read included, is a billing
+      refusal: the whole reservation kept and the run stopped.
+    - 400: decided from the status alone; the body is never read. The arm
+      stops, because every later task would get the same 400.
+    - any other status (429, 529, 5xx, 401, ...): the body is never read; a
+      task error with the whole reservation kept.
+    No error text carries the body.
+    """
+    def latency():
+        return round(time.perf_counter() - t0, 6)
+
+    if type(status) is int and 200 <= status < 300:
+        try:
+            raw = response.read()
+            response.close()
+            return _anthropic_2xx(raw, secrets, latency())
+        except Exception:
+            _close_quietly(response)
+            return _billing_refusal(latency(), "unreadable_response (2xx body could not be read)")
+    _close_quietly(response)
+    try:
+        error = _redact(f"HTTP {status} {reason}", secrets)
+    except Exception:
+        error = "HTTP error"
+    return BackendResult("", 0, 0, 0, latency(), False, error=error, stop_arm=status == 400)
 
 
 def _billing_refusal(latency: float, reason: str) -> BackendResult:

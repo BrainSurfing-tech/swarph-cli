@@ -486,16 +486,28 @@ def test_help_lists_the_anthropic_provider(capsys):
 # --- the real urllib path, with no socket ------------------------------------------
 
 class _Resp:
-    def __init__(self, status, reason, raw):
-        self.status, self.reason, self._raw = status, reason, raw
+    """A fake http.client response. ``raw`` may be an exception for read() to raise."""
 
-    def read(self):
+    def __init__(self, status, reason, raw, close_error=None):
+        self.status, self.reason, self._raw = status, reason, raw
+        self.close_error = close_error
+        self.reads = 0
+
+    def read(self, *args):
+        self.reads += 1
+        if isinstance(self._raw, BaseException):
+            raise self._raw
         return self._raw
+
+    def close(self):
+        if self.close_error is not None:
+            raise self.close_error
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
+        self.close()
         return False
 
 
@@ -834,3 +846,183 @@ def test_malformed_content_over_the_reservation_aborts_before_task_two(content, 
     assert entry["usage_verified"]
     assert entry["accounted_tokens"] == usage["input_tokens"] + usage["output_tokens"]
     assert CANARY not in json.dumps(output)
+
+
+
+# --- the response-state table (card #2040, lab-ovh 123509; plan-review #9178) ------
+# One double per row, each with budget for three tasks. The status is read
+# before any body; every branch after it is total.
+
+import http.client  # noqa: E402
+import io  # noqa: E402
+import urllib.error  # noqa: E402
+
+GOOD_BODY = _ok({"input_tokens": 9, "output_tokens": 3})[2]
+
+
+class _BrokenFP(io.RawIOBase):
+    """An HTTPError body whose read raises, or returns ``raw``."""
+
+    def __init__(self, raw):
+        self.raw, self.reads = raw, 0
+
+    def readable(self):
+        return True
+
+    def read(self, *args):
+        self.reads += 1
+        if isinstance(self.raw, BaseException):
+            raise self.raw
+        return self.raw
+
+
+def _http_error(status, reason, body):
+    return urllib.error.HTTPError("https://api.anthropic.com/v1/messages", status, reason,
+                                  {}, _BrokenFP(body))
+
+
+def _opener_run(monkeypatch, first):
+    """Run three tasks; the first call gets ``first()``, later calls a good 200."""
+    sent = []
+
+    def open_(req, timeout=None):
+        sent.append(req.full_url)
+        out = first() if len(sent) == 1 else _Resp(200, "OK", GOOD_BODY)
+        if isinstance(out, BaseException):
+            raise out
+        return out
+
+    monkeypatch.setattr(bk._AUTH_HTTP_OPENER, "open", open_)
+    output = _run(_arm(None), "first", "second", "third", max_usd=1)
+    return sent, output
+
+
+def _full_reserve(output):
+    entry = output["admission"]["ledger"][0]
+    assert not entry["usage_verified"]
+    assert entry["accounted_usd"] == entry["reserved_usd"] == pytest.approx(
+        _usd(_bound("first"), 600))
+
+
+@pytest.mark.parametrize("exc", [
+    urllib.error.URLError(ConnectionRefusedError(111, "connection refused")),
+    TimeoutError("timed out"),
+    ConnectionResetError(104, "connection reset"),
+    http.client.RemoteDisconnected("remote end closed"),
+])
+def test_row_no_status_is_a_task_error_with_the_full_reserve_and_the_run_goes_on(
+        monkeypatch, exc):
+    sent, output = _opener_run(monkeypatch, lambda: exc)
+    assert len(sent) == 3
+    assert not output["aborted"]
+    rows = output["detail"]["opus"]
+    assert rows[0]["error"] and not rows[0]["error"].startswith("billing:")
+    assert rows[0]["not_run"] is None
+    assert [r["error"] for r in rows[1:]] == [None, None]
+    assert output["transport_error"] is True
+    _full_reserve(output)
+
+
+def test_row_verified_2xx_reconciles_at_the_measured_counts(monkeypatch):
+    sent, output = _opener_run(monkeypatch, lambda: _Resp(200, "OK", GOOD_BODY))
+    assert len(sent) == 3
+    entry = output["admission"]["ledger"][0]
+    assert entry["usage_verified"]
+    assert entry["accounted_usd"] == pytest.approx(_usd(9, 3))
+    assert not output["aborted"]
+
+
+@pytest.mark.parametrize("raw", [
+    http.client.IncompleteRead(b'{"usage": {"inference_geo": "glo'),
+    http.client.IncompleteRead(b'{"content": [], "usage": {"inference_geo": "global", "in', 400),
+    ConnectionResetError(104, "connection reset"),
+    TimeoutError("timed out"),
+    OSError("read failed"),
+    ValueError("unexpected"),
+    UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+])
+def test_row_2xx_body_read_failure_is_a_billing_abort(monkeypatch, raw):
+    sent, output = _opener_run(monkeypatch, lambda: _Resp(200, "OK", raw))
+    assert len(sent) == 1, "task 2 was dispatched after a broken 2xx read"
+    rows = output["detail"]["opus"]
+    assert rows[0]["error"] == "billing:unreadable_response (2xx body could not be read)"
+    assert [r["not_run"] for r in rows] == ["aborted", "aborted", "aborted"]
+    assert output["aborted"] is True
+    _full_reserve(output)
+    assert "glo" not in rows[0]["error"]
+
+
+def test_row_2xx_close_failure_is_a_billing_abort(monkeypatch):
+    sent, output = _opener_run(
+        monkeypatch, lambda: _Resp(200, "OK", GOOD_BODY, close_error=OSError("close")))
+    assert len(sent) == 1
+    assert output["aborted"] is True
+    _full_reserve(output)
+
+
+def test_row_2xx_status_read_before_the_body(monkeypatch):
+    seen = []
+
+    class Ordered(_Resp):
+        @property
+        def status(self):
+            seen.append(("status", self.reads))
+            return 200
+
+        @status.setter
+        def status(self, value):
+            pass
+
+    sent, output = _opener_run(monkeypatch, lambda: Ordered(200, "OK", GOOD_BODY))
+    assert seen[0] == ("status", 0), "the body was read before the status"
+
+
+@pytest.mark.parametrize("make", [
+    lambda: _http_error(400, "Bad Request", b'{"error": "%s"}' % CANARY.encode()),
+    lambda: _http_error(400, "Bad Request", ConnectionResetError(104, "reset")),
+    lambda: _http_error(400, "Bad Request", http.client.IncompleteRead(CANARY.encode())),
+    lambda: _Resp(400, "Bad Request", http.client.IncompleteRead(CANARY.encode())),
+])
+def test_row_400_stops_the_arm_from_the_status_alone(monkeypatch, make):
+    responses = []
+
+    def first():
+        responses.append(make())
+        return responses[-1]
+
+    sent, output = _opener_run(monkeypatch, first)
+    assert len(sent) == 1, "task 2 was dispatched after a 400"
+    rows = output["detail"]["opus"]
+    assert rows[0]["error"] == "HTTP 400 Bad Request"
+    assert [r["not_run"] for r in rows] == [None, "provider_refused", "provider_refused"]
+    assert output["partial"] == "provider_refused"
+    assert not output["aborted"]
+    _full_reserve(output)
+    assert CANARY not in json.dumps(output)
+    body = responses[0].fp if isinstance(responses[0], urllib.error.HTTPError) else responses[0]
+    assert body.reads == 0, "the 400 body was read"
+
+
+@pytest.mark.parametrize("status,reason", [
+    (429, "Too Many Requests"), (529, "Overloaded"), (500, "Internal Server Error"),
+    (401, "Unauthorized"), (403, "Forbidden"), (404, "Not Found"), (503, "Service Unavailable"),
+])
+@pytest.mark.parametrize("body", [b"{}", http.client.IncompleteRead(b"x"),
+                                  ConnectionResetError(104, "reset")])
+def test_row_other_non_2xx_is_a_task_error_with_the_full_reserve(monkeypatch, status, reason,
+                                                                 body):
+    responses = []
+
+    def first():
+        responses.append(_http_error(status, reason, body))
+        return responses[-1]
+
+    sent, output = _opener_run(monkeypatch, first)
+    assert len(sent) == 3
+    rows = output["detail"]["opus"]
+    assert rows[0]["error"] == f"HTTP {status} {reason}"
+    assert [r["error"] for r in rows[1:]] == [None, None]
+    assert not output["aborted"]
+    assert output["partial"] is None
+    _full_reserve(output)
+    assert responses[0].fp.reads == 0, "a non-2xx body was read"
