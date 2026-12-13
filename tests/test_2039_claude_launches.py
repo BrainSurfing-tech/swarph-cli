@@ -177,14 +177,17 @@ def test_preflight_skips_a_claude_arm_under_a_spend_or_token_cap(caps):
     assert "only under launch-count caps" in warnings[0]
 
 
-def test_a_mixed_run_under_a_spend_cap_runs_codex_and_skips_claude():
+def test_a_mixed_run_under_a_spend_cap_skips_claude_and_codex():
+    # #2042: a codex arm is under the same spend rule as claude. A launch-count
+    # run still counts the two CLIs apart (test_the_ledger_counts_claude_and_codex_launches_separately).
     claude, codex = [], []
     specs = [_CLAUDE[0], ModelSpec("codex-model", "codex")]
     backends = {"subscription": _claude(claude),
                 "codex": SubscriptionBackend(call_fn=lambda *a: codex.append(a) or "YES")}
     result = run_pack(specs, _pack(2), backends, max_usd=1, max_calls=10, sleeper=_no_sleep)
-    assert claude == [] and len(codex) == 2
+    assert claude == [] and codex == []
     assert [r["not_run"] for r in result["detail"]["claude-haiku-5-5"]] == ["launch_cap_only"] * 2
+    assert [r["not_run"] for r in result["detail"]["codex-model"]] == ["launch_cap_only"] * 2
 
 
 # ── route check before a capped arm's first launch ─────────────────────────
