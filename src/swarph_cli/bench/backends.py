@@ -64,6 +64,7 @@ class BackendResult:
     error: Optional[str] = None
     usage_verified: bool = False
     transport_error: bool = False
+    never_started: bool = False
 
     @property
     def total_tokens(self) -> int:
@@ -328,6 +329,13 @@ class SubscriptionBackend:
         t0 = time.time()
         try:
             raw = self._call_fn(model_id, prompt, system)
+        except OSError as exc:
+            # The process was not created. The runner does not count this as a launch.
+            return BackendResult(
+                text="", tokens_in=0, tokens_thought=0, tokens_out=0,
+                latency_s=round(time.time() - t0, 2), estimated=True, error=str(exc),
+                never_started=True,
+            )
         except Exception as exc:
             return BackendResult(
                 text="", tokens_in=0, tokens_thought=0, tokens_out=0,

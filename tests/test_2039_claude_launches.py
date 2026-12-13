@@ -317,7 +317,9 @@ def test_wsl_and_unknown_platforms_have_no_verified_root(monkeypatch, platform, 
     monkeypatch.setattr(C.sys, "platform", platform)
     monkeypatch.setattr(C, "_is_wsl", lambda: wsl)
     got = real_managed_root()
-    assert (str(got) if got else None) == root
+    got_s = str(got).replace("\\", "/") if got else None
+    root_s = root.replace("\\", "/") if isinstance(root, str) else root
+    assert got_s == root_s
     assert C.managed_settings_refusal(None) == "managed_settings_unverified_platform"
 
 

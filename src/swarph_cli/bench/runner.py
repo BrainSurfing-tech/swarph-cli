@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -174,6 +176,22 @@ def _subscription_cli(spec: ModelSpec, backend) -> Optional[str]:
     return {"codex": "codex", "subscription": "claude"}.get(spec.backend)
 
 
+def windows_cli_shim(name: str, *, which=None) -> Optional[str]:
+    """On win32, the path when `name` resolves only to a .cmd or .bat. Else None.
+
+    A .exe and every non-Windows resolution return None, so wiring stays as it is.
+    The .cmd path is never handed to CreateProcess or cmd.exe (#2044).
+    """
+    if not name or sys.platform != "win32":
+        return None
+    found = (which or shutil.which)(name)
+    if not found:
+        return None
+    if os.path.splitext(found)[1].lower() in {".cmd", ".bat"}:
+        return found
+    return None
+
+
 def _limit(value) -> Optional[Decimal]:
     if value is None:
         return None
@@ -214,6 +232,7 @@ class _Admission:
         self.arm_usd: dict[str, Decimal] = {}
         self.tokens = 0
         self.cli_calls = {"codex": 0, "claude": 0}
+        self.unstarted = False
         self.entries: list[dict] = []
 
     def reserve(self, label, task_id, attempt: Optional[BoundedAttempt], cli: Optional[str]):
@@ -241,6 +260,14 @@ class _Admission:
             self.cli_calls[cli] += 1
         self.entries.append(entry)
         return None, entry
+
+    def release_unstarted(self, cli, entry):
+        """A process that never started is not a launch (#2044)."""
+        self.unstarted = True
+        if cli and self.cli_calls.get(cli, 0):
+            self.cli_calls[cli] -= 1
+        if entry is not None and entry in self.entries:
+            self.entries.remove(entry)
 
     def _cli_ceiling(self, cli):
         return self.max_codex_calls if cli == "codex" else self.max_claude_calls
@@ -294,6 +321,13 @@ def preflight(specs: list[ModelSpec], backends: dict[str, Backend], *,
                     f"{spec.label}: provider {spec.provider or spec.id!r} is not in the registry — skipped")
             else:
                 warnings.append(f"{spec.label} ({spec.backend}): no backend wired for {spec.backend!r} — skipped")
+            continue
+        cli_name = _subscription_cli(spec, backend)
+        shim = windows_cli_shim(cli_name) if cli_name else None
+        if shim:
+            warnings.append(
+                f"{spec.label}: {shim} is a Windows cmd shim, not a native executable; "
+                f"put the native .exe on PATH")
             continue
         missing = backend.missing_creds() if hasattr(backend, "missing_creds") else []
         if missing:
@@ -507,6 +541,10 @@ def run_pack(
                 if receipt:
                     receipt["status"] = ("rate_limit" if result.error == "rate_limit"
                                          else "error" if result.error else "ok")
+                if cli and getattr(result, "never_started", False):
+                    admission.release_unstarted(cli, receipt)
+                    refusal = arm_stopped = "never started"
+                    break
                 if attempt:
                     refusal = admission.reconcile(receipt, attempt, result)
                     if refusal:
@@ -631,7 +669,7 @@ def run_pack(
     }
     if transport_error:
         payload["transport_error"] = True
-    if admission.hard or admission.entries or admission.route_refusals:
+    if admission.hard or admission.entries or admission.route_refusals or admission.unstarted:
         payload["admission"] = admission.report()
         clis = {_subscription_cli(spec, _bound(spec, backends)) for spec in specs}
         notes = [f"{name}: subscription, not metered, no token ceiling; "

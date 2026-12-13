@@ -58,14 +58,16 @@ def _default_backends() -> dict[str, Backend]:
     """
     # claude on PATH wires the subscription lane to an isolated `claude -p`
     # (card #999). Without the binary the stub stays, and preflight skips it.
+    from swarph_cli.bench.runner import windows_cli_shim
     subscription = SubscriptionBackend()
-    if shutil.which("claude"):
+    # A Windows .cmd/.bat is not a launchable CLI. Leave the stub (#2044).
+    if shutil.which("claude") and not windows_cli_shim("claude", which=shutil.which):
         from swarph_cli.bench.claude_cli import call as claude_call, route_refusal
         subscription = SubscriptionBackend(call_fn=claude_call, route_check=route_refusal)
     # codex on PATH wires its own lane to an isolated `codex exec`. Its own key,
     # like mistral: `id:subscription` keeps meaning claude.
     codex = SubscriptionBackend()
-    if shutil.which("codex"):
+    if shutil.which("codex") and not windows_cli_shim("codex", which=shutil.which):
         from swarph_cli.bench.codex_cli import call as codex_call
         codex = SubscriptionBackend(call_fn=codex_call)
     return {
