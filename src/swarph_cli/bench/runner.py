@@ -487,7 +487,7 @@ def run_pack(
             prepare = getattr(backend, "bounded_attempt", None)
             attempt = prepare(spec.id, task["prompt"], system) if prepare else None
             if attempt:
-                price_source = DEEPSEEK_PEAK_SOURCE
+                price_source = getattr(attempt, "source", "") or DEEPSEEK_PEAK_SOURCE
             if admission.hard and not (attempt or cli):
                 partial = arm_stopped = "uncapped_backend"
                 rows.append(_skipped(task, arm_stopped))
@@ -538,6 +538,8 @@ def run_pack(
                 arm_stopped = "rate_limit"
                 rows.append(_skipped(task, "rate_limit"))
                 continue
+            if result.error and getattr(result, "stop_arm", False):
+                partial = arm_stopped = "provider_refused"
             if result.error:
                 rows.append(TaskRow(
                     task_id=task["id"], cls=class_of(task), distance=1.0, parse_ok=False,
