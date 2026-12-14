@@ -38,6 +38,7 @@ def _sources(tmp_path):
 
 def test_missing_home_index_names_the_cause(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # expanduser on Windows (#2047)
     path = str(tmp_path / ".swarph" / "codegraph" / "index.db")
     ex = de.build_extract(tokens=["chat_sync"], **_sources(tmp_path))
     status = ex["index"]["status"]
@@ -52,6 +53,7 @@ def test_missing_home_index_names_the_cause(tmp_path, monkeypatch):
 
 def test_home_index_present_still_renders_the_codegraph_half(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # expanduser on Windows (#2047)
     db = tmp_path / ".swarph" / "codegraph" / "index.db"
     db.parent.mkdir(parents=True)
     con = sqlite3.connect(str(db))

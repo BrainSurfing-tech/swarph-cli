@@ -5,6 +5,7 @@ subscription, metered and mistral fall through to local and no backend
 declares egress.
 """
 
+import pytest
 from swarph_cli.bench.backends import (
     MeteredGeminiBackend,
     MeteredMistralBackend,
@@ -21,6 +22,14 @@ PACK = {"egress": "on_box_only"}
 def _refused(spec, backend):
     runnable, warnings = preflight([spec], {spec.backend: backend}, pack=PACK)
     return runnable, warnings
+
+
+@pytest.fixture(autouse=True)
+def _native_cli_resolution(monkeypatch):
+    # #2047: preflight's Windows shim check reads shutil.which; on a box with the npm
+    # codex/claude shim on PATH it would warn about the shim instead of egress.
+    from swarph_cli.bench import runner as _runner
+    monkeypatch.setattr(_runner.shutil, "which", lambda name: f"/usr/bin/{name}")
 
 
 def test_subscription_is_external():
