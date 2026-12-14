@@ -223,6 +223,17 @@ def _hermetic_swarph_home(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _no_live_opencode_timer_file(monkeypatch, tmp_path):
+    """`swarph usage show` reads opencode's hourly timer file directly (2026-12-14).
+
+    On a box that has the real /var/lib/swarph-usage/opencode-go.json, every show test
+    would read it. Point the default at a file that does not exist; tests that need a
+    reading pass --opencode-file or set SWARPH_OPENCODE_USAGE_FILE."""
+    from swarph_cli.usage import opencode as _opencode
+    monkeypatch.setattr(_opencode, "DEFAULT_USAGE_FILE", str(tmp_path / "no-opencode-go.json"))
+
+
+@pytest.fixture(autouse=True)
 def _hermetic_swarph_env(monkeypatch):
     """Strip ambient swarph config from every test.
 

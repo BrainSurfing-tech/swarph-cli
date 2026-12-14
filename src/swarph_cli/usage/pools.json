@@ -24,7 +24,7 @@
     {
       "pool": "Muse",
       "producer": "swarph usage sync",
-      "cadence": "every 4h at :13",
+      "cadence": "hourly at :13",
       "stale_after_hours": 6,
       "cells": ["meta-muse"],
       "files": ["muse.json"],
@@ -49,7 +49,7 @@
     {
       "pool": "OpenAI",
       "producer": "usage sync",
-      "cadence": "every 4h",
+      "cadence": "hourly",
       "stale_after_hours": 6,
       "cells": ["gpt-ops"],
       "files": ["openai.json"],
@@ -57,8 +57,8 @@
     },
     {
       "pool": "opencode",
-      "producer": "usage sync",
-      "cadence": "every 4h",
+      "producer": "cell-opencode timer, read at show",
+      "cadence": "hourly",
       "stale_after_hours": 6,
       "cells": ["opencode"],
       "files": ["opencode.json"],

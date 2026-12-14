@@ -205,6 +205,12 @@ def _run_show(args) -> int:
     except (OSError, ValueError) as exc:
         print(f"swarph usage: pool map unreadable: {exc}", file=sys.stderr)
         return 2
+    # Commander 2026-12-14: read opencode's hourly timer file at display time, so the
+    # row is never older than that file. A missing or unmappable file writes nothing.
+    try:
+        write_opencode_json(usage_file=opencode_usage_path(args.opencode_file), usage_dir=usage_dir)
+    except OSError:
+        pass  # the table still renders from the last opencode.json
     now = datetime.now(timezone.utc)
     snapshot = load_snapshot(usage_dir)
     rows = collect_rows(usage_dir=usage_dir, pool_map=pool_map,

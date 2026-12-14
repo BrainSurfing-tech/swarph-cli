@@ -459,3 +459,33 @@ def test_table_shows_opencode_rows_from_cli(tmp_path, capsys):
         assert name in text
     assert "STALE" in text
     assert "10.0h" in text
+
+
+def test_show_reads_the_timer_file_directly(tmp_path, capsys):
+    """Commander 2026-12-14: `show` refreshes opencode.json from the hourly timer file itself,
+    so the row is never older than that file, whatever the sync cadence."""
+    usage_dir = tmp_path / "state" / "usage"
+    timer = _write_timer(tmp_path / "opencode-go.json",
+                         _timer_body(read_at=_iso(NOW), rolling=5.0), mtime=NOW.timestamp())
+    assert usage_cmd.run_usage(["show", "--json", "--state-root", str(tmp_path / "state"),
+                                "--opencode-file", str(timer)]) == 0
+    first = json.loads((usage_dir / "opencode.json").read_text())
+    timer = _write_timer(tmp_path / "opencode-go.json",
+                         _timer_body(read_at=_iso(NOW + timedelta(hours=1)), rolling=16.0),
+                         mtime=NOW.timestamp())
+    capsys.readouterr()
+    assert usage_cmd.run_usage(["show", "--json", "--state-root", str(tmp_path / "state"),
+                                "--opencode-file", str(timer)]) == 0
+    second = json.loads((usage_dir / "opencode.json").read_text())
+    assert first["windows"]["rolling"]["used_percentage"] == 5.0
+    assert second["windows"]["rolling"]["used_percentage"] == 16.0  # no sync ran in between
+
+
+def test_show_survives_a_missing_or_unmappable_timer_file(tmp_path, capsys):
+    state = str(tmp_path / "state")
+    assert usage_cmd.run_usage(["show", "--state-root", state,
+                                "--opencode-file", str(tmp_path / "absent.json")]) == 0
+    bad = tmp_path / "bad.json"
+    bad.write_text("not json")
+    assert usage_cmd.run_usage(["show", "--state-root", state, "--opencode-file", str(bad)]) == 0
+    assert not (tmp_path / "state" / "usage" / "opencode.json").exists()
