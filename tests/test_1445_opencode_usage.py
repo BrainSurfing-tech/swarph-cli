@@ -508,3 +508,22 @@ def test_show_survives_timer_files_that_crash_the_reader(tmp_path, capsys, kind)
     assert usage_cmd.run_usage(["show", "--state-root", str(tmp_path / "state"),
                                 "--opencode-file", str(bad)]) == 0
     assert "opencode" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("kind", ["fifo", "dev_zero", "oversized", "directory"])
+def test_show_never_reads_a_non_regular_or_huge_timer_file(tmp_path, capsys, kind):
+    """Plan-review #9259 (science-claude) N1: a FIFO at the timer path hung show at the open."""
+    if kind == "fifo":
+        bad = tmp_path / "timer.fifo"
+        os.mkfifo(bad)
+    elif kind == "dev_zero":
+        bad = Path("/dev/zero")
+    elif kind == "oversized":
+        bad = tmp_path / "big.json"
+        bad.write_bytes(b" " * 1_000_001)
+    else:
+        bad = tmp_path / "adir"
+        bad.mkdir()
+    assert usage_cmd.run_usage(["show", "--state-root", str(tmp_path / "state"),
+                                "--opencode-file", str(bad)]) == 0
+    assert "opencode" in capsys.readouterr().out
