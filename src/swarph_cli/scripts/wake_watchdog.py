@@ -893,13 +893,20 @@ def _bearer(token_file: str, sender: str) -> str:
         return ""
 
 
-def enabled_peer_names(gateway: str, token: str) -> set[str] | None:
-    """Registered, enabled peer names. None when the list cannot be read.
+class PeersUnreadable(Exception):
+    """Card #2050: /peers gave no trustworthy membership; the pass is skipped."""
 
-    A failed read leaves the watched set alone. An empty successful list
-    is treated the same way: a gateway hiccup that returns [] must not
-    drop every cell. A non-empty list is a real answer, and peers absent
-    from it, or present and disabled, are not scanned.
+
+def enabled_peer_names(gateway: str, token: str) -> set[str] | None:
+    """Registered, enabled peer names; None only when no gateway is configured.
+
+    None keeps the legacy local behaviour: every state directory is watched. With a
+    gateway configured, anything inconclusive raises PeersUnreadable and the caller
+    skips the pass (card #2050, bar agreed on the card, posts 124031 and DM 124034):
+    a timeout or HTTP error, unreadable bytes, bad JSON or shape, a raw [], or any
+    unusable row. A malformed listing is refused as a whole, never trimmed to its good
+    rows. A valid non-empty listing whose peers are all disabled is a real answer and
+    returns set().
     """
     if not gateway:
         return None
@@ -909,54 +916,22 @@ def enabled_peer_names(gateway: str, token: str) -> set[str] | None:
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, urllib.error.HTTPError, OSError,
-            json.JSONDecodeError, TimeoutError):
-        return None
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError,
+            UnicodeDecodeError, ValueError) as exc:
+        raise PeersUnreadable(type(exc).__name__) from None
     rows = data if isinstance(data, list) else (
         data.get("peers") if isinstance(data, dict) else None)
     if not isinstance(rows, list) or len(rows) == 0:
-        return None
+        raise PeersUnreadable("no peer rows")
     names: set[str] = set()
     for peer in rows:
-        if not isinstance(peer, dict):
-            continue
-        name = peer.get("name")
+        name = peer.get("name") if isinstance(peer, dict) else None
         if not isinstance(name, str) or not name:
-            continue
+            raise PeersUnreadable("unusable peer row")
         if "enabled" in peer and peer.get("enabled") in (0, False, "0", "false", "False"):
             continue
         names.add(name)
     return names
-
-
-PEER_TOMBSTONES = "_peer_tombstones"  # state metadata key; a cell name is kebab-case, never this
-
-
-def remember_peer_names(names: set[str] | None, cells: dict[str, str],
-                        state: dict) -> set[str] | None:
-    """Card #2050: on a failed /peers read, keep out only the cells live reads excluded.
-
-    A failed read used to make the watched set every state directory, so a retired cell
-    with an old inbox (mistral, 2026-12-14) re-alerted on every gateway stall. The
-    tombstones live in the watchdog state itself (one file, one write per pass; bar agreed
-    with plan-review on #2050, post 124003 as amended in DM 124007):
-    - an authoritative read (any set, the empty one included) wins and updates them:
-      (old | local cells it excludes) - cells it enables, so a missing local inbox never
-      forgets a tombstone and only a live enable clears one;
-    - a failed read (None) watches every local cell except the tombstones;
-    - with no usable tombstones it returns None: watch every local cell, as before.
-    """
-    meta = state.get(PEER_TOMBSTONES)
-    old = None
-    if isinstance(meta, dict) and isinstance(meta.get("tombstones"), list) \
-            and all(isinstance(n, str) and n for n in meta["tombstones"]):
-        old = set(meta["tombstones"])
-    if names is not None:
-        state[PEER_TOMBSTONES] = {"tombstones": sorted(((old or set()) | (set(cells) - names)) - names)}
-        return names
-    if old is None:
-        return None
-    return set(cells) - old
 
 
 def retain_registered(cells: dict[str, str], state: dict,
@@ -970,7 +945,7 @@ def retain_registered(cells: dict[str, str], state: dict,
     if names is None:
         return cells
     for name in list(state):
-        if name not in names and name != PEER_TOMBSTONES:
+        if name not in names:
             state.pop(name, None)
     return {name: inbox for name, inbox in cells.items() if name in names}
 
@@ -1911,10 +1886,15 @@ def main(argv: list[str] | None = None) -> int:
     now = _clock()
     token_file = (args.token_file or "").strip()
     sender = args.sender.strip()
-    names = enabled_peer_names(
-        os.environ.get("MESH_GATEWAY_URL", "").strip(),
-        _bearer(token_file, sender))
-    names = remember_peer_names(names, cells, state)
+    try:
+        names = enabled_peer_names(
+            os.environ.get("MESH_GATEWAY_URL", "").strip(),
+            _bearer(token_file, sender))
+    except PeersUnreadable:
+        # Card #2050: no trustworthy membership, so no scan, prune, write or send this
+        # pass. An alert needs the gateway anyway; the next scheduled pass runs normally.
+        print("wake_watchdog: peers unreadable; pass skipped", flush=True)
+        return 0
     cells = retain_registered(cells, state, names)
     # Card #1921: retired lanes leave every leg below.
     cells = drop_retired(cells)
