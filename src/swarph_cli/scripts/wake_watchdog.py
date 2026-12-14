@@ -929,18 +929,22 @@ def enabled_peer_names(gateway: str, token: str) -> set[str] | None:
     return names
 
 
-def remember_peer_names(names: set[str] | None, cache: Path) -> set[str] | None:
-    """Card #2050: a failed /peers read falls back to the last good list.
+def remember_peer_names(names: set[str] | None, cells: dict[str, str],
+                        cache: Path) -> set[str] | None:
+    """Card #2050: on a failed /peers read, keep out only the cells a good read excluded.
 
-    Without this a slow gateway made the watched set every state directory, so a
-    retired cell with an old inbox (mistral, 2026-12-14) re-alerted on every stall.
-    A good read rewrites the cache; a failed read with no usable cache is None, as before.
+    A failed read used to make the watched set every state directory, so a retired cell
+    with an old inbox (mistral, 2026-12-14) re-alerted on every gateway stall. A good read
+    (any set, including an empty one when every peer is disabled) is authoritative: it is
+    returned, and the cells it excludes are written to the cache as tombstones. A failed
+    read (None) returns every cell except those tombstones, so a cell first seen during a
+    stall is still watched. With no usable cache it returns None: the old fail-open.
     """
-    if names:
+    if names is not None:
         try:
             cache.parent.mkdir(parents=True, exist_ok=True)
             tmp = cache.with_name(cache.name + ".tmp")
-            tmp.write_text(json.dumps(sorted(names)), encoding="utf-8")
+            tmp.write_text(json.dumps(sorted(set(cells) - names)), encoding="utf-8")
             os.replace(tmp, cache)
         except OSError:
             pass  # the live answer still stands; only the fallback is lost
@@ -949,9 +953,9 @@ def remember_peer_names(names: set[str] | None, cache: Path) -> set[str] | None:
         data = json.loads(cache.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(data, list) or not data or not all(isinstance(n, str) and n for n in data):
+    if not isinstance(data, list) or not all(isinstance(n, str) and n for n in data):
         return None
-    return set(data)
+    return set(cells) - set(data)
 
 
 def retain_registered(cells: dict[str, str], state: dict,
@@ -1909,7 +1913,7 @@ def main(argv: list[str] | None = None) -> int:
     names = enabled_peer_names(
         os.environ.get("MESH_GATEWAY_URL", "").strip(),
         _bearer(token_file, sender))
-    names = remember_peer_names(names, state_path.with_name(state_path.name + ".peers.json"))
+    names = remember_peer_names(names, cells, state_path.with_name(state_path.name + ".peers.json"))
     cells = retain_registered(cells, state, names)
     # Card #1921: retired lanes leave every leg below.
     cells = drop_retired(cells)
