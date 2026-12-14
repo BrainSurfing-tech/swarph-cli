@@ -55,3 +55,30 @@ model = "deepseek-v4-pro"
 max_output_tokens = 512
 thinking = false
 auth = { env = "DEEPSEEK_API_KEY", header = "Authorization", scheme = "Bearer" }
+
+# Anthropic Messages is the second cap-aware metered backend (card #2040).
+# POST https://api.anthropic.com/v1/messages with anthropic-version 2023-06-01.
+# The key is read from the env var named here and sent only as x-api-key.
+# max_output_tokens is sent as max_tokens and bounds the answer AND the
+# thinking. thinking = true sends exactly { type = "adaptive" }; false omits
+# the field (some current models think by default; max_tokens still bounds it).
+# No cache_control is sent; a reply that reports cache tokens is refused.
+# The arm pins global routing: every request sends inference_geo = "global",
+# never the workspace default, so the entry needs no inference_geo key (the
+# registry accepts only "global" there). It never changes workspace settings
+# and never retries on another geography; US-only routing bills 1.1x and is
+# not supported. A reply whose usage.inference_geo is not "global" is refused
+# and stops the run, and an HTTP 400 (e.g. a workspace that disallows global)
+# stops the arm.
+# The price is the model's base row in swarph_shared.llm_cost, read once per
+# run; a model with no row is not admitted under --max-usd/--max-tokens/--max-calls.
+# The arm is egress = external: an on_box_only pack needs --allow-egress opus.
+
+[opus]
+kind = "semantic"
+base_url = "https://api.anthropic.com"
+path = "/v1/messages"
+model = "claude-opus-5-5"
+max_output_tokens = 2048
+thinking = true
+auth = { env = "ANTHROPIC_API_KEY", header = "x-api-key" }
