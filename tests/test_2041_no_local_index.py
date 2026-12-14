@@ -26,6 +26,11 @@ _RELAY = "the codegraph relay exists"
 _SQLITE = "unable to open database file"
 
 
+def _slashes(p):
+    # #2047: Windows expanduser keeps the "/.swarph/..." suffix, so compare separator-neutral.
+    return str(p).replace("\\", "/")
+
+
 def _sources(tmp_path):
     return {
         "fed_report": str(tmp_path / "no-report"),
@@ -38,13 +43,14 @@ def _sources(tmp_path):
 
 def test_missing_home_index_names_the_cause(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # expanduser on Windows (#2047)
     path = str(tmp_path / ".swarph" / "codegraph" / "index.db")
     ex = de.build_extract(tokens=["chat_sync"], **_sources(tmp_path))
     status = ex["index"]["status"]
     text = de.render(ex)
     for blob in (status, text):
         assert _CAUSE in blob
-        assert path in blob
+        assert _slashes(path) in _slashes(blob)
         assert _RELAY in blob
         assert _SQLITE not in blob
     assert "## codegraph half" not in text
@@ -52,6 +58,7 @@ def test_missing_home_index_names_the_cause(tmp_path, monkeypatch):
 
 def test_home_index_present_still_renders_the_codegraph_half(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # expanduser on Windows (#2047)
     db = tmp_path / ".swarph" / "codegraph" / "index.db"
     db.parent.mkdir(parents=True)
     con = sqlite3.connect(str(db))
@@ -73,7 +80,7 @@ def test_home_index_present_still_renders_the_codegraph_half(tmp_path, monkeypat
     con.close()
     ex = de.build_extract(tokens=["chat_sync"], **_sources(tmp_path))
     assert ex["index"]["status"] == "ok"
-    assert ex["index"]["path"] == str(db)
+    assert _slashes(ex["index"]["path"]) == _slashes(db)
     assert any(s["name"] == "chat_sync" for s in ex["symbols"])
     text = de.render(ex)
     assert "## codegraph half (index.db, READ-ONLY)" in text

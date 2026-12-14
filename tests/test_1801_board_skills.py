@@ -86,7 +86,8 @@ def _skill(root, name, body: bytes):
     (b"---\nname: durable-first\ndescription: d\n", "frontmatter"),  # never closed
     (b"---\nname: durable-first\ndescription: \xff\n---\n", "not UTF-8"),
     (b"---\nname: durable-first\ndescription: d\n---\n" + b"x" * 100_000, "larger than"),
-])
+], ids=["no-frontmatter", "no-description", "extra-key", "other-name", "unclosed", "not-utf8",
+        "oversize"])  # #2047: a 100 KB param id overflows Windows' 32767-char PYTEST_CURRENT_TEST
 def test_a_malformed_skill_file_is_an_error_not_a_record(tmp_path, monkeypatch, body, error):
     monkeypatch.setattr(K, "_DIR", tmp_path)
     _skill(tmp_path, "durable-first", body)
@@ -165,7 +166,9 @@ def test_swarph_add_knows_the_four_and_their_descriptions_match_the_frontmatter(
         assert files == ("SKILL.md",)
         assert description == K.get_skill(name)["description"]
         bundle = add_cmd.resolve_builtin_skill(name)
-        assert dict(bundle.files)["SKILL.md"] == K.get_skill(name)["text"]
+        # swarph add reads text mode; the catalog keeps raw bytes, so a CRLF checkout differs
+        # only in newlines (#2047, scheduled Windows CI 12-13).
+        assert dict(bundle.files)["SKILL.md"] == K.get_skill(name)["text"].replace("\r\n", "\n")
 
 
 def test_the_installed_wheel_serves_the_skills(tmp_path):
