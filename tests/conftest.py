@@ -231,6 +231,7 @@ def _no_live_opencode_timer_file(monkeypatch, tmp_path):
     reading pass --opencode-file or set SWARPH_OPENCODE_USAGE_FILE."""
     from swarph_cli.usage import opencode as _opencode
     monkeypatch.setattr(_opencode, "DEFAULT_USAGE_FILE", str(tmp_path / "no-opencode-go.json"))
+    monkeypatch.delenv(_opencode.ENV_USAGE_FILE, raising=False)  # an ambient override must not reach show tests either
 
 
 @pytest.fixture(autouse=True)

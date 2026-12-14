@@ -209,7 +209,7 @@ def _run_show(args) -> int:
     # row is never older than that file. A missing or unmappable file writes nothing.
     try:
         write_opencode_json(usage_file=opencode_usage_path(args.opencode_file), usage_dir=usage_dir)
-    except OSError:
+    except Exception:  # noqa: BLE001 - a bad timer file (OverflowError, RecursionError, ...) must never break show (#9254)
         pass  # the table still renders from the last opencode.json
     now = datetime.now(timezone.utc)
     snapshot = load_snapshot(usage_dir)

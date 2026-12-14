@@ -72,7 +72,7 @@ def test_show_names_producers_even_when_a_reading_is_missing(tmp_path, capsys):
     rows = {row["pool"]: row for row in json.loads(_show(tmp_path, capsys, as_json=True))["rows"]}
     assert rows["Antigravity"]["producer"] == "~/.gemini/antigravity-cli/statusline.sh"
     assert rows["OpenAI"]["producer"] == "usage sync"
-    assert rows["opencode"]["producer"] == "cell-opencode timer, read at show"
+    assert rows["opencode"]["producer"] == "opencode-usage.timer, read at show"
     assert rows["Claude"]["producer"] == "lab statusline"
     assert rows["Muse"]["producer"] == "swarph usage sync"
     assert rows["Muse"]["producer_live"] is True

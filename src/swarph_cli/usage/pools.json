@@ -57,7 +57,7 @@
     },
     {
       "pool": "opencode",
-      "producer": "cell-opencode timer, read at show",
+      "producer": "opencode-usage.timer, read at show",
       "cadence": "hourly",
       "stale_after_hours": 6,
       "cells": ["opencode"],
