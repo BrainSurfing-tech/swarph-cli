@@ -86,7 +86,8 @@ def _skill(root, name, body: bytes):
     (b"---\nname: durable-first\ndescription: d\n", "frontmatter"),  # never closed
     (b"---\nname: durable-first\ndescription: \xff\n---\n", "not UTF-8"),
     (b"---\nname: durable-first\ndescription: d\n---\n" + b"x" * 100_000, "larger than"),
-])
+], ids=["no-frontmatter", "no-description", "extra-key", "other-name", "unclosed", "not-utf8",
+        "oversize"])  # #2047: a 100 KB param id overflows Windows' 32767-char PYTEST_CURRENT_TEST
 def test_a_malformed_skill_file_is_an_error_not_a_record(tmp_path, monkeypatch, body, error):
     monkeypatch.setattr(K, "_DIR", tmp_path)
     _skill(tmp_path, "durable-first", body)
