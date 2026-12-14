@@ -25,6 +25,7 @@ import contextlib
 import datetime
 import fnmatch
 import io
+import http.client
 import json
 import os
 import re
@@ -893,6 +894,9 @@ def _bearer(token_file: str, sender: str) -> str:
         return ""
 
 
+_PEER_NAME = re.compile(r"[a-z][a-z0-9-]{0,62}[a-z0-9]")  # the gateway's PEER_NAME_RE
+
+
 class PeersUnreadable(Exception):
     """Card #2050: /peers gave no trustworthy membership; the pass is skipped."""
 
@@ -916,22 +920,31 @@ def enabled_peer_names(gateway: str, token: str) -> set[str] | None:
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError,
-            UnicodeDecodeError, ValueError) as exc:
+    except (urllib.error.URLError, urllib.error.HTTPError, http.client.HTTPException,
+            OSError, TimeoutError, UnicodeDecodeError, ValueError) as exc:  # F7: IncompleteRead etc.
         raise PeersUnreadable(type(exc).__name__) from None
     rows = data if isinstance(data, list) else (
         data.get("peers") if isinstance(data, dict) else None)
     if not isinstance(rows, list) or len(rows) == 0:
         raise PeersUnreadable("no peer rows")
-    names: set[str] = set()
+    seen: dict[str, bool] = {}
     for peer in rows:
         name = peer.get("name") if isinstance(peer, dict) else None
-        if not isinstance(name, str) or not name:
-            raise PeersUnreadable("unusable peer row")
-        if "enabled" in peer and peer.get("enabled") in (0, False, "0", "false", "False"):
-            continue
-        names.add(name)
-    return names
+        if not isinstance(name, str) or not _PEER_NAME.fullmatch(name):
+            raise PeersUnreadable("unusable peer row")  # F6: blank, padded or invalid names
+        if "enabled" not in peer:
+            enabled = True
+        else:
+            raw = peer["enabled"]
+            if raw in (True, 1, "1", "true", "True") and not isinstance(raw, float):
+                enabled = True
+            elif raw in (False, 0, "0", "false", "False") and not isinstance(raw, float):
+                enabled = False
+            else:
+                raise PeersUnreadable("unusable enabled value")  # F6: null, {} and the like
+        if seen.setdefault(name, enabled) != enabled:
+            raise PeersUnreadable("contradictory duplicate rows")  # F6
+    return {name for name, enabled in seen.items() if enabled}
 
 
 def retain_registered(cells: dict[str, str], state: dict,

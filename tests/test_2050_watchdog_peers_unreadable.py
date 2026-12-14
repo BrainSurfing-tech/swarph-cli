@@ -46,6 +46,15 @@ INCONCLUSIVE = [
     ("null-row", [None], None),
     ("partial", [{"name": "lab-ovh"}, {}], None),
     ("blank-name", [{"name": ""}], None),
+    # plan-review #9256 F6
+    ("whitespace-name", [{"name": "old"}, {"name": "  "}], None),
+    ("padded-name", [{"name": " old"}], None),
+    ("upper-name", [{"name": "Old"}], None),
+    ("enabled-null", [{"name": "new", "enabled": None}], None),
+    ("enabled-dict", [{"name": "new", "enabled": {}}], None),
+    ("enabled-float", [{"name": "new", "enabled": 1.0}], None),
+    ("enabled-word", [{"name": "new", "enabled": "yes"}], None),
+    ("contradictory-duplicates", [{"name": "new", "enabled": 0}, {"name": "new", "enabled": 1}], None),
 ]
 
 
@@ -137,3 +146,40 @@ def test_a_first_observation_after_the_stall_starts_its_own_timer(tmp_path):
     cells = W.cells_under(tmp_path / "state")
     state = {}
     assert W.scan(W.retain_registered(cells, state, {"late"}), [], state, 500.0) == []  # no backdating
+
+
+def test_supported_enabled_forms_and_identical_duplicates_still_parse(monkeypatch):
+    rows = [{"name": "a-1"}, {"name": "b-2", "enabled": True}, {"name": "c-3", "enabled": 1},
+            {"name": "d-4", "enabled": "true"}, {"name": "e-5", "enabled": "0"},
+            {"name": "f-6", "enabled": False}, {"name": "a-1"}]
+    _serve(monkeypatch, rows)
+    assert W.enabled_peer_names("http://gw", "") == {"a-1", "b-2", "c-3", "d-4"}
+
+
+def test_f7_an_incomplete_http_body_is_unreadable_and_main_skips(monkeypatch, tmp_path, capsys):
+    """A real HTTPResponse: Content-Length 160, one body byte, then EOF (plan-review #9256 F7)."""
+    import http.client
+    import socket as _socket
+
+    class _Sock:
+        def __init__(self, data):
+            self._f = io.BytesIO(data)
+
+        def makefile(self, *a, **k):
+            return self._f
+
+    raw = b"HTTP/1.1 200 OK\r\nContent-Length: 160\r\nContent-Type: application/json\r\n\r\n["
+
+    def urlopen(req, timeout=None):
+        resp = http.client.HTTPResponse(_Sock(raw))
+        resp.begin()
+        return resp
+    monkeypatch.setattr(W.urllib.request, "urlopen", urlopen)
+    with pytest.raises(W.PeersUnreadable):
+        W.enabled_peer_names("http://gw", "")
+    _main_env(monkeypatch, tmp_path)
+    _cells(tmp_path, "lab-ovh")
+    _forbid_effects(monkeypatch)
+    assert W.main(["--as", "lab-ovh", "--escalate", "drop-on-meta-edge"]) == 0
+    assert "wake_watchdog: peers unreadable; pass skipped" in capsys.readouterr().out
+    assert not (tmp_path / "wd.json").exists()
