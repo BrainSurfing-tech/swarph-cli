@@ -60,7 +60,8 @@ def test_the_error_echo_is_bounded():
     ("board-close-formats", ["only on a **PASS** close", "same card and the same step",
                              "on this card's thread and you posted it", "built-head=<40-hex>",
                              "validated-head=<40-hex>", "`Relationship: not-author`",
-                             "`Relationship: co-author`"]),
+                             "`Relationship: co-author`", "must be exactly `PASS` or `FAIL`",
+                             "starting at the beginning of its own line", "--outcome superseded --replacement-row"]),
     ("board-review-protocol", ["Only if that close is a PASS can it carry `--supersedes <old id>`"]),
 ])
 def test_the_skill_texts_state_the_gateway_rules_reviewers_pinned(name, needles):
