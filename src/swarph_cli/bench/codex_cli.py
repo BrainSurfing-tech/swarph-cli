@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Optional
@@ -137,5 +138,19 @@ def call(model_id: str, prompt: str, system: str, *, runner=None, spawn=None,
                 env=cleaned, cwd=cwd, text=True)
         except OSError as exc:
             return CliResult("", 0, 0, mode, None, error=str(exc), never_started=True)
-        stdout, stderr = proc.communicate(input=stdin, timeout=timeout)
+        # The child exists. An error from communicate kills and reaps it
+        # inside this context, then propagates as a counted launch.
+        with proc:
+            try:
+                stdout, stderr = proc.communicate(input=stdin, timeout=timeout)
+            except BaseException:
+                proc.kill()
+                try:
+                    if sys.platform == "win32":
+                        proc.communicate()
+                    else:
+                        proc.wait()
+                except Exception:
+                    pass
+                raise
     return parse_stream((stdout or "").splitlines(), stderr or "", key=mode)

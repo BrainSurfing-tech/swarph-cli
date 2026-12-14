@@ -168,5 +168,19 @@ def call(model_id: str, prompt: str, system: str, *, runner=None, spawn=None,
             env=env, text=True)
     except OSError as exc:
         return CliResult("", 0, 0, None, None, error=str(exc), never_started=True)
-    stdout, _stderr = proc.communicate(input=prompt, timeout=timeout)
+    # The child exists. An error from communicate kills and reaps it
+    # inside this context, then propagates as a counted launch.
+    with proc:
+        try:
+            stdout, _stderr = proc.communicate(input=prompt, timeout=timeout)
+        except BaseException:
+            proc.kill()
+            try:
+                if sys.platform == "win32":
+                    proc.communicate()
+                else:
+                    proc.wait()
+            except Exception:
+                pass
+            raise
     return parse_stream((stdout or "").splitlines())

@@ -1,6 +1,8 @@
 """Card #2044: a Windows .cmd/.bat CLI is not a lane, and a process that
 never starts is not a launch.
 """
+import subprocess
+
 import pytest
 
 from swarph_cli.bench.backends import SubscriptionBackend
@@ -176,7 +178,21 @@ def test_an_oserror_after_spawn_stays_counted(tmp_path):
     calls = []
 
     class _Proc:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def kill(self):
+            self.killed = True
+
+        def wait(self, timeout=None):
+            return -9
+
         def communicate(self, input=None, timeout=None):
+            if getattr(self, "killed", False):
+                return "", ""
             raise OSError("pipe closed after spawn")
 
     def spawn(argv, **kwargs):
@@ -213,6 +229,82 @@ def test_an_oserror_after_spawn_stays_counted(tmp_path):
     assert created.never_started is True
     created = claude.call("claude-haiku", "q", "s", spawn=missing)
     assert created.never_started is True
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+@pytest.mark.parametrize("kind", ["timeout", "io"])
+@pytest.mark.parametrize("adapter", ["codex", "claude"])
+def test_a_post_spawn_error_kills_reaps_and_stays_counted(tmp_path, monkeypatch, platform, kind, adapter):
+    import swarph_cli.bench.codex_cli as codex
+    from swarph_cli.bench import claude_cli as claude
+
+    monkeypatch.setattr(codex.sys, "platform", platform)
+    monkeypatch.setattr(claude.sys, "platform", platform)
+    exc = (subprocess.TimeoutExpired("cli", 300) if kind == "timeout"
+           else OSError("pipe closed after spawn"))
+    log = []
+
+    class _Child:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            log.append("exit")
+            return False
+
+        def kill(self):
+            log.append("kill")
+            self.killed = True
+
+        def wait(self, timeout=None):
+            log.append("reap")
+            return -9
+
+        def communicate(self, input=None, timeout=None):
+            if getattr(self, "killed", False):
+                log.append("reap")
+                return "", ""
+            raise exc
+
+    def spawn(argv, **kwargs):
+        return _Child()
+
+    if adapter == "codex":
+        home = tmp_path / "codex"
+        home.mkdir()
+        (home / "auth.json").write_text('{"auth_mode": "chatgpt"}', encoding="utf-8")
+
+        def call_fn(model, prompt, system):
+            return codex.call(model, prompt, system, spawn=spawn, env={"CODEX_HOME": str(home)})
+
+        result = run_pack(
+            [ModelSpec("codex-model", "codex", arm=SubscriptionBackend(call_fn=call_fn))],
+            _pack(1), {"codex": SubscriptionBackend()}, sleeper=_no_sleep, max_codex_calls=1,
+        )
+        assert result["admission"]["subscription_attempts_by_cli"]["codex"] == 1
+        assert result["detail"]["codex-model"][0]["not_run"] != "never started"
+
+        def direct():
+            return codex.call("codex-model", "p", "s", spawn=spawn, env={"CODEX_HOME": str(home)})
+    else:
+        def call_fn(model, prompt, system):
+            return claude.call(model, prompt, system, spawn=spawn)
+
+        result = run_pack(
+            [ModelSpec("claude-haiku", "subscription", arm=SubscriptionBackend(call_fn=call_fn))],
+            _pack(1), {"subscription": SubscriptionBackend()}, sleeper=_no_sleep,
+        )
+        assert result["admission"]["subscription_attempts_by_cli"]["claude"] == 1
+        assert result["detail"]["claude-haiku"][0]["not_run"] != "never started"
+
+        def direct():
+            return claude.call("claude-haiku", "q", "s", spawn=spawn)
+
+    assert log == ["kill", "reap", "exit"]
+    log.clear()
+    with pytest.raises(type(exc), match="pipe closed" if kind == "io" else "timed out"):
+        direct()
+    assert log == ["kill", "reap", "exit"]
 
 
 def test_a_later_error_still_counts_and_does_not_stop_the_arm():
