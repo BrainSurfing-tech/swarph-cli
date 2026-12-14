@@ -25,6 +25,7 @@ import contextlib
 import datetime
 import fnmatch
 import io
+import http.client
 import json
 import os
 import re
@@ -893,13 +894,23 @@ def _bearer(token_file: str, sender: str) -> str:
         return ""
 
 
-def enabled_peer_names(gateway: str, token: str) -> set[str] | None:
-    """Registered, enabled peer names. None when the list cannot be read.
+_PEER_NAME = re.compile(r"[a-z][a-z0-9-]{0,62}[a-z0-9]")  # the gateway's PEER_NAME_RE
 
-    A failed read leaves the watched set alone. An empty successful list
-    is treated the same way: a gateway hiccup that returns [] must not
-    drop every cell. A non-empty list is a real answer, and peers absent
-    from it, or present and disabled, are not scanned.
+
+class PeersUnreadable(Exception):
+    """Card #2050: /peers gave no trustworthy membership; the pass is skipped."""
+
+
+def enabled_peer_names(gateway: str, token: str) -> set[str] | None:
+    """Registered, enabled peer names; None only when no gateway is configured.
+
+    None keeps the legacy local behaviour: every state directory is watched. With a
+    gateway configured, anything inconclusive raises PeersUnreadable and the caller
+    skips the pass (card #2050, bar agreed on the card, posts 124031 and DM 124034):
+    a timeout or HTTP error, unreadable bytes, bad JSON or shape, a raw [], or any
+    unusable row. A malformed listing is refused as a whole, never trimmed to its good
+    rows. A valid non-empty listing whose peers are all disabled is a real answer and
+    returns set().
     """
     if not gateway:
         return None
@@ -909,24 +920,31 @@ def enabled_peer_names(gateway: str, token: str) -> set[str] | None:
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, urllib.error.HTTPError, OSError,
-            json.JSONDecodeError, TimeoutError):
-        return None
+    except (urllib.error.URLError, urllib.error.HTTPError, http.client.HTTPException,
+            OSError, TimeoutError, UnicodeDecodeError, ValueError) as exc:  # F7: IncompleteRead etc.
+        raise PeersUnreadable(type(exc).__name__) from None
     rows = data if isinstance(data, list) else (
         data.get("peers") if isinstance(data, dict) else None)
     if not isinstance(rows, list) or len(rows) == 0:
-        return None
-    names: set[str] = set()
+        raise PeersUnreadable("no peer rows")
+    seen: dict[str, bool] = {}
     for peer in rows:
-        if not isinstance(peer, dict):
-            continue
-        name = peer.get("name")
-        if not isinstance(name, str) or not name:
-            continue
-        if "enabled" in peer and peer.get("enabled") in (0, False, "0", "false", "False"):
-            continue
-        names.add(name)
-    return names
+        name = peer.get("name") if isinstance(peer, dict) else None
+        if not isinstance(name, str) or not _PEER_NAME.fullmatch(name):
+            raise PeersUnreadable("unusable peer row")  # F6: blank, padded or invalid names
+        if "enabled" not in peer:
+            enabled = True
+        else:
+            raw = peer["enabled"]
+            if raw in (True, 1, "1", "true", "True") and not isinstance(raw, float):
+                enabled = True
+            elif raw in (False, 0, "0", "false", "False") and not isinstance(raw, float):
+                enabled = False
+            else:
+                raise PeersUnreadable("unusable enabled value")  # F6: null, {} and the like
+        if seen.setdefault(name, enabled) != enabled:
+            raise PeersUnreadable("contradictory duplicate rows")  # F6
+    return {name for name, enabled in seen.items() if enabled}
 
 
 def retain_registered(cells: dict[str, str], state: dict,
@@ -1881,9 +1899,15 @@ def main(argv: list[str] | None = None) -> int:
     now = _clock()
     token_file = (args.token_file or "").strip()
     sender = args.sender.strip()
-    names = enabled_peer_names(
-        os.environ.get("MESH_GATEWAY_URL", "").strip(),
-        _bearer(token_file, sender))
+    try:
+        names = enabled_peer_names(
+            os.environ.get("MESH_GATEWAY_URL", "").strip(),
+            _bearer(token_file, sender))
+    except PeersUnreadable:
+        # Card #2050: no trustworthy membership, so no scan, prune, write or send this
+        # pass. An alert needs the gateway anyway; the next scheduled pass runs normally.
+        print("wake_watchdog: peers unreadable; pass skipped", flush=True)
+        return 0
     cells = retain_registered(cells, state, names)
     # Card #1921: retired lanes leave every leg below.
     cells = drop_retired(cells)
