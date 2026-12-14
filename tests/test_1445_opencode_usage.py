@@ -12,6 +12,7 @@ import math
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import pytest
 
 from swarph_cli.commands import usage as usage_cmd
 from swarph_cli.usage import (
@@ -459,3 +460,70 @@ def test_table_shows_opencode_rows_from_cli(tmp_path, capsys):
         assert name in text
     assert "STALE" in text
     assert "10.0h" in text
+
+
+def test_show_reads_the_timer_file_directly(tmp_path, capsys):
+    """Commander 2026-12-14: `show` refreshes opencode.json from the hourly timer file itself,
+    so the row is never older than that file, whatever the sync cadence."""
+    usage_dir = tmp_path / "state" / "usage"
+    timer = _write_timer(tmp_path / "opencode-go.json",
+                         _timer_body(read_at=_iso(NOW), rolling=5.0), mtime=NOW.timestamp())
+    assert usage_cmd.run_usage(["show", "--json", "--state-root", str(tmp_path / "state"),
+                                "--opencode-file", str(timer)]) == 0
+    first = json.loads((usage_dir / "opencode.json").read_text())
+    timer = _write_timer(tmp_path / "opencode-go.json",
+                         _timer_body(read_at=_iso(NOW + timedelta(hours=1)), rolling=16.0),
+                         mtime=NOW.timestamp())
+    capsys.readouterr()
+    assert usage_cmd.run_usage(["show", "--json", "--state-root", str(tmp_path / "state"),
+                                "--opencode-file", str(timer)]) == 0
+    second = json.loads((usage_dir / "opencode.json").read_text())
+    assert first["windows"]["rolling"]["used_percentage"] == 5.0
+    assert second["windows"]["rolling"]["used_percentage"] == 16.0  # no sync ran in between
+
+
+def test_show_survives_a_missing_or_unmappable_timer_file(tmp_path, capsys):
+    state = str(tmp_path / "state")
+    assert usage_cmd.run_usage(["show", "--state-root", state,
+                                "--opencode-file", str(tmp_path / "absent.json")]) == 0
+    bad = tmp_path / "bad.json"
+    bad.write_text("not json")
+    assert usage_cmd.run_usage(["show", "--state-root", state, "--opencode-file", str(bad)]) == 0
+    assert not (tmp_path / "state" / "usage" / "opencode.json").exists()
+
+
+@pytest.mark.parametrize("kind", ["read_at_year_1", "resets_year_1", "deep_json"])
+def test_show_survives_timer_files_that_crash_the_reader(tmp_path, capsys, kind):
+    """Plan-review #9254 (science-claude) F1: these three raise inside the reader."""
+    bad = tmp_path / "bad.json"
+    if kind == "deep_json":
+        bad.write_text("[" * 100000 + "]" * 100000)
+    else:
+        body = _timer_body(read_at=_iso(NOW))
+        if kind == "read_at_year_1":
+            body["read_at"] = "0001-01-01T00:00:00+05:00"
+        else:
+            body["response"]["usage"]["rolling"]["resetsAt"] = "0001-01-01T00:00:00+05:00"
+        bad.write_text(json.dumps(body))
+    assert usage_cmd.run_usage(["show", "--state-root", str(tmp_path / "state"),
+                                "--opencode-file", str(bad)]) == 0
+    assert "opencode" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("kind", ["fifo", "dev_zero", "oversized", "directory"])
+def test_show_never_reads_a_non_regular_or_huge_timer_file(tmp_path, capsys, kind):
+    """Plan-review #9259 (science-claude) N1: a FIFO at the timer path hung show at the open."""
+    if kind == "fifo":
+        bad = tmp_path / "timer.fifo"
+        os.mkfifo(bad)
+    elif kind == "dev_zero":
+        bad = Path("/dev/zero")
+    elif kind == "oversized":
+        bad = tmp_path / "big.json"
+        bad.write_bytes(b" " * 1_000_001)
+    else:
+        bad = tmp_path / "adir"
+        bad.mkdir()
+    assert usage_cmd.run_usage(["show", "--state-root", str(tmp_path / "state"),
+                                "--opencode-file", str(bad)]) == 0
+    assert "opencode" in capsys.readouterr().out

@@ -57,6 +57,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import stat
+import os
 import sys
 import urllib.parse
 from datetime import datetime, timezone
@@ -82,6 +84,8 @@ from swarph_cli.usage import (
 from swarph_cli.usage import timeline as _timeline
 from swarph_cli.usage.codex import codex_sessions_dir, write_openai_json
 from swarph_cli.usage.opencode import opencode_usage_path, write_opencode_json
+
+_OPENCODE_TIMER_MAX_BYTES = 1_000_000  # the live file is about 400 bytes
 from swarph_cli.usage import xai
 from swarph_cli import usage_roster
 from swarph_cli.commands.roster import _http_put_json
@@ -205,6 +209,17 @@ def _run_show(args) -> int:
     except (OSError, ValueError) as exc:
         print(f"swarph usage: pool map unreadable: {exc}", file=sys.stderr)
         return 2
+    # Commander 2026-12-14: read opencode's hourly timer file at display time, so the
+    # row is never older than that file. A missing or unmappable file writes nothing.
+    try:
+        timer = opencode_usage_path(args.opencode_file)
+        st = os.stat(timer)
+        # #9259 N1: only a regular file of sane size; a FIFO or /dev/zero would block or never end.
+        # shortcut: stat then open is not atomic; only cell-opencode or root can swap the default path.
+        if stat.S_ISREG(st.st_mode) and st.st_size <= _OPENCODE_TIMER_MAX_BYTES:
+            write_opencode_json(usage_file=timer, usage_dir=usage_dir)
+    except Exception:  # noqa: BLE001 - a bad timer file (OverflowError, RecursionError, ...) must never break show (#9254)
+        pass  # the table still renders from the last opencode.json
     now = datetime.now(timezone.utc)
     snapshot = load_snapshot(usage_dir)
     rows = collect_rows(usage_dir=usage_dir, pool_map=pool_map,

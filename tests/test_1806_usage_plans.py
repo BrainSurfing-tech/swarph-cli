@@ -65,13 +65,14 @@ def test_show_names_producers_even_when_a_reading_is_missing(tmp_path, capsys):
     grok = next(line for line in listing.splitlines() if line.startswith("Grok subscription"))
     muse = next(line for line in listing.splitlines() if line.startswith("Muse"))
     assert "local Grok billing export" in grok and "missing" in grok
-    assert "swarph usage sync" in muse and "every 4h" in muse
+    assert "swarph usage sync" in muse and "hourly at :13" in muse
     assert "NO LIVE PRODUCER" not in muse
     for producer in ("lab statusline", "~/.gemini/antigravity-cli/statusline.sh", "usage sync"):
         assert producer in listing
     rows = {row["pool"]: row for row in json.loads(_show(tmp_path, capsys, as_json=True))["rows"]}
     assert rows["Antigravity"]["producer"] == "~/.gemini/antigravity-cli/statusline.sh"
-    assert rows["OpenAI"]["producer"] == rows["opencode"]["producer"] == "usage sync"
+    assert rows["OpenAI"]["producer"] == "usage sync"
+    assert rows["opencode"]["producer"] == "opencode-usage.timer, read at show"
     assert rows["Claude"]["producer"] == "lab statusline"
     assert rows["Muse"]["producer"] == "swarph usage sync"
     assert rows["Muse"]["producer_live"] is True
