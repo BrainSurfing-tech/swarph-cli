@@ -28,6 +28,46 @@ child timeout and at most 56 launches across Codex arms by default
 nor enforces a token ceiling on Codex. Verify the subscription's no-overage
 settings before authorizing a spend-sensitive comparison.
 
+A Claude `:subscription` arm (`claude -p`, #999) carries a **launch bound,
+not a spend bound**. Each task gets one launch with no bench retry and a
+300-second child timeout, and at most 56 launches run across Claude arms by
+default (`--max-claude-calls`), with or without hard limits. Each launch is one
+tool-less turn (`--max-turns 1`, no tools, no MCP servers, no setting sources),
+and the child environment drops every `ANTHROPIC_*` and `CLAUDE_CODE_USE_*`
+name.
+
+- Under `--max-usd`, `--max-usd-per-arm` or `--max-tokens`, at any value and
+  alone or with a call cap, the Claude arm does not run. Preflight skips it,
+  and the run marks its tasks `launch_cap_only`. A Claude launch has no proven
+  dollar or token bound: the effective routing, and any usage credits on the
+  account, cannot be verified from outside the CLI.
+- Under `--max-calls`, or an explicit `--max-claude-calls`, each launch counts
+  toward that cap. Before an arm's first launch, the bench checks two things:
+  1. the file-based managed settings (`managed-settings.json` and
+     `managed-settings.d/*.json` under `/etc/claude-code`,
+     `/Library/Application Support/ClaudeCode` or
+     `C:\Program Files\ClaudeCode`) set nothing beyond `channelsEnabled` and
+     `allowedChannelPlugins`;
+  2. `claude auth status --json` exits 0 and reports a stored claude.ai login on
+     the first-party API with plan `max`.
+  If either fails, the arm is marked `route_refused`, no launch runs, and the
+  report lists it under `route_refusals`, apart from the launch counts. Under
+  WSL, and on platforms other than Linux, macOS and Windows, the managed check
+  refuses.
+- These checks read local files and the CLI's own report. **They do not prove
+  the effective routing.** Not checked: Windows registry policy (HKLM and the
+  user-writable HKCU), macOS MDM profiles, server-managed settings, and extra
+  usage or usage credits on the account. Verify the account's subscription and
+  no-overage settings before a spend-sensitive comparison.
+- After a launch, an `apiKeySource` other than `none`, with or without a
+  result, aborts the run on every arm. That check runs after the launch, so it
+  limits a leak to one launch and cannot prevent that launch's spend.
+- Uncapped runs, where only the default ceiling of 56 applies, skip the route
+  check and keep the post-launch abort.
+
+The report's `subscription_attempts_by_cli` counts launches for Claude and
+Codex separately; `subscription_attempts` stays the total.
+
 Legacy Gemini/Mistral and typed/Decisions HTTP adapters have no proven
 single-attempt cost bound. They remain available *without* hard limits and
 are skipped with hard limits, even with `--allow-unpriced`. `--strict` refuses
