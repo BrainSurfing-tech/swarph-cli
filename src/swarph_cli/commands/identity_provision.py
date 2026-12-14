@@ -45,7 +45,9 @@ NEW_PATH = "/opt/codex/bin:/opt/swarph/bin:/usr/bin:/bin"
 # uidmove_lib.PROVIDERS["codex"]["files"]: the reviewed native package, not a copied binary.
 CODEX_FILES = ("codex-package.json", "bin/codex", "bin/codex-exec-server",
                "bin/codex-code-mode-host", "codex-path/rg", "codex-resources/bwrap")
-RESERVED = frozenset({"lab-ovh", "ubuntu", "root", "bin", "daemon", "nobody"})
+# uidmove_lib's list, less its lab peer name (#1685: the wheel names no lab-only peer);
+# the operator peer itself is refused as a cell in _plan instead.
+RESERVED = frozenset({"ubuntu", "root", "bin", "daemon", "nobody"})
 NAME_RE = re.compile(r"[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?")  # uidmove_lib.make_ctx
 UUID_RE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 SED_UUID = UUID_RE.replace("{", r"\{").replace("}", r"\}")  # the same pattern as a POSIX basic regex
@@ -119,7 +121,7 @@ def _run(argv, timeout=120, env=None):
     """Every child process this tool starts. None of them is privileged."""
     try:
         return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              timeout=timeout, env=env)
+                              encoding="utf-8", errors="replace", timeout=timeout, env=env)
     except (OSError, subprocess.SubprocessError):
         return subprocess.CompletedProcess(argv, 127, "", "")
 
@@ -273,11 +275,17 @@ def _sha(m):
 
 def _plan(a):
     """P0's preconditions and the manifest. Raises Refused; changes nothing."""
+    from swarph_cli import identity
     cell = a.cell
-    if not NAME_RE.fullmatch(cell) or cell in RESERVED:
-        raise Refused(f"cell must be a non-reserved name matching {NAME_RE.pattern}")
-    if not NAME_RE.fullmatch(a.operator_peer):
+    a.operator_peer = identity.declared(a.operator_peer, env=identity.SELF_ONLY)[0]
+    if a.operator_peer is None:
+        if not a.dry_run:
+            raise Refused("--operator-peer is required when no SWARPH_SELF is declared")
+        a.operator_peer = "<operator-peer>"
+    elif not NAME_RE.fullmatch(a.operator_peer):
         raise Refused("invalid --operator-peer")
+    if not NAME_RE.fullmatch(cell) or cell in RESERVED or cell == a.operator_peer:
+        raise Refused(f"cell must be a non-reserved name matching {NAME_RE.pattern}, not the operator peer")
     if a.provider == "codex" and a.os_user != cell:
         raise Refused("codex: --os-user must equal the cell (uid_move names the user after it)")
     if a.provider == "opencode" and (a.os_user != f"cell-{cell}" or _passwd(a.os_user) is None):
@@ -1072,7 +1080,7 @@ def _mcp(argv, env, timeout=60):
     """A stdio MCP client session over exactly the provider's command and environment."""
     proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             env={"HOME": os.environ.get("HOME", ""), "PATH": os.environ.get("PATH", ""), **env},
-                            text=True)
+                            text=True, encoding="utf-8", errors="replace")
     timer = threading.Timer(timeout, proc.kill)
     timer.start()
     seq = iter(range(1, 1000))
@@ -1126,7 +1134,7 @@ def _note_text(c):
            f"Your mesh token is {c['home']}/.config/swarph/{c['cell']}.peer_token, readable only by you.")
     return (f"<!-- swarph identity note (card #2007); keep this block -->\n"
             f"## You run as your own user, {c['cell']}\n\n"
-            f"- {how}\n- Never read /home/ubuntu or another cell's files; ask lab-ovh by DM instead.\n"
+            f"- {how}\n- Never read /home/ubuntu or another cell's files; ask your operator cell by DM instead.\n"
             f"- DMs: swarph_dm_unread, swarph_dm_thread, swarph_dm_reply, swarph_dm_send.\n{NOTE_END}\n")
 
 
@@ -1263,7 +1271,7 @@ def _parser():
     pv.add_argument("--provider", choices=("codex", "opencode"), required=True)
     pv.add_argument("--os-user", required=True)
     pv.add_argument("--dry-run", action="store_true")
-    pv.add_argument("--operator-peer", default="lab-ovh")
+    pv.add_argument("--operator-peer", default=None, help="default: the declared SWARPH_SELF")
     pv.add_argument("--uid-move-pin", default=None)
     st = sub.add_parser("status", allow_abbrev=False)
     st.add_argument("cell")

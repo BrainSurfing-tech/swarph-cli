@@ -207,7 +207,8 @@ class World:
         return f
 
     def go(self, *extra):
-        argv = ["provision", CELL, "--provider", self.provider, "--os-user", self.user, "--uid-move-pin", PIN, *extra]
+        argv = ["provision", CELL, "--provider", self.provider, "--os-user", self.user, "--uid-move-pin", PIN,
+                "--operator-peer", "lab-ovh", *extra]
         rc = ip.run(argv)
         out = self.capsys.readouterr()
         return rc, out.out, out.err
@@ -323,7 +324,8 @@ def test_codex_os_user_must_equal_cell(world):
 @pytest.mark.parametrize("name", ["lab-ovh", "ubuntu", "root", "../x", "Upper"])
 def test_reserved_and_invalid_names(world, name):
     w = world()
-    rc = ip.run(["provision", name, "--provider", "codex", "--os-user", name, "--uid-move-pin", PIN])
+    rc = ip.run(["provision", name, "--provider", "codex", "--os-user", name, "--uid-move-pin", PIN,
+                 "--operator-peer", "lab-ovh"])   # lab-ovh is refused as the operator peer itself
     err = w.capsys.readouterr().err
     assert rc == 2 and "non-reserved name" in err
     assert not (Path.home() / ".local/state/swarph/provision").exists()
