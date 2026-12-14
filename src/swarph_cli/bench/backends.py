@@ -65,6 +65,9 @@ class BackendResult:
     usage_verified: bool = False
     transport_error: bool = False
     never_started: bool = False
+    # The provider refused in a way every later attempt would repeat; the
+    # runner stops this arm without a retry (#2040: an HTTP 400 from Messages).
+    stop_arm: bool = False
 
     @property
     def total_tokens(self) -> int:
@@ -80,13 +83,31 @@ _DEEPSEEK_PEAK = {
 }
 DEEPSEEK_PEAK_SOURCE = "https://api-docs.deepseek.com/quick_start/pricing/ (peak cache miss)"
 
+# Anthropic Messages (card #2040). Native endpoint only, never a proxy.
+ANTHROPIC_BASE_URL = "https://api.anthropic.com"
+ANTHROPIC_PATH = "/v1/messages"
+ANTHROPIC_VERSION = "2023-06-01"
+ANTHROPIC_PRICE_SOURCE = "swarph_shared.llm_cost (LiteLLM base input/output rate)"
+# Bytes of the redacted system + prompt, plus this many tokens for the role
+# and turn framing the API adds around two text fields.
+_ANTHROPIC_FRAMING = 1024
+# Every request pins standard ("global") routing. Omitting inference_geo uses
+# the workspace default, and "us" is billed at 1.1x on every token category
+# for Claude 4.6+; the llm_cost row prices neither. A reply whose
+# usage.inference_geo is not "global" is refused.
+ANTHROPIC_INFERENCE_GEO = "global"
+# Above this the input bound is refused: some models price a long prompt at a
+# higher tier than the base row this arm reserves at.
+_ANTHROPIC_INPUT_CEILING = 100_000
+
 
 @dataclass(frozen=True)
 class BoundedAttempt:
     input_limit: int
     output_limit: int  # Includes reasoning, not just the visible answer.
-    prices: tuple[Decimal, Decimal]
+    prices: tuple[Decimal, Decimal]  # USD per 1M tokens: (input, generated)
     send: Callable[[], BackendResult]
+    source: str = DEEPSEEK_PEAK_SOURCE
 
     def cost(self, tokens_in: int, generated: int) -> Decimal:
         return (tokens_in * self.prices[0] + generated * self.prices[1]) / 1_000_000
@@ -642,13 +663,75 @@ class HttpBackend:
             raise ValueError("thinking must be true or false")
         self.max_output_tokens = max_output_tokens
         self.thinking = thinking
+        self._anthropic_pinned: dict[str, Optional[tuple[Decimal, Decimal]]] = {}
+
+    def is_anthropic(self) -> bool:
+        return (self.KIND == "semantic" and self.base_url == ANTHROPIC_BASE_URL
+                and self.path == ANTHROPIC_PATH)
+
+    def _anthropic_auth_ok(self) -> bool:
+        auth = self.auth or {}
+        return (str(auth.get("header") or "").lower() == "x-api-key"
+                and not auth.get("scheme") and bool(auth.get("env")))
+
+    def anthropic_prices(self, model: str) -> Optional[tuple[Decimal, Decimal]]:
+        """USD per 1M tokens from ``swarph_shared.llm_cost``, pinned per model.
+
+        Read once per arm and model, so every attempt in a run reserves and
+        reconciles at the same rate. No row, a failed price read, or a
+        non-finite rate is None: the arm is then unpriced, and a capped run
+        does not admit it.
+        """
+        if model not in self._anthropic_pinned:
+            self._anthropic_pinned[model] = _llm_cost_prices(model)
+        return self._anthropic_pinned[model]
 
     def supports_bounded_attempt(self, model_id: str) -> bool:
+        if self.is_anthropic():
+            model = self.model or ""
+            return (bool(model) and self._anthropic_auth_ok()
+                    and self.anthropic_prices(model) is not None)
         return (
             self.KIND == "semantic" and self.base_url == "https://api.deepseek.com"
             and self.path in {"/chat/completions", "/v1/chat/completions"}
             and (self.model or model_id) in _DEEPSEEK_PEAK
         )
+
+    def _messages_body(self, prompt: str, system: str) -> dict:
+        """POST /v1/messages. max_tokens bounds the answer and the thinking.
+
+        Thinking, when on, is exactly ``{"type": "adaptive"}``. No
+        ``budget_tokens`` (current models reject it) and no ``cache_control``
+        anywhere, so the response must report no cache tokens.
+        ``inference_geo`` is always ``"global"``, the standard-price routing.
+        """
+        body = {
+            "model": self.model,
+            "max_tokens": self.max_output_tokens,
+            "inference_geo": ANTHROPIC_INFERENCE_GEO,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        if system:
+            body["system"] = system
+        if self.thinking:
+            body["thinking"] = {"type": "adaptive"}
+        return body
+
+    def _anthropic_wire(self, prompt: str, system: str) -> tuple[dict, bytes, int]:
+        body = self._messages_body(prompt, system)
+        raw = encode_outbound_json(body, caller="bench.HttpBackend.generate")
+        wire = json.loads(raw)
+        if (set(wire) != set(body)
+                or any(wire.get(k) != body[k]
+                       for k in ("model", "max_tokens", "thinking", "inference_geo")
+                       if k in body)):
+            raise ValueError("outbound scrub changed bounded generation controls")
+        # A token is at least one byte of the text it encodes, so the UTF-8
+        # size of the strings the server tokenizes bounds their token count.
+        # Count the *redacted* strings, as sent.
+        texts = [wire.get("system") or ""] + [m["content"] for m in wire["messages"]]
+        size = _ANTHROPIC_FRAMING + sum(len(t.encode("utf-8")) for t in texts)
+        return body, raw, size
 
     def _chat_body(self, model_id: str, prompt: str, system: str) -> dict:
         body = {
@@ -666,6 +749,13 @@ class HttpBackend:
     def bounded_attempt(self, model_id: str, prompt: str, system: str) -> Optional[BoundedAttempt]:
         if not self.supports_bounded_attempt(model_id):
             return None
+        if self.is_anthropic():
+            body, raw, size = self._anthropic_wire(prompt, system)
+            if size > _ANTHROPIC_INPUT_CEILING:
+                return None
+            return BoundedAttempt(size, self.max_output_tokens, self.anthropic_prices(self.model),
+                                  lambda: self._send(body, raw, anthropic=True),
+                                  source=ANTHROPIC_PRICE_SOURCE)
         body = self._chat_body(model_id, prompt, system)
         raw = encode_outbound_json(body, caller="bench.HttpBackend.generate")
         wire = json.loads(raw)
@@ -700,14 +790,23 @@ class HttpBackend:
         attempt = self.bounded_attempt(model_id, prompt, system)
         if attempt is not None:
             return attempt.send()
+        if self.is_anthropic():
+            # Unpriced (no cap admits it) or over the input ceiling. The body
+            # still pins max_tokens; the ceiling is never sent past.
+            body, raw, size = self._anthropic_wire(prompt, system)
+            if size > _ANTHROPIC_INPUT_CEILING:
+                return BackendResult("", 0, 0, 0, 0.0, False,
+                                     error=f"input bound {size} exceeds {_ANTHROPIC_INPUT_CEILING}")
+            return self._send(body, raw, anthropic=True)
         body = (_request_body(prompt, system) if self.KIND == "typed"
                 else self._chat_body(model_id, prompt, system))
         return self._send(body)
 
     def _send(self, body: dict, raw_body: Optional[bytes] = None, *,
-              deepseek: bool = False) -> BackendResult:
+              deepseek: bool = False, anthropic: bool = False) -> BackendResult:
         t0 = time.perf_counter()
         secrets = self.secrets()
+        native = deepseek or anthropic
         try:
             endpoint = self.base_url + self.path
             headers = {"Content-Type": "application/json"}
@@ -717,9 +816,21 @@ class HttpBackend:
                 scheme = self.auth.get("scheme") or ""
                 token = f"{scheme} {value}".strip() if scheme else value
                 headers[self.auth["header"]] = token
+            if anthropic:
+                headers["anthropic-version"] = ANTHROPIC_VERSION
             if raw_body is None:
                 raw_body = encode_outbound_json(body, caller="bench.HttpBackend.generate")
             self.calls += 1
+            if anthropic:
+                # The status is read before any body read; every branch after
+                # it is total. An exception before a status exists falls to
+                # the except below: a task error, the reservation kept.
+                if self.transport is not None:
+                    status, reason, raw = self.transport(endpoint, headers, raw_body)
+                    response = _ReadBytes(raw)
+                else:
+                    status, reason, response = _anthropic_open(endpoint, raw_body, headers)
+                return _anthropic_after_status(status, reason, response, secrets, t0)
             if self.transport is not None:
                 status, reason, raw = self.transport(endpoint, headers, raw_body)
             else:
@@ -737,7 +848,7 @@ class HttpBackend:
                     estimated=False, error=("rate_limit" if deepseek and status == 429 else
                                             _redact(f"HTTP {status} {reason}", secrets)))
             payload = (json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_invalid_json)
-                       if deepseek else json.loads(raw.decode() or "{}"))
+                       if native else json.loads(raw.decode() or "{}"))
             if not isinstance(payload, dict):
                 raise ValueError("response is not an object")
             if deepseek:
@@ -762,7 +873,7 @@ class HttpBackend:
             tout = _dig(payload, out_path)
             text = _redact(text, secrets)
         except Exception as exc:
-            transport_error = deepseek and isinstance(exc, (OSError, http.client.HTTPException))
+            transport_error = native and isinstance(exc, (OSError, http.client.HTTPException))
             return BackendResult(
                 text="", tokens_in=0, tokens_thought=0, tokens_out=0,
                 latency_s=round(time.perf_counter() - t0, 6),
@@ -817,6 +928,167 @@ def _deepseek_result(payload: dict, secrets, latency: float) -> BackendResult:
     return BackendResult(text, tin, thought, generated - thought, latency, not verified,
                          error=None if text else "semantic response has no content",
                          usage_verified=verified)
+
+
+def _llm_cost_prices(model: str) -> Optional[tuple[Decimal, Decimal]]:
+    """(input, output) USD per 1M tokens from the mesh's one price base (#426).
+
+    ``PriceRow`` is USD per token; ``BoundedAttempt`` wants USD per 1M. Only
+    the bare id and LiteLLM's ``anthropic/`` spelling are first-party rows;
+    Bedrock and Vertex rows are partner prices and are not consulted.
+    """
+    try:
+        from swarph_shared import llm_cost
+        base = llm_cost.fetch_price_base()
+    except Exception:
+        return None
+    row = base.get(model) or base.get(f"anthropic/{model}")
+    if row is None:
+        return None
+    try:
+        prices = tuple(Decimal(repr(float(rate))) * 1_000_000 for rate in (row.input, row.output))
+    except (TypeError, ValueError, ArithmeticError):
+        return None
+    if not all(p.is_finite() and p > 0 for p in prices):
+        return None
+    return prices
+
+
+_ANTHROPIC_CACHE_FIELDS = ("cache_creation_input_tokens", "cache_read_input_tokens")
+
+
+class _ReadBytes:
+    """A transport double's body, read through the same interface as a response."""
+
+    def __init__(self, raw):
+        self._raw = raw
+
+    def read(self):
+        return self._raw
+
+    def close(self):
+        pass
+
+
+def _anthropic_open(endpoint: str, raw_body: bytes, headers: dict):
+    """POST and return ``(status, reason, response)`` without reading the body.
+
+    urllib raises ``HTTPError`` for a non-2xx; its ``code`` is the status and
+    it is the response. Any other exception means no status is known, and
+    propagates to the caller's no-status path.
+    """
+    req = urllib.request.Request(endpoint, data=raw_body, headers=headers, method="POST")
+    try:
+        resp = _AUTH_HTTP_OPENER.open(req, timeout=60)
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.reason, exc
+    try:
+        return resp.status, resp.reason, resp
+    except BaseException:
+        _close_quietly(resp)
+        raise
+
+
+def _close_quietly(response) -> None:
+    try:
+        response.close()
+    except Exception:
+        pass
+
+
+def _anthropic_after_status(status, reason, response, secrets, t0: float) -> BackendResult:
+    """One total handler per status class (card #2040 response-state table).
+
+    - 2xx: read, parse, verify routing and usage, then content. Any failure
+      before verification completes, the body read included, is a billing
+      refusal: the whole reservation kept and the run stopped.
+    - 400: decided from the status alone; the body is never read. The arm
+      stops, because every later task would get the same 400.
+    - any other status (429, 529, 5xx, 401, ...): the body is never read; a
+      task error with the whole reservation kept.
+    No error text carries the body.
+    """
+    def latency():
+        return round(time.perf_counter() - t0, 6)
+
+    if type(status) is int and 200 <= status < 300:
+        try:
+            raw = response.read()
+            response.close()
+        except Exception:
+            _close_quietly(response)
+            return _billing_refusal(latency(), "unreadable_response (2xx body could not be read)")
+        try:
+            return _anthropic_2xx(raw, secrets, latency())
+        except Exception:
+            # _anthropic_2xx handles every shape it knows. Anything else is an
+            # unverified 2xx: refuse it rather than let the next task go.
+            return _billing_refusal(latency(), "unreadable_response (2xx could not be settled)")
+    _close_quietly(response)
+    try:
+        error = _redact(f"HTTP {status} {reason}", secrets)
+    except Exception:
+        error = "HTTP error"
+    return BackendResult("", 0, 0, 0, latency(), False, error=error, stop_arm=status == 400)
+
+
+def _billing_refusal(latency: float, reason: str) -> BackendResult:
+    """A 2xx the reservation cannot be settled against.
+
+    ``billing:`` is the runner's abort path: the attempt keeps its whole
+    reservation (usage is not verified) and no later task is dispatched.
+    The reason never carries response content.
+    """
+    return BackendResult("", 0, 0, 0, latency, True, error=f"billing:{reason}")
+
+
+def _anthropic_2xx(raw, secrets, latency: float) -> BackendResult:
+    """Parse and settle a 2xx body that was read in full. Only called from the
+    total 2xx handler in :func:`_anthropic_after_status`."""
+    try:
+        payload = json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_invalid_json)
+    except Exception:
+        return _billing_refusal(latency, "unreadable_response (2xx body is not JSON)")
+    if not isinstance(payload, dict):
+        return _billing_refusal(latency, "unreadable_response (2xx body is not an object)")
+    return _anthropic_result(payload, secrets, latency)
+
+
+def _anthropic_result(payload: dict, secrets, latency: float) -> BackendResult:
+    """Settle a parsed 2xx: routing, then usage, then cache, ONLY THEN content.
+
+    Content is read last so a malformed answer cannot hide an unpriced
+    routing or an unreadable usage block.
+    """
+    usage = payload.get("usage")
+    if not isinstance(usage, dict) or usage.get("inference_geo") != ANTHROPIC_INFERENCE_GEO:
+        # No usage object, or routing missing, null, "us" or anything else:
+        # the routing the reservation priced is not proven.
+        return _billing_refusal(latency, "inference_geo (only global routing is priced)")
+    tin, generated = usage.get("input_tokens"), usage.get("output_tokens")
+    # output_tokens already includes thinking; this API reports no split.
+    if not (all(type(n) is int and n >= 0 for n in (tin, generated)) and tin > 0):
+        return _billing_refusal(latency, "unreadable_usage (input/output tokens)")
+    cache = [usage.get(field) for field in _ANTHROPIC_CACHE_FIELDS]
+    if any(value is not None and (type(value) is not int or value != 0) for value in cache):
+        # No cache_control is sent, so the reservation priced no cache tier.
+        return _billing_refusal(latency, "cache_tokens (no cache tier is priced)")
+    # Routing and usage are verified: the attempt is priced. A content shape
+    # problem from here on is a task error, not a billing one, and carries
+    # no content.
+    content = payload.get("content")
+    if (not isinstance(content, list) or not all(isinstance(b, dict) for b in content)
+            or not all(isinstance(b.get("text"), str)
+                       for b in content if b.get("type") == "text")):
+        return BackendResult("", tin, 0, generated, latency, False,
+                             error="semantic response content is malformed",
+                             usage_verified=True)
+    text = _redact("".join(b["text"] for b in content if b.get("type") == "text"), secrets)
+    if text and generated == 0:
+        return _billing_refusal(latency, "unreadable_usage (text with zero output tokens)")
+    return BackendResult(text, tin, 0, generated, latency, False,
+                         error=None if text else "semantic response has no content",
+                         usage_verified=True)
 
 
 # The Decisions endpoint documents one model. ``provider:openai`` puts the
