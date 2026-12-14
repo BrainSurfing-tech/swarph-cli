@@ -929,6 +929,31 @@ def enabled_peer_names(gateway: str, token: str) -> set[str] | None:
     return names
 
 
+def remember_peer_names(names: set[str] | None, cache: Path) -> set[str] | None:
+    """Card #2050: a failed /peers read falls back to the last good list.
+
+    Without this a slow gateway made the watched set every state directory, so a
+    retired cell with an old inbox (mistral, 2026-12-14) re-alerted on every stall.
+    A good read rewrites the cache; a failed read with no usable cache is None, as before.
+    """
+    if names:
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache.with_name(cache.name + ".tmp")
+            tmp.write_text(json.dumps(sorted(names)), encoding="utf-8")
+            os.replace(tmp, cache)
+        except OSError:
+            pass  # the live answer still stands; only the fallback is lost
+        return names
+    try:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, list) or not data or not all(isinstance(n, str) and n for n in data):
+        return None
+    return set(data)
+
+
 def retain_registered(cells: dict[str, str], state: dict,
                       names: set[str] | None) -> dict[str, str]:
     """Drop peers the gateway does not list, and disabled peers.
@@ -1884,6 +1909,7 @@ def main(argv: list[str] | None = None) -> int:
     names = enabled_peer_names(
         os.environ.get("MESH_GATEWAY_URL", "").strip(),
         _bearer(token_file, sender))
+    names = remember_peer_names(names, state_path.with_name(state_path.name + ".peers.json"))
     cells = retain_registered(cells, state, names)
     # Card #1921: retired lanes leave every leg below.
     cells = drop_retired(cells)
