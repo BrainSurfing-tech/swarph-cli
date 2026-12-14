@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Optional
@@ -114,14 +115,42 @@ def parse_stream(lines, stderr: str = "", key: Optional[str] = _SUBSCRIPTION_MOD
     return CliResult(text, tin, tout, key, None)
 
 
-def call(model_id: str, prompt: str, system: str, *, runner=subprocess.run,
+def call(model_id: str, prompt: str, system: str, *, runner=None, spawn=None,
          timeout: int = 300, env: Optional[dict] = None) -> CliResult:
     source = dict(os.environ) if env is None else dict(env)
     mode = auth_mode(codex_home(source))
     if mode != _SUBSCRIPTION_MODE:
         # Refused before any call: nothing was spent, and nothing is scored.
         return CliResult("", 0, 0, mode, None, error=f"billing:{mode or 'unknown'}")
+    argv = build_argv(model_id)
+    cleaned = clean_env(source)
+    stdin = stdin_text(prompt, system)
     with tempfile.TemporaryDirectory(prefix="swarph-bench-codex-") as cwd:
-        p = runner(build_argv(model_id), input=stdin_text(prompt, system), capture_output=True,
-                   text=True, env=clean_env(source), timeout=timeout, cwd=cwd)
-    return parse_stream((p.stdout or "").splitlines(), p.stderr or "", key=mode)
+        # A supplied runner is a completed-run double. Only an OSError from
+        # spawn itself, before communicate and before cleanup, is never-started.
+        if runner is not None:
+            p = runner(argv, input=stdin, capture_output=True, text=True, env=cleaned,
+                       timeout=timeout, cwd=cwd)
+            return parse_stream((p.stdout or "").splitlines(), p.stderr or "", key=mode)
+        try:
+            proc = (spawn or subprocess.Popen)(
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=cleaned, cwd=cwd, text=True)
+        except OSError as exc:
+            return CliResult("", 0, 0, mode, None, error=str(exc), never_started=True)
+        # The child exists. An error from communicate kills and reaps it
+        # inside this context, then propagates as a counted launch.
+        with proc:
+            try:
+                stdout, stderr = proc.communicate(input=stdin, timeout=timeout)
+            except BaseException:
+                proc.kill()
+                try:
+                    if sys.platform == "win32":
+                        proc.communicate()
+                    else:
+                        proc.wait()
+                except Exception:
+                    pass
+                raise
+    return parse_stream((stdout or "").splitlines(), stderr or "", key=mode)

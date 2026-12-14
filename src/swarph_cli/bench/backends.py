@@ -64,6 +64,7 @@ class BackendResult:
     error: Optional[str] = None
     usage_verified: bool = False
     transport_error: bool = False
+    never_started: bool = False
     # The provider refused in a way every later attempt would repeat; the
     # runner stops this arm without a retry (#2040: an HTTP 400 from Messages).
     stop_arm: bool = False
@@ -377,6 +378,7 @@ class SubscriptionBackend:
             latency_s=latency_s,
             estimated=False,
             error=err,
+            never_started=bool(getattr(raw, "never_started", False)),
         )
 
 

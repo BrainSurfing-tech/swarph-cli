@@ -12,6 +12,20 @@ import pytest
 
 import swarph_cli.bench.claude_cli as C
 from swarph_cli.bench.backends import SubscriptionBackend
+
+
+@pytest.fixture(autouse=True)
+def _cli_resolution_ignores_the_host_path(monkeypatch):
+    import swarph_cli.bench.runner as runner
+    from swarph_cli.commands import bench as bench_cmd
+
+    def which(name):
+        if name in ("codex", "claude"):
+            return rf"C:\fake\{name}.exe"
+        return None
+
+    monkeypatch.setattr(runner.shutil, "which", which)
+    monkeypatch.setattr(bench_cmd.shutil, "which", which)
 from swarph_cli.bench.claude_cli import _managed_root as real_managed_root
 from swarph_cli.bench.runner import ModelSpec, preflight, run_pack
 from swarph_cli.commands.bench import _build_parser
@@ -317,7 +331,9 @@ def test_wsl_and_unknown_platforms_have_no_verified_root(monkeypatch, platform, 
     monkeypatch.setattr(C.sys, "platform", platform)
     monkeypatch.setattr(C, "_is_wsl", lambda: wsl)
     got = real_managed_root()
-    assert (str(got) if got else None) == root
+    got_s = str(got).replace("\\", "/") if got else None
+    root_s = root.replace("\\", "/") if isinstance(root, str) else root
+    assert got_s == root_s
     assert C.managed_settings_refusal(None) == "managed_settings_unverified_platform"
 
 

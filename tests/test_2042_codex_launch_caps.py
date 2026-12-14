@@ -11,6 +11,21 @@ import pytest
 from swarph_cli.bench.backends import HttpBackend, SubscriptionBackend
 from swarph_cli.bench.runner import ModelSpec, preflight, run_pack
 
+
+@pytest.fixture(autouse=True)
+def _cli_resolution_ignores_the_host_path(monkeypatch):
+    """A Windows npm shim on PATH must not change these cap checks."""
+    import swarph_cli.bench.runner as runner
+    from swarph_cli.commands import bench as bench_cmd
+
+    def which(name):
+        if name in ("codex", "claude"):
+            return rf"C:\fake\{name}.exe"
+        return None
+
+    monkeypatch.setattr(runner.shutil, "which", which)
+    monkeypatch.setattr(bench_cmd.shutil, "which", which)
+
 _CODEX = ModelSpec("codex-model", "codex")
 _SPEND = [
     {"max_usd": 0},
