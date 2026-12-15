@@ -845,6 +845,11 @@ def _serve_reexecable(on_line, lock, initialized, started, polling: bool, *, fd:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from swarph_cli import inplace_reexec
+    if inplace_reexec.preflight_requested():
+        # Card #2035: answer before any state exists (no cursor, no lock, no second server for the cell).
+        inplace_reexec.answer_preflight("channel-serve")
+        return 0
     cell = identity.declared(env=identity.SELF_ONLY)[0] or ""
     if not cell:
         print("swarph channel: SWARPH_SELF is unset; refusing to start", file=sys.stderr)

@@ -1074,12 +1074,20 @@ def run_mcp_server(argv) -> int:
         print(_mcp_missing_hint())
         return 1
 
+    from swarph_cli import inplace_reexec
+    if inplace_reexec.preflight_requested():
+        # Card #2035: prove the hand-off path imports, then answer; no session, no state.
+        import anyio  # noqa: F401
+        from mcp.server.lowlevel import NotificationOptions  # noqa: F401
+        from mcp.server.stdio import stdio_server  # noqa: F401
+        inplace_reexec.answer_preflight("mcp-server")
+        return 0
+
     if args.metaedge_url:
         global _METAEDGE_URL
         _METAEDGE_URL = args.metaedge_url
 
     # Serve over stdio (blocks until the host disconnects).
-    from swarph_cli import inplace_reexec
     if inplace_reexec.enabled():
         import anyio
         anyio.run(_serve_reexecable)

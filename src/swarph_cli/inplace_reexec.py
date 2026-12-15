@@ -14,11 +14,18 @@ Why each exec is safe:
 * Trigger: the newest source mtime under the imported swarph_cli package, by the same rule as the
   stale-resident scanner (~/tools/pack_stale_resident.py). A same-version --force reinstall counts.
 * The install must settle (no newer file for SETTLE_S), then a preflight child must start the new code
-  through this process's own argv with stdin at EOF and exit 0. One attempt per install. A failed
-  preflight or execve leaves the server running the old code; it never exits.
+  through this process's own argv and print HANDOFF_MARKER. Only code that honours the stamp below prints
+  it, so an install that goes back to a version without this hand-off is refused: that image would wait
+  for an initialize the host never resends. The child answers before it builds any state (no cursor, no
+  lock, no second server for the cell). One attempt per install. A failed preflight or execve leaves the
+  server running the old code; it never exits.
 * The new image gets SWARPH_EXEC_STAMP="<pid>:<epoch>:<count>:<version>". It is honoured only when <pid>
   is this process: exec keeps the pid, and a child that inherits the env has another one. The scanner
   can read the stamp from /proc/<pid>/environ, because /proc start time does not change across exec.
+
+CROSS-VERSION CONTRACT: the image before the exec writes the stamp and the image after reads it, and the
+two are different releases. Change the stamp format or the marker only together with HANDOFF_MARKER's
+version, so an image that cannot read the new form fails the preflight instead of starting confused.
 """
 from __future__ import annotations
 
@@ -31,6 +38,8 @@ from pathlib import Path
 
 ENV_FLAG = "SWARPH_INPLACE_REEXEC"
 STAMP = "SWARPH_EXEC_STAMP"
+PREFLIGHT = "SWARPH_REEXEC_PREFLIGHT"
+HANDOFF_MARKER = "swarph-inplace-reexec-handoff/1"
 SETTLE_S = 20.0
 CHECK_S = 10.0
 PREFLIGHT_TIMEOUT_S = 60.0
@@ -76,19 +85,34 @@ def newest_source_mtime(root: Path) -> float | None:
     return max(times) if times else None
 
 
+def preflight_requested() -> bool:
+    """True in the preflight child: the variable names this process's parent, so a copy that leaked
+    into some other server's environment never makes a real server exit."""
+    return os.environ.get(PREFLIGHT) == str(os.getppid())
+
+
+def answer_preflight(verb: str) -> None:
+    """The entry point's whole job in the preflight child: say this code can take the hand-off."""
+    print(f"{HANDOFF_MARKER} {verb} {_installed_version()}", flush=True)
+
+
 def run_preflight(argv=None, timeout: float = PREFLIGHT_TIMEOUT_S) -> tuple[bool, str]:
-    """Start the new code exactly as this server was started, with stdin at EOF, so it initializes
-    nothing and exits. Exit 0 means the new install imports and reaches its serve loop."""
+    """Start the new code exactly as this server was started, in preflight mode, with stdin at EOF.
+    Passes only on exit 0 AND the hand-off marker: proof the new install imports through the real
+    entry point and can read the stamp."""
     argv = list(sys.orig_argv if argv is None else argv)
     env = {k: v for k, v in os.environ.items() if k != STAMP}
+    env[PREFLIGHT] = str(os.getpid())
     try:
         r = subprocess.run(argv, executable=sys.executable, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, timeout=timeout)
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, type(exc).__name__
     if r.returncode != 0:
         tail = (r.stderr or b"").decode("utf-8", errors="replace").strip().splitlines()[-1:]
         return False, f"exit {r.returncode}" + (f": {tail[0][:200]}" if tail else "")
+    if not any(ln.startswith(HANDOFF_MARKER + " ") for ln in (r.stdout or b"").decode("utf-8", "replace").splitlines()):
+        return False, "no hand-off marker: the new install cannot resume an in-place session"
     return True, ""
 
 

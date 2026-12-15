@@ -21,6 +21,8 @@ import time
 
 import pytest
 
+posix_only = pytest.mark.skipif(os.name != "posix", reason="select() on pipes is POSIX only; the feature is off on win32")
+
 from swarph_cli import channel as ch
 from swarph_cli import inplace_reexec as rx
 
@@ -69,6 +71,7 @@ def test_enabled_needs_the_flag_exactly():
 
 # ── G2 reader ──────────────────────────────────────────────────────────────
 
+@posix_only
 def test_line_reader_reports_partial_lines_and_eof():
     r, w = os.pipe()
     try:
@@ -145,15 +148,41 @@ def test_install_watch_throttles_checks(tmp_path):
 
 # ── G4 preflight + exec ────────────────────────────────────────────────────
 
+_CHILD_OK = ("import os,sys; ok = sys.stdin.read()=='' and 'SWARPH_EXEC_STAMP' not in os.environ"
+             " and os.environ.get('SWARPH_REEXEC_PREFLIGHT') == str(os.getppid());"
+             " print('swarph-inplace-reexec-handoff/1 x 0.0') if ok else None; sys.exit(0 if ok else 5)")
+
+
 def test_preflight_runs_with_stdin_at_eof_and_reports_failure(monkeypatch):
     monkeypatch.setenv(rx.STAMP, f"{os.getpid()}:1:1:v")
-    ok, why = rx.run_preflight([sys.executable, "-c",
-                                "import os,sys; sys.exit(0 if sys.stdin.read()=='' and 'SWARPH_EXEC_STAMP' not in os.environ else 5)"])
+    ok, why = rx.run_preflight([sys.executable, "-c", _CHILD_OK])
     assert (ok, why) == (True, "")
+    ok, why = rx.run_preflight([sys.executable, "-c", "import sys; sys.exit(0)"])
+    assert ok is False and why.startswith("no hand-off marker"), "an install without the hand-off is refused"
     ok, why = rx.run_preflight([sys.executable, "-c", "import sys; print('ImportError: no module x', file=sys.stderr); sys.exit(3)"])
     assert ok is False and why == "exit 3: ImportError: no module x"
     ok, why = rx.run_preflight([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.3)
     assert (ok, why) == (False, "TimeoutExpired")
+
+
+def test_preflight_mode_needs_the_parent_pid(monkeypatch):
+    monkeypatch.setenv(rx.PREFLIGHT, str(os.getppid()))
+    assert rx.preflight_requested() is True
+    monkeypatch.setenv(rx.PREFLIGHT, str(os.getpid()))
+    assert rx.preflight_requested() is False, "a leaked value never makes a real server exit"
+    monkeypatch.delenv(rx.PREFLIGHT)
+    assert rx.preflight_requested() is False
+
+
+def test_channel_main_answers_preflight_before_any_state(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv(rx.PREFLIGHT, str(os.getppid()))
+    for k, v in {"SWARPH_STATE": str(tmp_path), "SWARPH_SELF": "c1", "SWARPH_CHANNEL": "dev",
+                 "SWARPH_CHANNEL_CELL": "c1"}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(ch, "serve", lambda chan: pytest.fail("preflight must not serve"))
+    assert ch.main([]) == 0
+    assert capsys.readouterr().out.startswith(rx.HANDOFF_MARKER + " channel-serve ")
+    assert list(tmp_path.iterdir()) == [], "no cursor, lock or heartbeat written"
 
 
 def test_exec_in_place_stamps_pid_time_count_and_version(monkeypatch):
@@ -216,6 +245,7 @@ def _run_channel(monkeypatch, lines_then_close, *, stamp_pid=None, polling=True,
     return execs, handled, initialized, started
 
 
+@posix_only
 def test_channel_never_execs_before_initialize(monkeypatch):
     def drive(w, execs):
         time.sleep(1.3)
@@ -223,6 +253,7 @@ def test_channel_never_execs_before_initialize(monkeypatch):
     assert execs == []
 
 
+@posix_only
 def test_channel_execs_after_initialize_holding_the_lock(monkeypatch):
     def drive(w, execs):
         os.write(w, (INIT + "\n").encode())
@@ -234,6 +265,7 @@ def test_channel_execs_after_initialize_holding_the_lock(monkeypatch):
     assert execs and execs[0] is True, "exec runs under the ticker lock"
 
 
+@posix_only
 def test_channel_never_execs_over_a_partial_line(monkeypatch):
     def drive(w, execs):
         os.write(w, (INIT + "\n").encode() + b'{"jsonrpc":"2.0","id":2,')
@@ -242,6 +274,7 @@ def test_channel_never_execs_over_a_partial_line(monkeypatch):
     _run_channel(monkeypatch, drive)
 
 
+@posix_only
 def test_channel_resumes_polling_after_in_place_exec_without_initialize(monkeypatch):
     def drive(w, execs):
         time.sleep(0.2)
@@ -249,6 +282,7 @@ def test_channel_resumes_polling_after_in_place_exec_without_initialize(monkeypa
     assert handled == [] and initialized.is_set() and started.is_set()
 
 
+@posix_only
 def test_channel_ignores_an_inherited_stamp(monkeypatch):
     def drive(w, execs):
         time.sleep(0.2)
@@ -302,6 +336,7 @@ def _close(fds, t):
     assert not t.is_alive()
 
 
+@posix_only
 def test_mcp_fresh_session_declares_list_changed_and_execs_only_when_idle(monkeypatch):
     execs, fds, t = _run_mcp(monkeypatch)
     in_r, in_w, out_r, out_w = fds
@@ -349,6 +384,7 @@ def test_mcp_inflight_counting():
     assert io_.idle()
 
 
+@posix_only
 def test_mcp_resumed_image_serves_without_initialize_and_asks_for_a_relist(monkeypatch):
     execs, fds, t = _run_mcp(monkeypatch, stamp_pid=os.getpid(), watch=_Watch(False))
     in_r, in_w, out_r, out_w = fds
@@ -362,3 +398,32 @@ def test_mcp_resumed_image_serves_without_initialize_and_asks_for_a_relist(monke
         assert "swarph_dm_unread" in names
     finally:
         _close(fds, t)
+
+
+def test_mcp_preflight_answers_and_serves_nothing(monkeypatch, capsys):
+    monkeypatch.setenv(rx.PREFLIGHT, str(os.getppid()))
+    monkeypatch.setattr(ms.mcp, "run", lambda *a, **k: pytest.fail("preflight must not serve"))
+    assert ms.run_mcp_server([]) == 0
+    assert capsys.readouterr().out.startswith(rx.HANDOFF_MARKER + " mcp-server ")
+
+
+@posix_only
+def test_mcp_never_execs_with_a_request_in_flight(monkeypatch):
+    """G6 refusal: the watch says ready, the pipe is quiet, but one request has no response yet."""
+    execs = []
+    monkeypatch.setattr(rx, "exec_in_place", lambda: execs.append(1))
+    r, w = os.pipe()
+    watch = _Watch(True)
+    io_ = ms._ReexecStdio(r, 1, watch, initialized=True)
+    io_.inflight.add('"busy"')
+
+    async def consume():
+        with anyio.move_on_after(2.5):
+            async for _ in io_.reader():
+                pass
+    try:
+        anyio.run(consume)
+    finally:
+        os.close(w)
+        os.close(r)
+    assert execs == [] and watch.calls == 0, "never consulted, never exec'd, while a request is in flight"
