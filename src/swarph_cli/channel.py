@@ -793,18 +793,55 @@ def serve(chan: Channel) -> None:
             with lock:
                 push(chan, chan.poll())
 
-    if polling:
-        threading.Thread(target=ticker, daemon=True).start()
-    for raw in sys.stdin:
+    initialized = threading.Event()
+
+    def on_line(raw: str) -> None:
         reply = handle_line(raw)
         if reply is None:
-            continue
+            return
         with lock:
             _write(reply)
-            if polling and reply.get("result", {}).get("protocolVersion") == PROTOCOL_VERSION:
-                push(chan, chan.poll())
-                started.set()
+            if reply.get("result", {}).get("protocolVersion") == PROTOCOL_VERSION:
+                initialized.set()
+                if polling:
+                    push(chan, chan.poll())
+                    started.set()
+
+    if polling:
+        threading.Thread(target=ticker, daemon=True).start()
+    from swarph_cli import inplace_reexec
+    if inplace_reexec.enabled():
+        _serve_reexecable(on_line, lock, initialized, started, bool(polling))
+    else:
+        for raw in sys.stdin:
+            on_line(raw)
     stop.set()
+
+
+def _serve_reexecable(on_line, lock, initialized, started, polling: bool, *, fd: int = 0, watch=None) -> None:
+    """Card #2035: the stdin loop for SWARPH_INPLACE_REEXEC=1. Reads fd 0 without read-ahead and, after a
+    new install, re-execs in place while idle: initialized, own buffer empty, and holding the ticker's
+    lock so no push, receipt or cursor write is cut mid-flight. The cursor and receipt queue are on disk."""
+    from swarph_cli import inplace_reexec as rx
+    if rx.own_stamp() is not None:
+        # This image was exec'd in place: the host ran initialize with the previous image.
+        initialized.set()
+        if polling:
+            started.set()
+        elif channel_serves():
+            print("swarph channel: polling is OFF after the in-place reexec (channel.lock is held by "
+                  "another process); DMs are not pushed from this server", file=sys.stderr, flush=True)
+    reader = rx.LineReader(fd)
+    watch = watch if watch is not None else rx.InstallWatch()
+    while not reader.eof:
+        lines = reader.poll(1.0)
+        for line in lines:
+            on_line(line.decode("utf-8", errors="replace"))
+        if lines or reader.eof or not reader.empty or not initialized.is_set():
+            continue
+        if watch.ready():
+            with lock:
+                rx.exec_in_place()   # returns only if execve failed
 
 
 def main(argv: list[str] | None = None) -> int:
