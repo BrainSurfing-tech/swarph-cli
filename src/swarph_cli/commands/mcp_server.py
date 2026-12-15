@@ -46,6 +46,7 @@ import datetime
 import importlib.metadata
 import json
 import os
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -1080,6 +1081,10 @@ def run_mcp_server(argv) -> int:
         import anyio  # noqa: F401
         from mcp.server.lowlevel import NotificationOptions  # noqa: F401
         from mcp.server.stdio import stdio_server  # noqa: F401
+        if not _sdk_can_resume():
+            print("swarph mcp-server: this mcp SDK's Server.run has no stateless=, so a resumed "
+                  "image could not serve without a new initialize", file=sys.stderr, flush=True)
+            return 1
         inplace_reexec.answer_preflight("mcp-server")
         return 0
 
@@ -1089,11 +1094,24 @@ def run_mcp_server(argv) -> int:
 
     # Serve over stdio (blocks until the host disconnects).
     if inplace_reexec.enabled():
-        import anyio
-        anyio.run(_serve_reexecable)
-        return 0
+        if _sdk_can_resume():
+            import anyio
+            anyio.run(_serve_reexecable)
+            return 0
+        print("swarph mcp-server: SWARPH_INPLACE_REEXEC=1 ignored: this mcp SDK's Server.run has no "
+              "stateless=; serving without the in-place reexec", file=sys.stderr, flush=True)
     mcp.run()
     return 0
+
+
+def _sdk_can_resume() -> bool:
+    """Server.run(stateless=...) lets the image an exec started serve without a new initialize. pyproject
+    allows mcp>=1.0, and older SDKs lack the argument, so the flag path checks instead of assuming."""
+    import inspect
+    try:
+        return "stateless" in inspect.signature(mcp._mcp_server.run).parameters
+    except (TypeError, ValueError, AttributeError):
+        return False
 
 
 class _ReexecStdio:

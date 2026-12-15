@@ -225,7 +225,11 @@ def _run_channel(monkeypatch, lines_then_close, *, stamp_pid=None, polling=True,
 
     def on_line(raw):
         handled.append(raw)
-        if json.loads(raw).get("method") == "initialize":
+        try:   # the shipped handle_line ignores what does not parse; so does this stand-in
+            msg = json.loads(raw)
+        except ValueError:
+            return
+        if msg.get("method") == "initialize":
             initialized.set()
             if polling:
                 started.set()
@@ -427,3 +431,23 @@ def test_mcp_never_execs_with_a_request_in_flight(monkeypatch):
         os.close(w)
         os.close(r)
     assert execs == [] and watch.calls == 0, "never consulted, never exec'd, while a request is in flight"
+
+
+def test_mcp_old_sdk_fails_the_preflight_and_ignores_the_flag(monkeypatch, capsys):
+    """pyproject allows mcp>=1.0; an SDK whose Server.run has no stateless= cannot resume, so the
+    preflight refuses it and a fresh start with the flag on serves the old way instead of failing."""
+    monkeypatch.setattr(ms, "_sdk_can_resume", lambda: False)
+    monkeypatch.setenv(rx.PREFLIGHT, str(os.getppid()))
+    assert ms.run_mcp_server([]) == 1
+    out = capsys.readouterr()
+    assert rx.HANDOFF_MARKER not in out.out and "no stateless=" in out.err
+    monkeypatch.delenv(rx.PREFLIGHT)
+    monkeypatch.setenv(rx.ENV_FLAG, "1")
+    ran = []
+    monkeypatch.setattr(ms.mcp, "run", lambda *a, **k: ran.append(1))
+    assert ms.run_mcp_server([]) == 0 and ran == [1]
+    assert "ignored" in capsys.readouterr().err
+
+
+def test_mcp_installed_sdk_can_resume():
+    assert ms._sdk_can_resume() is True
