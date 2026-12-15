@@ -46,6 +46,7 @@ import datetime
 import importlib.metadata
 import json
 import os
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -1074,10 +1075,121 @@ def run_mcp_server(argv) -> int:
         print(_mcp_missing_hint())
         return 1
 
+    from swarph_cli import inplace_reexec
+    if inplace_reexec.preflight_requested():
+        # Card #2035: prove the hand-off path imports, then answer; no session, no state.
+        import anyio  # noqa: F401
+        from mcp.server.lowlevel import NotificationOptions  # noqa: F401
+        from mcp.server.stdio import stdio_server  # noqa: F401
+        if not _sdk_can_resume():
+            print("swarph mcp-server: this mcp SDK's Server.run has no stateless=, so a resumed "
+                  "image could not serve without a new initialize", file=sys.stderr, flush=True)
+            return 1
+        inplace_reexec.answer_preflight("mcp-server")
+        return 0
+
     if args.metaedge_url:
         global _METAEDGE_URL
         _METAEDGE_URL = args.metaedge_url
 
     # Serve over stdio (blocks until the host disconnects).
+    if inplace_reexec.enabled():
+        if _sdk_can_resume():
+            import anyio
+            anyio.run(_serve_reexecable)
+            return 0
+        print("swarph mcp-server: SWARPH_INPLACE_REEXEC=1 ignored: this mcp SDK's Server.run has no "
+              "stateless=; serving without the in-place reexec", file=sys.stderr, flush=True)
     mcp.run()
     return 0
+
+
+def _sdk_can_resume() -> bool:
+    """Server.run(stateless=...) lets the image an exec started serve without a new initialize. pyproject
+    allows mcp>=1.0, and older SDKs lack the argument, so the flag path checks instead of assuming."""
+    import inspect
+    try:
+        return "stateless" in inspect.signature(mcp._mcp_server.run).parameters
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+class _ReexecStdio:
+    """stdin and stdout for the SDK's stdio_server that know when the session is idle (card #2035):
+    initialized, zero requests in flight (counted here, request in / response out), and no bytes held
+    in userspace. Only then may the server re-exec in place. A request that never gets a response keeps
+    it busy for good, which is the safe side: it stays on the old code, it never execs mid-request."""
+
+    def __init__(self, in_fd: int, out_fd: int, watch, *, initialized: bool):
+        from swarph_cli import inplace_reexec as rx
+        self.rx = rx
+        self.lines = rx.LineReader(in_fd)
+        self.out_fd = out_fd
+        self.watch = watch
+        self.initialized = initialized
+        self.inflight: set[str] = set()
+
+    @staticmethod
+    def _parse(raw):
+        try:
+            msg = json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+        return msg if isinstance(msg, dict) else None
+
+    def note_incoming(self, raw: bytes) -> None:
+        msg = self._parse(raw)
+        if msg is None:
+            return
+        if "method" in msg and "id" in msg:
+            self.inflight.add(json.dumps(msg["id"]))
+        elif msg.get("method") == "notifications/initialized":
+            self.initialized = True
+
+    def idle(self) -> bool:
+        return self.initialized and not self.inflight and self.lines.empty and not self.lines.eof
+
+    def write_now(self, text: str) -> None:
+        data = text.encode("utf-8")
+        while data:
+            data = data[os.write(self.out_fd, data):]
+
+    async def write(self, text: str) -> None:
+        import anyio
+        await anyio.to_thread.run_sync(self.write_now, text)
+        msg = self._parse(text)
+        if msg is not None and "id" in msg and ("result" in msg or "error" in msg):
+            self.inflight.discard(json.dumps(msg["id"]))
+
+    async def flush(self) -> None:
+        return None
+
+    async def reader(self):
+        import anyio
+        while True:
+            lines = await anyio.to_thread.run_sync(self.lines.poll, 1.0)
+            for raw in lines:
+                self.note_incoming(raw)
+                yield raw.decode("utf-8", errors="replace")
+            if self.lines.eof:
+                return
+            if not lines and self.idle() and await anyio.to_thread.run_sync(self.watch.ready) and self.idle():
+                self.rx.exec_in_place()   # returns only if execve failed
+
+
+async def _serve_reexecable(in_fd: int = 0, out_fd: int = 1, watch=None) -> None:
+    """FastMCP's stdio run, plus the card #2035 in-place reexec. The image an exec started runs its
+    session stateless (the host's initialize went to the previous image; the SDK would refuse requests
+    before one) and tells the host to re-list tools, which may have changed with the install."""
+    from mcp.server.lowlevel import NotificationOptions
+    from mcp.server.stdio import stdio_server
+    from swarph_cli import inplace_reexec as rx
+
+    resumed = rx.own_stamp() is not None
+    io_ = _ReexecStdio(in_fd, out_fd, watch if watch is not None else rx.InstallWatch(), initialized=resumed)
+    if resumed:
+        io_.write_now(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}) + "\n")
+    server = mcp._mcp_server
+    options = server.create_initialization_options(NotificationOptions(tools_changed=True))
+    async with stdio_server(stdin=io_.reader(), stdout=io_) as (read_stream, write_stream):
+        await server.run(read_stream, write_stream, options, stateless=resumed)
