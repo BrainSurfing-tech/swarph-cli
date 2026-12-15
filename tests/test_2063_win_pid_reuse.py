@@ -49,9 +49,39 @@ def test_within_tolerance_is_still_ours(tmp_path, windows_like):
     assert mesh.pidfile_status(_pidfile(tmp_path))[0] == "live_ours"
 
 
-def test_a_pid_we_may_not_open_belongs_to_another_user(tmp_path, windows_like):
+def test_a_pid_we_may_not_open_keeps_the_old_answer(tmp_path, windows_like):
+    """Plan-review #9340: a monitor run under another account (a SYSTEM scheduled task)
+    is not openable from the user's session. Reading it as foreign would start a second
+    writer on one cursor, worse than a missed restart."""
     windows_like("denied")
-    assert mesh.pidfile_status(_pidfile(tmp_path))[0] == "foreign"
+    assert mesh.pidfile_status(_pidfile(tmp_path))[0] == "live_ours"
+
+
+def test_recorded_creation_time_matches_our_own_process(tmp_path, windows_like):
+    windows_like("ok", 1_000_000.5)
+    assert mesh.pidfile_status(_pidfile(tmp_path, created_at=1_000_000.5))[0] == "live_ours"
+
+
+def test_recorded_creation_time_differs_on_a_recycled_pid(tmp_path, windows_like):
+    windows_like("ok", 1_000_000.5 + 30)
+    assert mesh.pidfile_status(_pidfile(tmp_path, created_at=1_000_000.5))[0] == "foreign"
+
+
+def test_a_clock_step_cannot_make_our_monitor_foreign(tmp_path, windows_like):
+    """Plan-review #9340 observation 2: the wall clock stepped back after creation, so
+    started_at is earlier than the creation time. The recorded creation time decides."""
+    windows_like("ok", 1_000_010.0)
+    rec = _pidfile(tmp_path, started_at=1_000_000.0, created_at=1_000_010.0)
+    assert mesh.pidfile_status(rec)[0] == "live_ours"
+
+
+def test_write_pidfile_records_its_own_creation_time(tmp_path, monkeypatch):
+    monkeypatch.setattr(mesh, "_process_created_at", lambda pid: ("ok", 1_234.5))
+    mesh.write_pidfile(tmp_path / "a.pid", self_name="x", sinks=[], poll_s=30)
+    assert json.loads((tmp_path / "a.pid").read_text())["created_at"] == 1_234.5
+    monkeypatch.setattr(mesh, "_process_created_at", lambda pid: ("unknown", None))
+    mesh.write_pidfile(tmp_path / "b.pid", self_name="x", sinks=[], poll_s=30)
+    assert "created_at" not in json.loads((tmp_path / "b.pid").read_text())
 
 
 def test_undecidable_keeps_the_old_fallback(tmp_path, windows_like):

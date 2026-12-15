@@ -5754,6 +5754,7 @@ def _windows_liveness(pid: int) -> str:
 
 
 _CREATED_AFTER_TOLERANCE_S = 2.0   # started_at is stamped after creation; this covers clock granularity
+_CREATED_MATCH_TOLERANCE_S = 0.001   # the same FILETIME read twice; 100 ns ticks, so any slack is generous
 _FILETIME_EPOCH_OFFSET = 116444736000000000   # 100 ns ticks from 1601-01-01 to 1970-01-01
 
 
@@ -5765,9 +5766,8 @@ def _filetime_to_epoch(high: int, low: int) -> float:
 def _windows_created_at(pid: int) -> tuple[str, Optional[float]]:
     """('ok', epoch) | ('denied', None) | ('unknown', None), via GetProcessTimes.
 
-    PROCESS_QUERY_LIMITED_INFORMATION is enough for GetProcessTimes and is always
-    granted on a process of our own user, so ERROR_ACCESS_DENIED means the pid
-    belongs to someone else (card #2063)."""
+    PROCESS_QUERY_LIMITED_INFORMATION is enough for GetProcessTimes. 'denied' is
+    reported separately but pidfile_status treats it like 'unknown' (card #2063)."""
     try:
         import ctypes
         from ctypes import wintypes
@@ -5886,15 +5886,24 @@ def pidfile_status(path: Path) -> tuple[str, Optional[dict]]:
             return "foreign", rec
         # Card #2063: Windows hands a dead monitor's pid to an unrelated process
         # after a reboot, and "some process has this pid" then read as ours.
-        # A process created after our pidfile was written cannot be the writer;
-        # one we may not open is another user's, never our own monitor.
+        # pid + creation time is the process identity on Windows. A writer that
+        # recorded its own creation time is matched on it (one kernel field read
+        # twice, so a wall-clock step cannot move it). An older record falls back
+        # to "created after the pidfile was written cannot be the writer". When
+        # the creation time cannot be read (access denied, e.g. a monitor run as
+        # SYSTEM from a user session), keep the old answer: starting a second
+        # writer on one cursor is worse than a missed restart (plan-review #9340).
         state, created_at = _process_created_at(pid)
-        started_at = rec.get("started_at")
-        if state == "denied":
-            return "foreign", rec
-        if (state == "ok" and isinstance(started_at, (int, float))
-                and created_at > float(started_at) + _CREATED_AFTER_TOLERANCE_S):
-            return "foreign", rec
+        if state == "ok":
+            recorded_created = rec.get("created_at")
+            if isinstance(recorded_created, (int, float)):
+                if abs(created_at - float(recorded_created)) > _CREATED_MATCH_TOLERANCE_S:
+                    return "foreign", rec
+            else:
+                started_at = rec.get("started_at")
+                if (isinstance(started_at, (int, float))
+                        and created_at > float(started_at) + _CREATED_AFTER_TOLERANCE_S):
+                    return "foreign", rec
         return "live_ours", rec
     if current is not None and current == recorded:
         return "live_ours", rec
@@ -5920,6 +5929,11 @@ def write_pidfile(path: Path, *, self_name: str, sinks: list, poll_s: int,
         # that can and has stopped -- and the two must never share a cause.
         "emits_heartbeat": True,
     }
+    created_state, created_at = _process_created_at(os.getpid())
+    if created_state == "ok":
+        # Card #2063: our own creation time, so a later check matches pid AND
+        # creation time (Windows reuses pids; the clock can step).
+        rec["created_at"] = created_at
     if supervisor:
         # WHO SUPERVISES THIS PROCESS (#644). Windows has no pid->task reverse
         # map, so ownership is a CONVENTION: the supervisor names itself here
