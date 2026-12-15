@@ -969,6 +969,9 @@ def _print_status(info: dict, pending: int) -> None:
               "#644 (ORPHAN)")
     print(f"  state: {info['state_dir']}")
     print(f"  observation cursor: last_msg_id={info['observation_cursor']}")
+    hb_line = _drain_heartbeat_line(info)
+    if hb_line:
+        print(hb_line)
     if info.get("inbox_blocked"):
         blocked = info["inbox_blocked"]
         print(f"  inbox: {blocked.get('state', mesh._INBOX_BLOCKED_STATE)} — "
@@ -1406,6 +1409,29 @@ def _resolve_stale_after(explicit, poll_s) -> tuple[int, str]:
             f"negative. REFUSING rather than reporting a red it did not earn."
         )
     return explicit, "explicit"
+
+
+def _drain_heartbeat_line(info: dict, now: float | None = None) -> str | None:
+    """Card #2063: a live pid whose drain stopped is not a running monitor. One line
+    for `monitor status`, by the heartbeat-check threshold; None when the pidfile does
+    not declare a heartbeat (an older writer cannot emit one)."""
+    if not info.get("emits_heartbeat"):
+        return None
+    now = time.time() if now is None else now
+    threshold, _ = _resolve_stale_after(None, info.get("poll_s"))
+    try:
+        hb = json.loads((Path(info["state_dir"]) / "drain_heartbeat.json").read_text(encoding="utf-8"))
+        age = now - float(hb["ts"])
+    except (OSError, ValueError, KeyError, TypeError):
+        started = info.get("started_at")
+        if isinstance(started, (int, float)) and now - started <= threshold:
+            return "  drain heartbeat: none yet (monitor just started)"
+        return (f"  drain heartbeat: none observed — STALE (threshold {threshold}s): "
+                "this pid is not draining; check `swarph monitor heartbeat-check`")
+    if age > threshold:
+        return (f"  drain heartbeat: age={age:.0f}s — STALE (threshold {threshold}s): "
+                "this pid is not draining; check `swarph monitor heartbeat-check`")
+    return f"  drain heartbeat: age={age:.0f}s (threshold {threshold}s)"
 
 
 def _cmd_heartbeat_check(args: argparse.Namespace) -> int:

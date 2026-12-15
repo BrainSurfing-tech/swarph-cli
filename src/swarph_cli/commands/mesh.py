@@ -5753,6 +5753,52 @@ def _windows_liveness(pid: int) -> str:
         return LIVENESS_UNKNOWN
 
 
+_CREATED_AFTER_TOLERANCE_S = 2.0   # started_at is stamped after creation; this covers clock granularity
+_FILETIME_EPOCH_OFFSET = 116444736000000000   # 100 ns ticks from 1601-01-01 to 1970-01-01
+
+
+def _filetime_to_epoch(high: int, low: int) -> float:
+    """A Windows FILETIME (100 ns ticks since 1601-01-01 UTC) as Unix epoch seconds."""
+    return (((high << 32) | low) - _FILETIME_EPOCH_OFFSET) / 1e7
+
+
+def _windows_created_at(pid: int) -> tuple[str, Optional[float]]:
+    """('ok', epoch) | ('denied', None) | ('unknown', None), via GetProcessTimes.
+
+    PROCESS_QUERY_LIMITED_INFORMATION is enough for GetProcessTimes and is always
+    granted on a process of our own user, so ERROR_ACCESS_DENIED means the pid
+    belongs to someone else (card #2063)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except Exception:                                  # noqa: BLE001
+        return "unknown", None
+    ERROR_ACCESS_DENIED = 5
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = k32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ("denied", None) if ctypes.get_last_error() == ERROR_ACCESS_DENIED else ("unknown", None)
+        try:
+            created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+            if not k32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                       ctypes.byref(kernel), ctypes.byref(user)):
+                return "unknown", None
+            return "ok", _filetime_to_epoch(created.dwHighDateTime, created.dwLowDateTime)
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:                                  # noqa: BLE001
+        return "unknown", None
+
+
+def _process_created_at(pid: int) -> tuple[str, Optional[float]]:
+    """Creation time of the process holding pid, where the platform can say. Only the
+    no-cmdline branch of pidfile_status asks, and that branch is Windows in practice."""
+    if sys.platform == "win32":
+        return _windows_created_at(pid)
+    return "unknown", None
+
+
 def _process_liveness(pid: int) -> str:
     """'alive' | 'dead' | 'unknown'.
 
@@ -5836,7 +5882,20 @@ def pidfile_status(path: Path) -> tuple[str, Optional[dict]]:
     if not recorded:
         # Written on a platform with no /proc. Fall back to the identity we did
         # record; this is weaker than a cmdline match and deliberately last.
-        return ("live_ours", rec) if current is None else ("foreign", rec)
+        if current is not None:
+            return "foreign", rec
+        # Card #2063: Windows hands a dead monitor's pid to an unrelated process
+        # after a reboot, and "some process has this pid" then read as ours.
+        # A process created after our pidfile was written cannot be the writer;
+        # one we may not open is another user's, never our own monitor.
+        state, created_at = _process_created_at(pid)
+        started_at = rec.get("started_at")
+        if state == "denied":
+            return "foreign", rec
+        if (state == "ok" and isinstance(started_at, (int, float))
+                and created_at > float(started_at) + _CREATED_AFTER_TOLERANCE_S):
+            return "foreign", rec
+        return "live_ours", rec
     if current is not None and current == recorded:
         return "live_ours", rec
     return "foreign", rec
