@@ -5791,11 +5791,65 @@ def _windows_created_at(pid: int) -> tuple[str, Optional[float]]:
         return "unknown", None
 
 
+# SYSTEM_PROCESS_INFORMATION on 64-bit Windows: the fields read here and their offsets.
+_SPI_NEXT_OFFSET, _SPI_CREATE_TIME, _SPI_UNIQUE_PID = 0, 32, 80
+_STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+
+
+def _spi_create_time(buf: bytes, pid: int) -> Optional[int]:
+    """CreateTime (FILETIME ticks) of pid in a SystemProcessInformation buffer, or None.
+    Pure, so the walk is tested off Windows with a synthetic buffer."""
+    off = 0
+    while off + _SPI_UNIQUE_PID + 8 <= len(buf):
+        next_off = int.from_bytes(buf[off + _SPI_NEXT_OFFSET:off + _SPI_NEXT_OFFSET + 4], "little")
+        if int.from_bytes(buf[off + _SPI_UNIQUE_PID:off + _SPI_UNIQUE_PID + 8], "little") == pid:
+            return int.from_bytes(buf[off + _SPI_CREATE_TIME:off + _SPI_CREATE_TIME + 8], "little")
+        if next_off == 0:
+            return None
+        off += next_off
+    return None
+
+
+def _windows_created_at_no_handle(pid: int) -> tuple[str, Optional[float]]:
+    """Creation time from NtQuerySystemInformation(SystemProcessInformation), which opens no
+    process handle, so it answers for processes a normal session may not open (a SYSTEM
+    service holding a recycled pid). Measured by workstation-lc on 2026-12-15: same value
+    as GetProcessTimes, from a non-elevated process (card #2063)."""
+    try:
+        import ctypes
+        if ctypes.sizeof(ctypes.c_void_p) != 8:
+            return "unknown", None             # the offsets above are the 64-bit layout
+        ntdll = ctypes.WinDLL("ntdll")
+        size = 1 << 20
+        for _ in range(6):
+            buf = ctypes.create_string_buffer(size)
+            needed = ctypes.c_ulong(0)
+            status = ntdll.NtQuerySystemInformation(5, buf, size, ctypes.byref(needed)) & 0xFFFFFFFF
+            if status == _STATUS_INFO_LENGTH_MISMATCH:
+                size = max(size * 2, needed.value + (1 << 16))
+                continue
+            if status != 0:
+                return "unknown", None
+            ticks = _spi_create_time(buf.raw[:needed.value or size], pid)
+            if ticks is None:
+                return "unknown", None
+            return "ok", _filetime_to_epoch(ticks >> 32, ticks & 0xFFFFFFFF)
+    except Exception:                                  # noqa: BLE001
+        pass
+    return "unknown", None
+
+
 def _process_created_at(pid: int) -> tuple[str, Optional[float]]:
     """Creation time of the process holding pid, where the platform can say. Only the
-    no-cmdline branch of pidfile_status asks, and that branch is Windows in practice."""
+    no-cmdline branch of pidfile_status asks, and that branch is Windows in practice.
+    OpenProcess first; when it is denied, the handle-free system query (card #2063)."""
     if sys.platform == "win32":
-        return _windows_created_at(pid)
+        state, at = _windows_created_at(pid)
+        if state == "denied":
+            fallback = _windows_created_at_no_handle(pid)
+            if fallback[0] == "ok":
+                return fallback
+        return state, at
     return "unknown", None
 
 
@@ -5890,9 +5944,9 @@ def pidfile_status(path: Path) -> tuple[str, Optional[dict]]:
         # recorded its own creation time is matched on it (one kernel field read
         # twice, so a wall-clock step cannot move it). An older record falls back
         # to "created after the pidfile was written cannot be the writer". When
-        # the creation time cannot be read (access denied, e.g. a monitor run as
-        # SYSTEM from a user session), keep the old answer: starting a second
-        # writer on one cursor is worse than a missed restart (plan-review #9340).
+        # the creation time cannot be read by either route (OpenProcess, then the
+        # handle-free system query), keep the old answer: starting a second writer
+        # on one cursor is worse than a missed restart (plan-review #9340).
         state, created_at = _process_created_at(pid)
         if state == "ok":
             recorded_created = rec.get("created_at")

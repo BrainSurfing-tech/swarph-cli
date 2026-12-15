@@ -156,3 +156,53 @@ def test_status_threshold_follows_the_poll_interval(tmp_path):
     threshold, _ = monitor._resolve_stale_after(None, 60)
     line = monitor._drain_heartbeat_line(info, now)
     assert f"threshold {threshold}s" in line and ("STALE" in line) == (100 > threshold)
+
+
+# ── access denied: the handle-free fallback (plan-review #9344, workstation-lc's measurement) ──
+
+def _spi_entry(pid, ticks, next_off):
+    e = bytearray(96)
+    e[0:4] = next_off.to_bytes(4, "little")
+    e[32:40] = ticks.to_bytes(8, "little")
+    e[80:88] = pid.to_bytes(8, "little")
+    return bytes(e)
+
+
+def test_spi_walk_finds_the_pid_and_its_create_time():
+    buf = _spi_entry(4, 111, 96) + _spi_entry(19368, 222, 96) + _spi_entry(31720, 333, 0)
+    assert mesh._spi_create_time(buf, 19368) == 222
+    assert mesh._spi_create_time(buf, 31720) == 333
+    assert mesh._spi_create_time(buf, 999) is None
+    assert mesh._spi_create_time(buf[:50], 4) is None, "a truncated buffer is no answer"
+
+
+def _win32_routes(monkeypatch, handle, no_handle):
+    monkeypatch.setattr(mesh.sys, "platform", "win32")
+    monkeypatch.setattr(mesh, "_windows_created_at", lambda pid: handle)
+    monkeypatch.setattr(mesh, "_windows_created_at_no_handle", lambda pid: no_handle)
+
+
+def test_denied_falls_back_to_the_handle_free_query(monkeypatch):
+    _win32_routes(monkeypatch, ("denied", None), ("ok", 1_700_000_000.0))
+    assert mesh._process_created_at(19368) == ("ok", 1_700_000_000.0)
+    _win32_routes(monkeypatch, ("denied", None), ("unknown", None))
+    assert mesh._process_created_at(19368) == ("denied", None), "both routes failed: still denied"
+    _win32_routes(monkeypatch, ("ok", 5.0), ("ok", 9.0))
+    assert mesh._process_created_at(1) == ("ok", 5.0), "the handle route answers first"
+
+
+def test_reported_case_non_elevated_reads_foreign(tmp_path, monkeypatch):
+    """SearchFilterHost.exe (SYSTEM) holds the recycled pid; OpenProcess is denied from a
+    normal session; the system query still gives its creation time, after the reboot."""
+    monkeypatch.setattr(mesh, "_process_alive", lambda pid: True)
+    monkeypatch.setattr(mesh, "_proc_cmdline", lambda pid: None)
+    _win32_routes(monkeypatch, ("denied", None), ("ok", 1_000_000.0 + 8 * 3600))
+    assert mesh.pidfile_status(_pidfile(tmp_path))[0] == "foreign"
+    assert mesh.pidfile_status(_pidfile(tmp_path, created_at=1_000_000.5))[0] == "foreign"
+
+
+def test_a_monitor_run_as_system_still_reads_ours_through_the_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(mesh, "_process_alive", lambda pid: True)
+    monkeypatch.setattr(mesh, "_proc_cmdline", lambda pid: None)
+    _win32_routes(monkeypatch, ("denied", None), ("ok", 1_000_000.5))
+    assert mesh.pidfile_status(_pidfile(tmp_path, created_at=1_000_000.5))[0] == "live_ours"

@@ -627,7 +627,7 @@ def _cmd_start(args: argparse.Namespace) -> int:
         # killing something unrelated. Take the FILE, never the PROCESS.
         print(
             f"swarph monitor: pidfile {pidfile} names pid {rec['pid']}, which is "
-            "ALIVE but is NOT this monitor (cmdline mismatch). NOT adopting it — "
+            "ALIVE but is NOT this monitor (cmdline or creation-time mismatch). NOT adopting it — "
             "reclaiming the pidfile only; that process is left alone.",
             file=sys.stderr,
         )
@@ -1031,7 +1031,7 @@ def _cmd_stop(args: argparse.Namespace) -> int:
     if status == "foreign":
         print(
             f"swarph monitor: REFUSING to stop pid {rec['pid']} — it is alive but "
-            "is NOT this monitor (cmdline mismatch). Signalling it could kill "
+            "is NOT this monitor (cmdline or creation-time mismatch). Signalling it could kill "
             f"something unrelated. Remove {pidfile} by hand if you are sure.",
             file=sys.stderr,
         )

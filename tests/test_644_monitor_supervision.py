@@ -14,6 +14,7 @@ OK, not DEGRADED).
 """
 from __future__ import annotations
 
+import time
 import json
 import os
 from pathlib import Path
@@ -52,7 +53,7 @@ def _own_record(**over):
         "pid": os.getpid(),
         "self": "cursor-win",
         "sinks": ["pull"],
-        "started_at": 0.0,
+        "started_at": time.time(),  # card #2063: a live pid created after started_at reads foreign on Windows
         "cmdline": mesh._proc_cmdline(os.getpid()),
     }
     rec.update(over)
