@@ -13,6 +13,7 @@ Run: .venv/bin/python -m pytest tests/test_monitor_cli.py -v
 """
 from __future__ import annotations
 
+import time
 import json
 import os
 
@@ -67,7 +68,7 @@ def _own_record(**over):
         "pid": os.getpid(),
         "self": "lab-ovh",
         "sinks": ["pull"],
-        "started_at": 0.0,
+        "started_at": time.time(),  # card #2063: a live pid created after started_at reads foreign on Windows
         "cmdline": mesh._proc_cmdline(os.getpid()),
     }
     rec.update(over)

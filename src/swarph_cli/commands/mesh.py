@@ -5753,6 +5753,106 @@ def _windows_liveness(pid: int) -> str:
         return LIVENESS_UNKNOWN
 
 
+_CREATED_AFTER_TOLERANCE_S = 2.0   # started_at is stamped after creation; this covers clock granularity
+_CREATED_MATCH_TOLERANCE_S = 0.001   # the same FILETIME read twice; 100 ns ticks, so any slack is generous
+_FILETIME_EPOCH_OFFSET = 116444736000000000   # 100 ns ticks from 1601-01-01 to 1970-01-01
+
+
+def _filetime_to_epoch(high: int, low: int) -> float:
+    """A Windows FILETIME (100 ns ticks since 1601-01-01 UTC) as Unix epoch seconds."""
+    return (((high << 32) | low) - _FILETIME_EPOCH_OFFSET) / 1e7
+
+
+def _windows_created_at(pid: int) -> tuple[str, Optional[float]]:
+    """('ok', epoch) | ('denied', None) | ('unknown', None), via GetProcessTimes.
+
+    PROCESS_QUERY_LIMITED_INFORMATION is enough for GetProcessTimes. 'denied' is
+    reported separately but pidfile_status treats it like 'unknown' (card #2063)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except Exception:                                  # noqa: BLE001
+        return "unknown", None
+    ERROR_ACCESS_DENIED = 5
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = k32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ("denied", None) if ctypes.get_last_error() == ERROR_ACCESS_DENIED else ("unknown", None)
+        try:
+            created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+            if not k32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                       ctypes.byref(kernel), ctypes.byref(user)):
+                return "unknown", None
+            return "ok", _filetime_to_epoch(created.dwHighDateTime, created.dwLowDateTime)
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:                                  # noqa: BLE001
+        return "unknown", None
+
+
+# SYSTEM_PROCESS_INFORMATION on 64-bit Windows: the fields read here and their offsets.
+_SPI_NEXT_OFFSET, _SPI_CREATE_TIME, _SPI_UNIQUE_PID = 0, 32, 80
+_STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+
+
+def _spi_create_time(buf: bytes, pid: int) -> Optional[int]:
+    """CreateTime (FILETIME ticks) of pid in a SystemProcessInformation buffer, or None.
+    Pure, so the walk is tested off Windows with a synthetic buffer."""
+    off = 0
+    while off + _SPI_UNIQUE_PID + 8 <= len(buf):
+        next_off = int.from_bytes(buf[off + _SPI_NEXT_OFFSET:off + _SPI_NEXT_OFFSET + 4], "little")
+        if int.from_bytes(buf[off + _SPI_UNIQUE_PID:off + _SPI_UNIQUE_PID + 8], "little") == pid:
+            return int.from_bytes(buf[off + _SPI_CREATE_TIME:off + _SPI_CREATE_TIME + 8], "little")
+        if next_off == 0:
+            return None
+        off += next_off
+    return None
+
+
+def _windows_created_at_no_handle(pid: int) -> tuple[str, Optional[float]]:
+    """Creation time from NtQuerySystemInformation(SystemProcessInformation), which opens no
+    process handle, so it answers for processes a normal session may not open (a SYSTEM
+    service holding a recycled pid). Measured by workstation-lc on 2026-12-15: same value
+    as GetProcessTimes, from a non-elevated process (card #2063)."""
+    try:
+        import ctypes
+        if ctypes.sizeof(ctypes.c_void_p) != 8:
+            return "unknown", None             # the offsets above are the 64-bit layout
+        ntdll = ctypes.WinDLL("ntdll")
+        size = 1 << 20
+        for _ in range(6):
+            buf = ctypes.create_string_buffer(size)
+            needed = ctypes.c_ulong(0)
+            status = ntdll.NtQuerySystemInformation(5, buf, size, ctypes.byref(needed)) & 0xFFFFFFFF
+            if status == _STATUS_INFO_LENGTH_MISMATCH:
+                size = max(size * 2, needed.value + (1 << 16))
+                continue
+            if status != 0:
+                return "unknown", None
+            ticks = _spi_create_time(buf.raw[:needed.value or size], pid)
+            if ticks is None:
+                return "unknown", None
+            return "ok", _filetime_to_epoch(ticks >> 32, ticks & 0xFFFFFFFF)
+    except Exception:                                  # noqa: BLE001
+        pass
+    return "unknown", None
+
+
+def _process_created_at(pid: int) -> tuple[str, Optional[float]]:
+    """Creation time of the process holding pid, where the platform can say. Only the
+    no-cmdline branch of pidfile_status asks, and that branch is Windows in practice.
+    OpenProcess first; when it is denied, the handle-free system query (card #2063)."""
+    if sys.platform == "win32":
+        state, at = _windows_created_at(pid)
+        if state == "denied":
+            fallback = _windows_created_at_no_handle(pid)
+            if fallback[0] == "ok":
+                return fallback
+        return state, at
+    return "unknown", None
+
+
 def _process_liveness(pid: int) -> str:
     """'alive' | 'dead' | 'unknown'.
 
@@ -5836,7 +5936,29 @@ def pidfile_status(path: Path) -> tuple[str, Optional[dict]]:
     if not recorded:
         # Written on a platform with no /proc. Fall back to the identity we did
         # record; this is weaker than a cmdline match and deliberately last.
-        return ("live_ours", rec) if current is None else ("foreign", rec)
+        if current is not None:
+            return "foreign", rec
+        # Card #2063: Windows hands a dead monitor's pid to an unrelated process
+        # after a reboot, and "some process has this pid" then read as ours.
+        # pid + creation time is the process identity on Windows. A writer that
+        # recorded its own creation time is matched on it (one kernel field read
+        # twice, so a wall-clock step cannot move it). An older record falls back
+        # to "created after the pidfile was written cannot be the writer". When
+        # the creation time cannot be read by either route (OpenProcess, then the
+        # handle-free system query), keep the old answer: starting a second writer
+        # on one cursor is worse than a missed restart (plan-review #9340).
+        state, created_at = _process_created_at(pid)
+        if state == "ok":
+            recorded_created = rec.get("created_at")
+            if isinstance(recorded_created, (int, float)):
+                if abs(created_at - float(recorded_created)) > _CREATED_MATCH_TOLERANCE_S:
+                    return "foreign", rec
+            else:
+                started_at = rec.get("started_at")
+                if (isinstance(started_at, (int, float))
+                        and created_at > float(started_at) + _CREATED_AFTER_TOLERANCE_S):
+                    return "foreign", rec
+        return "live_ours", rec
     if current is not None and current == recorded:
         return "live_ours", rec
     return "foreign", rec
@@ -5861,6 +5983,11 @@ def write_pidfile(path: Path, *, self_name: str, sinks: list, poll_s: int,
         # that can and has stopped -- and the two must never share a cause.
         "emits_heartbeat": True,
     }
+    created_state, created_at = _process_created_at(os.getpid())
+    if created_state == "ok":
+        # Card #2063: our own creation time, so a later check matches pid AND
+        # creation time (Windows reuses pids; the clock can step).
+        rec["created_at"] = created_at
     if supervisor:
         # WHO SUPERVISES THIS PROCESS (#644). Windows has no pid->task reverse
         # map, so ownership is a CONVENTION: the supervisor names itself here
