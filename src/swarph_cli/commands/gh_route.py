@@ -245,11 +245,13 @@ def run_doctor(quiet: bool = False) -> int:
     asks a different question than the hook, the defect _cells_on_this_box records.
     """
     mp = ghid.mapping_path()
-    if quiet and not mp.exists() and not _any_yaml_login():
-        # #2072: --quiet is the plugin's SessionStart hook. A box with no GitHub identity at
-        # all is reported, not failed: a non-zero SessionStart hook stalled sec-daybreak's
-        # unattended Codex resume. The router still refuses its gh calls, and hooks init
-        # (non-quiet) still gates on rc 1 below.
+    named = bool(os.environ.get(ghid.MAPPING_ENV, "").strip())
+    if quiet and not named and not mp.exists() and not _any_yaml_login():
+        # #2072: --quiet is the plugin's SessionStart hook, and its rc 1 showed as "Hook
+        # failed rc=1" on every Codex session start of a cell with no GitHub identity. That
+        # state is reported, not failed. A mapping NAMED by the env var but missing is a
+        # misconfiguration and still refuses below. The router still refuses this box's gh
+        # calls, and hooks init (non-quiet) still gates on rc 1.
         print_safe(f"swarph gh-route: no GitHub identity on this box (no {mp}, no cell yaml "
                    f"with '{ghid.YAML_KEY}:'); its gh calls will be refused")
         return 0

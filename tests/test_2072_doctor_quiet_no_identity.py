@@ -2,10 +2,11 @@
 box with no GitHub identity at all.
 
 sec-daybreak (12-16) has no gh-identities.json and no cell yaml carrying github:. Its
-SessionStart doctor exited 1 and its unattended Codex resume stalled. --quiet now reports that
-state in one stdout line and exits 0. Every other exit code is unchanged: non-quiet doctor is the
-`hooks init` gate and still refuses, quiet doctor still fails on a partial mapping, an unreadable
-json or no cell configs, and the router still denies the cell's real gh calls.
+SessionStart doctor exited 1, which Codex showed as "Hook failed rc=1" on every start. --quiet now
+reports that state in one stdout line and exits 0. Every other exit code is unchanged: non-quiet
+doctor is the `hooks init` gate and still refuses, and quiet doctor still fails on a partial
+mapping, an unreadable json, a mapping named by the env var but missing, or no cell configs. The
+router still denies the cell's real gh calls.
 """
 from __future__ import annotations
 
@@ -24,7 +25,8 @@ def no_identity_box(request, tmp_path, monkeypatch):
     """A box with no mapping json and no yaml github: value, in both shapes."""
     cfg = tmp_path / "cfg"
     monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg))
-    monkeypatch.setenv(ghid.MAPPING_ENV, str(tmp_path / "absent.json"))
+    monkeypatch.delenv(ghid.MAPPING_ENV, raising=False)   # the default path, not a named one
+    monkeypatch.setattr(ghid, "DEFAULT_MAPPING_PATH", tmp_path / "absent.json")
     monkeypatch.setenv("SWARPH_SELF", "sec-daybreak")
     if request.param == "yaml-without-github":
         cells = cfg / "swarph" / "cells"
@@ -78,3 +80,11 @@ def test_quiet_still_fails_when_no_cell_config_can_be_read(tmp_path, monkeypatch
     monkeypatch.setattr(gh_route, "_cells_on_this_box", lambda: [])
     assert gh_route.run_doctor(quiet=True) == 1
     assert "CANNOT EVALUATE" in capsys.readouterr().err
+
+
+def test_quiet_still_fails_when_the_env_names_a_missing_mapping(tmp_path, monkeypatch, capsys):
+    """Drop's O1: a mapping the operator NAMED but that is absent is a misconfiguration."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv(ghid.MAPPING_ENV, str(tmp_path / "named-but-absent.json"))
+    assert gh_route.run_doctor(quiet=True) == 1
+    assert "no GitHub identity mapping" in capsys.readouterr().err
