@@ -57,8 +57,8 @@ def _read_json(fd, timeout=5.0):
 
 def test_stamp_is_honoured_only_for_this_pid():
     me = os.getpid()
-    assert rx.own_stamp({rx.STAMP: f"{me}:1765.5:2:0.89.22"}) == {"pid": me, "at": 1765.5, "count": 2, "version": "0.89.22"}
-    assert rx.own_stamp({rx.STAMP: f"{me + 1}:1765.5:2:0.89.22"}) is None, "an inherited stamp names the parent"
+    assert rx.own_stamp({rx.STAMP: f"{me}:1765.5:2:9.9.9"}) == {"pid": me, "at": 1765.5, "count": 2, "version": "9.9.9"}
+    assert rx.own_stamp({rx.STAMP: f"{me + 1}:1765.5:2:9.9.9"}) is None, "an inherited stamp names the parent"
     for bad in ("", "junk", f"{me}:x:1:v", f"{me}:1.0:y:v", f"{me}:1.0:1"):
         assert rx.own_stamp({rx.STAMP: bad}) is None, bad
 
