@@ -2707,34 +2707,75 @@ def _proc_start_ticks(pid: int) -> "int | None":
         return None
 
 
-def _grok_tui_leader(grok_home, tui_pid) -> tuple:
-    """(True, "") when the leader named in ``<grok_home>/leader.lock`` runs, is
-    a grok leader, and is a CHILD of the pinned TUI; else (False, reason).
+def _grok_tui_leader(grok_home, tui_pid, *, _which=shutil.which,
+                     _run=subprocess.run, _start_ticks=None) -> tuple:
+    """((leader_pid, start_ticks), "") for the grok leader that serves the
+    pinned TUI's own connection on ``<grok_home>/leader.sock``; else
+    (None, reason).
 
-    A leader-mode TUI spawns its own leader as a child. When no leader
-    listens, ``grok agent --leader`` starts a NEW, daemonized one (parent 1)
-    that loads the session from disk and runs the turn where the TUI never
-    shows it, and keeps running after (card #2060, validate #9466 V4c,
-    measured on 1.0.112). Only the TUI's own child is the TUI's leader.
+    Live findings (card #2060, grok 1.0.112):
+    - V4c: with no leader listening, ``grok agent --leader`` starts a NEW
+      daemonized leader that runs the turn where the TUI never shows it.
+    - V4d: a leader outlives its TUI, and a restarted TUI (quit or killed,
+      then ``--continue``) JOINS that orphaned leader (parent 1). So the
+      leader need not be the TUI's child: what counts is the connection.
+    The server side of an accepted connection on the socket names the path;
+    its peer inode must be one of the TUI's sockets, and the server process
+    must be ``<grok…> agent leader``. The returned identity lets the caller
+    prove the SAME leader served before and after the send (#9483).
     """
-    lock = Path(grok_home) / "leader.lock"
+    _start_ticks = _start_ticks or _proc_start_ticks
+    sock = str(Path(grok_home) / "leader.sock")
     try:
-        pid = int(lock.read_text().strip())
-    except (OSError, ValueError) as exc:
-        return (False, f"{lock} unreadable or empty ({exc}): no leader recorded")
+        fds = os.listdir(f"/proc/{tui_pid}/fd")
+    except OSError as exc:
+        return (None, f"cannot read the TUI's sockets (pid {tui_pid}): {exc}")
+    mine = set()
+    for fd in fds:
+        try:
+            link = os.readlink(f"/proc/{tui_pid}/fd/{fd}")
+        except OSError:
+            continue
+        if link.startswith("socket:[") and link.endswith("]"):
+            mine.add(link[8:-1])
+    prog = _which("ss")
+    if not prog:
+        return (None, "ss not found: cannot tell whether the TUI is attached "
+                      "to the leader, so no send")
     try:
-        rest = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        ppid = int(rest[1])
-        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-    except (OSError, ValueError, IndexError):
-        return (False, f"leader pid {pid} in {lock} is not running: the TUI's "
-                       "leader is down (a send would start a stray one)")
-    if b"leader" not in cmd:
-        return (False, f"pid {pid} in {lock} is not a grok leader")
-    if ppid != tui_pid:
-        return (False, f"leader pid {pid} is not the TUI's (its parent is {ppid}, "
-                       f"the TUI is {tui_pid}): a stray leader holds the socket")
-    return (True, "")
+        out = _run([prog, "-xpn"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        return (None, f"ss failed: {exc}")
+    any_conn, servers = False, set()
+    for line in (out or "").splitlines():
+        if f" {sock} " not in line:
+            continue
+        any_conn = True
+        rest = line.split(f" {sock} ", 1)[1].split()
+        # [local inode, peer addr, PEER INODE, users:((...pid=N,...))]
+        if len(rest) >= 3 and rest[2] in mine:
+            servers.update(int(m) for m in re.findall(r"pid=(\d+)", " ".join(rest[3:])))
+    if not any_conn:
+        return (None, f"nothing is connected to {sock}: no leader serves it, or "
+                      "the TUI is not in leader mode (a send could start a stray one)")
+    if not servers:
+        return (None, f"the TUI (pid {tui_pid}) is not connected to the leader "
+                      f"on {sock}: a stray leader holds the socket")
+    if len(servers) != 1:
+        return (None, f"the TUI's connection on {sock} is served by {sorted(servers)}: "
+                      "refusing to guess which is its leader")
+    (pid,) = servers
+    try:
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+    except OSError as exc:
+        return (None, f"leader pid {pid} unreadable: {exc}")
+    if not (len(argv) >= 3 and os.path.basename(argv[0]).startswith(b"grok")
+            and argv[1:3] == [b"agent", b"leader"]):
+        return (None, f"pid {pid} serving {sock} is not `grok agent leader`")
+    ticks = _start_ticks(pid)
+    if ticks is None:
+        return (None, f"leader pid {pid} exited during the check")
+    return ((pid, ticks), "")
 
 
 def _grok_live_session(grok_home: Path, *, _start_ticks=_proc_start_ticks) -> tuple:
@@ -2824,8 +2865,8 @@ def _grok_leader_send(grok_home: str, text: str, *,
     sid, cwd, tui_pid = str(entry["session_id"]), str(entry.get("cwd") or ""), entry["pid"]
     # Module-global lookup at call time so a suite can patch the check.
     _check_leader = _check_leader or _grok_tui_leader
-    good, why = _check_leader(home, tui_pid)
-    if not good:  # V4c: never let the client start a stray leader
+    leader, why = _check_leader(home, tui_pid)
+    if leader is None:  # V4c/V4d: only the leader serving the TUI's own link
         return (False, why)
     prog = _which("grok")
     if not prog:
@@ -3068,11 +3109,13 @@ def _grok_leader_send(grok_home: str, text: str, *,
         except Exception:
             pass
     if ok:
-        # V4c, the race: the TUI's leader may have died during the send and
-        # the client started a stray one, where the turn runs unseen.
-        good, why = _check_leader(home, tui_pid)
-        if not good:
-            ok, reason = None, f"uncertain: the leader changed during the send: {why}"
+        # The race: the TUI's leader may have died during the send and the
+        # client started a stray one. Delivered only if the SAME leader
+        # (pid and start time) still serves the TUI (#9483).
+        after, why = _check_leader(home, tui_pid)
+        if after != leader:
+            ok, reason = None, ("uncertain: the leader changed during the send "
+                                f"({leader} before, {after} after){': ' + why if why else ''}")
     return (True, "") if ok else (ok, reason)
 
 

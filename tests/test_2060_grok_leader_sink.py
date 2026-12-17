@@ -16,6 +16,7 @@ import sys
 import time
 
 import pytest
+from pathlib import Path
 
 from swarph_cli.commands import mesh
 from swarph_cli.scripts import wake_watchdog
@@ -148,7 +149,7 @@ def cell(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_LOG", str(log))
     monkeypatch.setenv("FAKE_GROK_MODE", "ok")
     # The TUI-owned-leader check reads /proc; its own tests are below.
-    monkeypatch.setattr(mesh, "_grok_tui_leader", lambda home, pid: (True, ""))
+    monkeypatch.setattr(mesh, "_grok_tui_leader", lambda home, pid: ((777001, 5), ""))
 
     class Cell:
         pass
@@ -703,60 +704,202 @@ def test_gap_expired_uncertain_refresh_marks_the_send_and_backs_off(monkeypatch,
 
 
 
-# --- validate #9466 V4c: only the TUI's own leader may take the prompt ----
+# --- V4c/V4d + #9483: the leader serving the TUI's own connection ---------
 
-def _spawn(argv):
+_needs_ss = pytest.mark.skipif(
+    not sys.platform.startswith("linux") or not __import__("shutil").which("ss"),
+    reason="needs Linux /proc and ss")
+
+_LEADER_CODE = r"""
+import os, socket, sys, time
+s = socket.socket(socket.AF_UNIX); s.bind(os.environ["SOCK"]); s.listen(4)
+open(os.environ["READY"], "w").write("1")
+conns = []
+s.settimeout(0.2)
+end = time.time() + 20
+while time.time() < end:
+    try:
+        conns.append(s.accept()[0])
+    except socket.timeout:
+        pass
+"""
+
+_TUI_CODE = r"""
+import os, socket, sys, time
+socks = []
+if os.environ.get("CONNECT") in ("1", "2"):
+    socks.append(socket.socket(socket.AF_UNIX)); socks[-1].connect(os.environ["SOCK"])
+open(os.environ["READY"], "w").write("1")
+if os.environ.get("CONNECT") == "2":  # later, connect again (to a second leader)
+    while not os.path.exists(os.environ["GO2"]):
+        time.sleep(0.02)
+    socks.append(socket.socket(socket.AF_UNIX)); socks[-1].connect(os.environ["SOCK"])
+    open(os.environ["READY"] + "2", "w").write("1")
+time.sleep(20)
+"""
+
+
+def _wait(path):
+    for _ in range(200):
+        if os.path.exists(path):
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"{path} never appeared")
+
+
+@pytest.fixture()
+def topo(tmp_path):
+    """Real processes: a stand-in leader serving <home>/leader.sock, and a
+    stand-in TUI that connects (or not). The leader's cmdline reads
+    `<dir>/grok-fake agent leader` (a symlink to python running ./agent)."""
+    import shutil as sh
     import subprocess as sp
-    return sp.Popen(argv)
+    import tempfile
+    # AF_UNIX paths are capped near 108 bytes; pytest's tmp_path is longer.
+    home = Path(tempfile.mkdtemp(prefix="g2060-", dir="/tmp"))
+    procs = []
+
+    def leader(grok_named=True, verb="agent"):
+        d = tmp_path / ("ld" + str(len(procs)))
+        d.mkdir()
+        (d / verb).write_text(_LEADER_CODE)  # python runs ./<verb>, argv stays as given
+        exe = d / ("grok-fake" if grok_named else "other-fake")
+        exe.symlink_to(sys.executable)
+        ready = d / "ready"
+        p = sp.Popen([str(exe), verb, "leader"], cwd=d,
+                     env=dict(os.environ, SOCK=str(home / "leader.sock"), READY=str(ready)))
+        procs.append(p)
+        _wait(ready)
+        return p
+
+    def tui(connect=True):
+        ready = tmp_path / f"tui{len(procs)}.ready"
+        mode = "2" if connect == 2 else ("1" if connect else "0")
+        p = sp.Popen([sys.executable, "-c", _TUI_CODE],
+                     env=dict(os.environ, SOCK=str(home / "leader.sock"),
+                              READY=str(ready), CONNECT=mode, GO2=str(tmp_path / "go2")))
+        p.ready = ready
+        procs.append(p)
+        _wait(ready)
+        time.sleep(0.3)  # let the leader accept
+        return p
+
+    yield home, leader, tui
+    for p in procs:
+        p.kill()
+        p.wait()
+    sh.rmtree(home, ignore_errors=True)
 
 
-def _lock(tmp_path, pid):
-    (tmp_path / "leader.lock").write_text(f"{pid}\n")
-    return tmp_path
+@_needs_ss
+def test_v4d_tui_attached_to_a_grok_leader_gives_its_identity(topo):
+    home, leader, tui = topo
+    ld = leader()
+    t = tui()
+    ident, why = mesh._grok_tui_leader(home, t.pid)
+    assert why == "" and ident == (ld.pid, mesh._proc_start_ticks(ld.pid))
 
 
-def test_v4c_tui_child_leader_passes(tmp_path):
-    child = _spawn([sys.executable, "-c", "import time; time.sleep(10)", "agent", "leader"])
-    try:
-        assert mesh._grok_tui_leader(_lock(tmp_path, child.pid), os.getpid()) == (True, "")
-    finally:
-        child.kill(); child.wait()
+@_needs_ss
+def test_v4d_orphaned_leader_still_counts_when_the_tui_is_attached(topo):
+    # V4d live: a restarted TUI joins the old leader, whose parent is NOT the
+    # TUI. Here the leader is this test's child, not the TUI's, and it passes.
+    home, leader, tui = topo
+    ld = leader()
+    t = tui()
+    assert mesh._grok_tui_leader(home, t.pid)[0][0] == ld.pid
 
 
-def test_v4c_stray_leader_not_the_tuis_child_is_refused(tmp_path):
-    child = _spawn([sys.executable, "-c", "import time; time.sleep(10)", "agent", "leader"])
-    try:
-        ok, why = mesh._grok_tui_leader(_lock(tmp_path, child.pid), 1)  # TUI is not its parent
-        assert ok is False and "stray leader" in why
-    finally:
-        child.kill(); child.wait()
+@_needs_ss
+def test_v4c_tui_not_attached_is_refused(topo):
+    home, leader, tui = topo
+    leader()
+    tui()                      # another client keeps the socket busy
+    lone = tui(connect=False)  # the pinned TUI holds no connection
+    ident, why = mesh._grok_tui_leader(home, lone.pid)
+    assert ident is None and "not connected to the leader" in why
 
 
-def test_v4c_dead_or_missing_or_foreign_leader_is_refused(tmp_path):
-    ok, why = mesh._grok_tui_leader(tmp_path, os.getpid())
-    assert ok is False and "no leader recorded" in why
-    ok, why = mesh._grok_tui_leader(_lock(tmp_path, 2 ** 31 - 2), os.getpid())
-    assert ok is False and "is not running" in why
-    child = _spawn(["sleep", "10"])
-    try:
-        ok, why = mesh._grok_tui_leader(_lock(tmp_path, child.pid), os.getpid())
-        assert ok is False and "not a grok leader" in why
-    finally:
-        child.kill(); child.wait()
+@_needs_ss
+def test_v4c_nothing_connected_is_refused(topo):
+    home, leader, tui = topo
+    leader()
+    lone = tui(connect=False)
+    ident, why = mesh._grok_tui_leader(home, lone.pid)
+    assert ident is None and "nothing is connected" in why
 
 
-def test_v4c_send_refuses_before_launch_when_the_leader_is_not_the_tuis(cell, monkeypatch):
+@_needs_ss
+def test_9483_a_non_grok_server_is_refused_even_if_argv_says_leader(topo):
+    home, leader, tui = topo
+    leader(grok_named=False)   # cmdline: other-fake agent leader
+    t = tui()
+    ident, why = mesh._grok_tui_leader(home, t.pid)
+    assert ident is None and "is not `grok agent leader`" in why
+
+
+@_needs_ss
+def test_9483_grok_binary_without_the_agent_leader_argv_is_refused(topo):
+    home, leader, tui = topo
+    leader(verb="serve")       # cmdline: grok-fake serve leader
+    t = tui()
+    ident, why = mesh._grok_tui_leader(home, t.pid)
+    assert ident is None and "is not `grok agent leader`" in why
+
+
+@_needs_ss
+def test_9483_two_leaders_serving_the_tui_are_not_guessed(topo, tmp_path):
+    home, leader, tui = topo
+    leader()
+    t = tui(connect=2)
+    (home / "leader.sock").unlink()   # a second leader takes the path
+    leader()
+    (tmp_path / "go2").write_text("1")
+    _wait(str(t.ready) + "2")
+    time.sleep(0.3)
+    ident, why = mesh._grok_tui_leader(home, t.pid)
+    assert ident is None and "refusing to guess" in why
+
+
+def test_9483_missing_ss_is_refused(tmp_path):
+    ident, why = mesh._grok_tui_leader(tmp_path, os.getpid(), _which=lambda n: None)
+    assert ident is None and "ss not found" in why
+
+
+def test_v4c_send_refuses_before_launch_when_no_leader_serves_the_tui(cell, monkeypatch):
     seen = []
     monkeypatch.setattr(mesh, "_grok_tui_leader",
-                        lambda home, pid: seen.append(pid) or (False, "a stray leader holds the socket"))
+                        lambda home, pid: seen.append(pid) or (None, "a stray leader holds the socket"))
     ok, why = _send(cell)
     assert (ok, why) == (False, "a stray leader holds the socket")
     assert seen == [4242]          # checked against the PINNED TUI pid
     assert not cell.log.exists()   # nothing launched, so nothing spawned
 
 
-def test_v4c_leader_changed_during_the_send_is_uncertain(cell, monkeypatch):
-    answers = iter([(True, ""), (False, "leader pid 9 is not the TUI's")])
+@pytest.mark.parametrize("before,after", [
+    ((201, 1), (202, 1)),   # a different leader, whatever its parent
+    ((201, 1), (201, 2)),   # same pid, recycled: a different start time
+    ((201, 1), None),       # no leader serves the TUI any more
+])
+def test_9483_a_changed_leader_identity_is_uncertain(cell, monkeypatch, before, after):
+    answers = iter([(before, ""), (after, "" if after else "nothing is connected")])
     monkeypatch.setattr(mesh, "_grok_tui_leader", lambda home, pid: next(answers))
     ok, why = _send(cell)
     assert ok is None and "leader changed during the send" in why
+
+
+def test_9483_the_same_leader_identity_is_delivered(cell, monkeypatch):
+    answers = iter([((201, 1), ""), ((201, 1), "")])
+    monkeypatch.setattr(mesh, "_grok_tui_leader", lambda home, pid: next(answers))
+    assert _send(cell) == (True, "")
+
+
+def test_9466_uncertain_send_flag_is_reset_at_the_next_deliver(monkeypatch, fake_state):
+    outcomes = iter([(None, "uncertain: x")])
+    monkeypatch.setattr(mesh, "_grok_leader_send", lambda home, text: next(outcomes))
+    from swarph_cli.commands import watchdog
+    monkeypatch.setattr(watchdog, "_gateway_unread_count", lambda *a, **k: 2)
+    sink = mesh.GrokLeaderSink("/h/.grok")
+    assert sink.deliver(fake_state, [_dm(12)], 12) is None and sink.uncertain_send is True
+    assert sink.deliver(fake_state, [_dm(12)], 12) is None  # held: no send this poll
+    assert sink.uncertain_send is False
