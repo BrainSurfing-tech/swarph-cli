@@ -2585,6 +2585,8 @@ class MuseSink(Sink):
                 text = (self._prompt(dms) if dms
                         else _standing_refresh_prompt(unread, up_to_id))
                 ok, reason = self._send(text)
+                if ok is None:
+                    return self._hold_uncertain(led, reason, unread, expired=True)
                 if ok:
                     limit = _standing_wake_limit(led)
                     led["wake_outstanding"] = True
@@ -2618,6 +2620,8 @@ class MuseSink(Sink):
         # Module-global lookup on purpose: the sidecar regression suites patch
         # `mesh._muse_send`, and a `from`-import here would silently bypass them.
         ok, reason = self._send(self._prompt(dms))
+        if ok is None:
+            return self._hold_uncertain(led, reason, unread)
         if ok:
             led["wake_outstanding"] = True
             led["last_wake_injected_at"] = time.time()
@@ -2626,16 +2630,36 @@ class MuseSink(Sink):
         print(f"[monitor] {self.name}: {self.send_label} FAILED: {reason}", flush=True)
         return False
 
+    def _hold_uncertain(self, led: dict, reason: str, unread, *, expired=False):
+        """A send that may have landed (card #2060, plan-review #9467 F1).
+
+        Not delivered: the DM stays owed (None), so the cursor does not move.
+        Not retried blindly: the standing wake is set as if sent, so the next
+        polls hold until the cell drains (the gateway's unread count is the
+        correlated proof) or the standing wake expires into ONE fresh wake.
+        """
+        led["wake_outstanding"] = True
+        led["last_wake_injected_at"] = time.time()
+        _note_fresh_wake(led, unread, expired=expired)
+        print(f"[monitor] {self.name}: {self.send_label} UNCERTAIN: {reason} "
+              f"— DM held owed, no resend until the cell drains or the "
+              f"standing wake expires", flush=True)
+        self.deferred_reason = f"{self.send_label} uncertain: {reason}"
+        return None
+
     def pending_label(self, count: int) -> str:
         plural = "s" if count != 1 else ""
         return f"{count} DM{plural} not yet delivered to {self.name}"
 
 
 _GROK_LEADER_SEND_TIMEOUT_S = 60.0
-#: After writing session/prompt, wait this long for an immediate refusal
-#: before detaching. The turn itself survives the detach (card #2060,
-#: post 126197: measured on a throwaway TUI), so the sink never waits for it.
-_GROK_LEADER_PROMPT_SETTLE_S = 2.0
+#: After writing session/prompt, wait up to this long for the leader to
+#: ADMIT it: a `_x.ai/queue/changed` frame listing the prompt text, a
+#: `user_message_chunk` echo of it, or the prompt's own result. The turn
+#: itself survives the detach (card #2060, post 126197), so the sink never
+#: waits for the turn. No admission in the window is UNCERTAIN, not success
+#: (plan-review #9467 F1).
+_GROK_LEADER_ADMIT_S = 15.0
 
 
 def _proc_start_ticks(pid: int) -> "int | None":
@@ -2692,19 +2716,26 @@ def _grok_leader_send(grok_home: str, text: str, *,
                       _popen=subprocess.Popen,
                       _start_ticks=_proc_start_ticks,
                       _timeout: float = _GROK_LEADER_SEND_TIMEOUT_S,
-                      _settle: float = _GROK_LEADER_PROMPT_SETTLE_S,
+                      _admit: float = _GROK_LEADER_ADMIT_S,
                       ) -> tuple:
     """Inject `text` as a turn into the cell's live grok TUI, then detach.
 
     Speaks ACP to the TUI's shared leader (``grok agent --leader
     --leader-socket <grok_home>/leader.sock stdio``): ``initialize``, then
-    ``session/load`` of the pinned live session, then ``session/prompt``. It
-    returns once the prompt is written and no refusal arrived within
-    `_settle`; the turn runs on in the TUI after the detach, and the cell
-    answers through its own MCP tools. HOME is the cell's (the parent of
-    `grok_home`), so the client uses the cell's grok home, not the monitor's.
-    Returns (True, "") or (False, NAMED reason); the whole exchange is
-    bounded by `_timeout`.
+    ``session/load`` of the pinned live session, then ``session/prompt``,
+    then waits up to `_admit` for the leader to admit the prompt (see
+    `_GROK_LEADER_ADMIT_S`) and detaches; the turn runs on in the TUI and
+    the cell answers through its own MCP tools. HOME is the cell's (the
+    parent of `grok_home`), so the client uses the cell's grok home.
+
+    Returns one of three outcomes, every one bounded by `_timeout` (reads
+    AND writes, plan-review #9467 F2):
+      (True, "")       admitted: delivery proven by a correlated frame
+      (False, reason)  refused, or failed before the prompt was written:
+                       nothing was injected, so a later retry is safe
+      (None, reason)   UNCERTAIN: the prompt was (being) written but no
+                       admission was seen. The caller must neither advance
+                       the cursor nor resend blindly.
     """
     import queue as _queue
     import threading as _threading
@@ -2744,17 +2775,33 @@ def _grok_leader_send(grok_home: str, text: str, *,
 
     _threading.Thread(target=_pump, daemon=True).start()
     deadline = time.monotonic() + _timeout
+    stuck = []  # writer threads still blocked in a full pipe
 
-    def _write(obj) -> bool:
-        try:
-            proc.stdin.write(json.dumps(obj) + "\n")
-            proc.stdin.flush()
-            return True
-        except (OSError, ValueError):
-            return False
+    def _write(obj) -> str:
+        """Write one frame within the deadline: "" or a NAMED reason."""
+        data = json.dumps(obj) + "\n"
+        res = []
 
-    def _await(req_id, until):
-        """The response to req_id, None on timeout, or "eof"."""
+        def _w():
+            try:
+                proc.stdin.write(data)
+                proc.stdin.flush()
+                res.append("")
+            except (OSError, ValueError):
+                res.append("leader client closed its stdin")
+
+        t = _threading.Thread(target=_w, daemon=True)
+        t.start()
+        t.join(max(0.0, deadline - time.monotonic()))
+        if t.is_alive():
+            stuck.append(t)
+            return f"write timed out after {_timeout:.0f}s (leader client not reading)"
+        return res[0] if res else "leader client closed its stdin"
+
+    def _await(req_id, until, admitted=None):
+        """The response to req_id, None on timeout, "eof", "admitted" when
+        `admitted(frame)` matches a notification, or ("bad", why) for a
+        frame that is valid JSON but not an object."""
         while True:
             left = min(until, deadline) - time.monotonic()
             if left <= 0:
@@ -2768,7 +2815,10 @@ def _grok_leader_send(grok_home: str, text: str, *,
             try:
                 msg = json.loads(line)
             except ValueError:
-                continue
+                continue  # non-JSON noise on stdout
+            if not isinstance(msg, dict):
+                return ("bad", f"non-object frame {type(msg).__name__}: "
+                               f"{line.strip()[:80]}")
             if "method" in msg and "id" in msg:
                 # Agent->client request: refuse it; the TUI owns approvals.
                 if msg["method"] == "session/request_permission":
@@ -2778,27 +2828,54 @@ def _grok_leader_send(grok_home: str, text: str, *,
                     _write({"jsonrpc": "2.0", "id": msg["id"], "error": {
                         "code": -32601, "message": "swarph sink: not supported"}})
                 continue
+            if "method" in msg:
+                if admitted is not None and admitted(msg):
+                    return "admitted"
+                continue
             if msg.get("id") == req_id:
                 return msg
 
     def _err(msg) -> str:
-        e = msg.get("error") or {}
-        return f"{e.get('code', '?')} {str(e.get('message', ''))[:160]}"
+        e = msg.get("error")
+        if isinstance(e, dict):
+            return f"{e.get('code', '?')} {str(e.get('message', ''))[:160]}"
+        return f"? {str(e)[:160]}"
 
     def _call(req_id, method, params, what):
-        if not _write({"jsonrpc": "2.0", "id": req_id, "method": method,
-                       "params": params}):
-            return f"{what}: leader client closed its stdin"
+        why = _write({"jsonrpc": "2.0", "id": req_id, "method": method,
+                      "params": params})
+        if why:
+            return f"{what}: {why}"
         msg = _await(req_id, deadline)
         if msg is None:
             return f"{what} timed out after {_timeout:.0f}s"
         if msg == "eof":
             return f"{what}: leader client exited (rc={proc.poll()})"
+        if isinstance(msg, tuple):
+            return f"{what}: protocol error: {msg[1]}"
         if "error" in msg:
             return f"{what} refused: {_err(msg)}"
         return ""
 
-    reason = ""
+    def _is_admission(msg) -> bool:
+        p = msg.get("params")
+        if not isinstance(p, dict) or p.get("sessionId") != sid:
+            return False
+        if msg.get("method") == "_x.ai/queue/changed":
+            ents = p.get("entries")
+            texts = ([e.get("text") for e in ents if isinstance(e, dict)]
+                     if isinstance(ents, list) else [])
+            return text in texts or p.get("runningText") == text
+        u = p.get("update")
+        if msg.get("method") == "session/update" and isinstance(u, dict) \
+                and u.get("sessionUpdate") == "user_message_chunk":
+            c = u.get("content")
+            t = c.get("text") if isinstance(c, dict) else None
+            return (isinstance(t, str) and len(t) >= min(len(text), 40)
+                    and text.startswith(t))
+        return False
+
+    ok, reason = False, ""
     try:
         reason = (_call(1, "initialize", {
                       "protocolVersion": 1,
@@ -2809,31 +2886,56 @@ def _grok_leader_send(grok_home: str, text: str, *,
                                                "mcpServers": []},
                            f"session/load {sid}"))
         if not reason:
-            if not _write({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-                           "params": {"sessionId": sid, "prompt": [
-                               {"type": "text", "text": text}]}}):
-                reason = "session/prompt: leader client closed its stdin"
+            why = _write({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                          "params": {"sessionId": sid, "prompt": [
+                              {"type": "text", "text": text}]}})
+            if why.startswith("write timed out"):
+                # Part of the prompt may be in the pipe: not provably absent.
+                ok, reason = None, f"uncertain: session/prompt {why}"
+            elif why:
+                reason = f"session/prompt: {why}"
             else:
-                msg = _await(3, time.monotonic() + _settle)
-                if isinstance(msg, dict) and "error" in msg:
+                msg = _await(3, time.monotonic() + _admit, _is_admission)
+                if msg == "admitted" or (isinstance(msg, dict) and "error" not in msg):
+                    ok = True  # admitted, or a fast turn already answered
+                elif isinstance(msg, dict):
                     reason = f"session/prompt refused: {_err(msg)}"
-                # None (still running) or a result (a fast turn) both mean
-                # the turn was accepted; "eof" right after the write is a
-                # detach the turn survives, so it is not a failure either.
+                elif isinstance(msg, tuple):
+                    ok, reason = None, f"uncertain: protocol error after prompt: {msg[1]}"
+                elif msg == "eof":
+                    ok, reason = None, (f"uncertain: leader client exited "
+                                        f"(rc={proc.poll()}) before admitting the prompt")
+                else:
+                    ok, reason = None, (f"uncertain: no admission of the prompt "
+                                        f"within {_admit:.0f}s")
     finally:
-        try:
-            proc.stdin.close()
-        except (OSError, ValueError):
-            pass
-        try:
-            proc.terminate()
-            proc.wait(timeout=5)
-        except Exception:
+        if stuck:
+            # A writer is blocked in the full pipe and holds the stream lock:
+            # kill first so its write fails, then never touch stdin.
             try:
                 proc.kill()
             except Exception:
                 pass
-    return (False, reason) if reason else (True, "")
+            for t in stuck:
+                t.join(2)
+        else:
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+    return (True, "") if ok else (ok, reason)
 
 
 class GrokLeaderSink(MuseSink):

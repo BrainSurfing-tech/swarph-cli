@@ -38,6 +38,9 @@ for line in sys.stdin:
     if meth == "initialize":
         if mode == "exit_after_init":
             sys.exit(3)
+        if mode == "nonobject":
+            sys.stdout.write("[1, 2]\n"); sys.stdout.flush()
+            continue
         out({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
     elif meth == "session/load":
         if mode == "perm":
@@ -46,13 +49,37 @@ for line in sys.stdin:
         if mode == "load_error":
             out({"jsonrpc": "2.0", "id": mid,
                  "error": {"code": -32002, "message": "Session not found"}})
+        elif mode == "load_error_str":
+            out({"jsonrpc": "2.0", "id": mid, "error": "Session not found"})
         else:
             out({"jsonrpc": "2.0", "id": mid, "result": {}})
+        if mode == "noread":
+            time.sleep(30)  # stop reading stdin: the prompt write must block
     elif meth == "session/prompt":
+        sid = m["params"]["sessionId"]
+        text = m["params"]["prompt"][0]["text"]
         if mode == "prompt_error":
             out({"jsonrpc": "2.0", "id": mid,
                  "error": {"code": -32000, "message": "busy"}})
-        # ok: the turn "runs"; no response before the client detaches
+        elif mode == "exit_after_prompt":
+            sys.exit(23)  # wrote nothing back: no admission, no turn
+        elif mode == "silent":
+            pass  # alive, but never admits the prompt
+        elif mode == "foreign_only":
+            out({"jsonrpc": "2.0", "method": "_x.ai/queue/changed", "params": {
+                "sessionId": "other", "entries": [{"kind": "prompt", "text": text}]}})
+        elif mode == "echo":
+            out({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": sid, "update": {"sessionUpdate": "user_message_chunk",
+                "content": {"type": "text", "text": text[:50]}}}})
+        else:
+            # ok: a foreign session's frame first (must not count), then the
+            # leader queues OUR prompt; the turn runs on after the detach
+            out({"jsonrpc": "2.0", "method": "_x.ai/queue/changed", "params": {
+                "sessionId": "other", "entries": [{"kind": "prompt", "text": text}]}})
+            out({"jsonrpc": "2.0", "method": "_x.ai/queue/changed", "params": {
+                "sessionId": sid, "entries": [{"kind": "prompt", "text": text,
+                                                "position": 0}]}})
 '''
 
 
@@ -84,7 +111,7 @@ def cell(tmp_path, monkeypatch):
 
 
 def _send(c, text="DM body", **kw):
-    kw.setdefault("_settle", 0.3)
+    kw.setdefault("_admit", 1.0)
     return mesh._grok_leader_send(str(c.grok_home), text, _which=lambda n: c.fake,
                                   _start_ticks=c.ticks, **kw)
 
@@ -219,6 +246,56 @@ def test_agent_permission_request_is_cancelled_and_flow_continues(cell, monkeypa
     assert answer and answer[0]["result"] == {"outcome": {"outcome": "cancelled"}}
 
 
+# --- plan-review #9467: admission proof, bounded writes, frame validation --
+
+def test_f1_exit_after_prompt_is_uncertain_not_delivered(cell, monkeypatch):
+    monkeypatch.setenv("FAKE_GROK_MODE", "exit_after_prompt")
+    ok, why = _send(cell)
+    assert ok is None and why.startswith("uncertain:")
+    assert "exited" in why and "rc=23" in why
+
+
+def test_f1_no_admission_in_window_is_uncertain(cell, monkeypatch):
+    monkeypatch.setenv("FAKE_GROK_MODE", "silent")
+    t0 = time.monotonic()
+    ok, why = _send(cell, _admit=0.5)
+    assert ok is None and "no admission of the prompt" in why
+    assert time.monotonic() - t0 < 0.5 + 6
+
+
+def test_f1_foreign_session_frame_does_not_count_as_admission(cell, monkeypatch):
+    monkeypatch.setenv("FAKE_GROK_MODE", "foreign_only")
+    ok, why = _send(cell, _admit=0.5)
+    assert ok is None and "no admission of the prompt" in why
+
+
+def test_f1_user_message_echo_counts_as_admission(cell, monkeypatch):
+    monkeypatch.setenv("FAKE_GROK_MODE", "echo")
+    assert _send(cell, "x" * 120) == (True, "")
+
+
+def test_f2_blocked_prompt_write_is_bounded_and_uncertain(cell, monkeypatch):
+    monkeypatch.setenv("FAKE_GROK_MODE", "noread")
+    t0 = time.monotonic()
+    ok, why = _send(cell, "y" * 2_000_000, _timeout=1.5)
+    took = time.monotonic() - t0
+    assert ok is None and "write timed out" in why
+    assert took < 1.5 + 6  # deadline plus the kill-and-reap
+
+
+def test_f3_non_object_frame_is_a_named_protocol_error(cell, monkeypatch):
+    monkeypatch.setenv("FAKE_GROK_MODE", "nonobject")
+    ok, why = _send(cell)
+    assert ok is False and "initialize: protocol error: non-object frame list" in why
+
+
+def test_f3_non_object_error_member_is_named(cell, monkeypatch):
+    monkeypatch.setenv("FAKE_GROK_MODE", "load_error_str")
+    ok, why = _send(cell)
+    assert ok is False and "session/load sess-live refused" in why
+    assert "Session not found" in why
+
+
 # --- the sink -------------------------------------------------------------
 
 @pytest.fixture()
@@ -268,3 +345,20 @@ def test_muse_sink_still_uses_module_muse_send(monkeypatch, fake_state):
                         lambda s, t: calls.append(s) or (True, ""))
     assert mesh.MuseSink("sess-m").deliver(fake_state, [_dm(9)], 9) is True
     assert calls == ["sess-m"]
+
+
+def test_sink_uncertain_holds_owed_and_does_not_resend(monkeypatch, fake_state, capsys):
+    calls = []
+    monkeypatch.setattr(mesh, "_grok_leader_send",
+                        lambda home, text: calls.append(text) or (None, "uncertain: x"))
+    from swarph_cli.commands import watchdog
+    monkeypatch.setattr(watchdog, "_gateway_unread_count", lambda *a, **k: 3)
+    sink = mesh.GrokLeaderSink("/h/.grok")
+    assert sink.deliver(fake_state, [_dm(10)], 10) is None  # owed, not delivered
+    led = fake_state.ledger(sink.name)
+    assert led["wake_outstanding"] is True and led["last_delivered_id"] == 0
+    assert "grok-leader send UNCERTAIN: uncertain: x" in capsys.readouterr().out
+    assert sink.deferred_reason.startswith("grok-leader send uncertain")
+    # next poll, cell has not drained and the wake has not expired: no resend
+    assert sink.deliver(fake_state, [_dm(10)], 10) is None
+    assert len(calls) == 1
