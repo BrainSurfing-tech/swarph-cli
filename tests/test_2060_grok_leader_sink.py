@@ -96,6 +96,29 @@ for line in sys.stdin:
             out({"jsonrpc": "2.0", "id": mid, "error": [1]})
         elif mode == "result_null":
             out({"jsonrpc": "2.0", "id": mid, "result": None})
+        elif mode == "prompt_error_strcode":
+            out({"jsonrpc": "2.0", "id": mid, "error": {"code": "x", "message": "m"}})
+        elif mode == "deep":
+            sys.stdout.write("[" * 200000 + "]" * 200000 + "\n"); sys.stdout.flush()
+        elif mode == "running_only":
+            out({"jsonrpc": "2.0", "method": "_x.ai/queue/changed", "params": {
+                "sessionId": sid, "entries": [], "runningText": text}})
+        elif mode in ("helper", "helper_ignores_term"):
+            import subprocess
+            d = os.path.dirname(os.environ["FAKE_GROK_LOG"])
+            ready = os.path.join(d, "helper.ready")
+            h = subprocess.Popen(["sleep", "30"] if mode == "helper" else [
+                sys.executable, "-c", "import signal, sys, time; "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "open(sys.argv[1], 'w').write('1'); time.sleep(30)", ready])
+            open(os.path.join(d, "helper.pid"), "w").write(str(h.pid))
+            if mode != "helper":  # admit only once SIGTERM is really ignored
+                for _ in range(200):
+                    if os.path.exists(ready):
+                        break
+                    time.sleep(0.02)
+            out({"jsonrpc": "2.0", "method": "_x.ai/queue/changed", "params": {
+                "sessionId": sid, "entries": [{"kind": "prompt", "text": text}]}})
         else:
             # ok: a foreign session's frame first (must not count), then the
             # leader queues OUR prompt; the turn runs on after the detach
@@ -535,3 +558,143 @@ def test_sink_uncertain_holds_owed_and_does_not_resend(monkeypatch, fake_state, 
     # next poll, cell has not drained and the wake has not expired: no resend
     assert sink.deliver(fake_state, [_dm(10)], 10) is None
     assert len(calls) == 1
+
+
+# --- validate #9466: V1 (the bound), V2/V3 (named outcomes), test gaps ----
+
+import importlib.util as _ilu
+from pathlib import Path as _P
+
+_r1spec = _ilu.spec_from_file_location(
+    "card1452_rework1_for_2060", _P(__file__).with_name("test_1452_rework1_engine.py"))
+_r1 = _ilu.module_from_spec(_r1spec)
+_r1spec.loader.exec_module(_r1)
+
+
+def _uncertain_after(rig, monkeypatch, first_ok=True):
+    """Real engine + real MuseSink (GrokLeaderSink inherits its deliver);
+    the send records each attempt and returns UNCERTAIN after the first."""
+    calls = {"n": 0}
+
+    def send(_session, text):
+        rig.sends.append((rig.clock["now"], text))
+        calls["n"] += 1
+        if calls["n"] == 1 and first_ok:
+            return (True, "")
+        return (None, "uncertain: no admission of the prompt within 15s")
+    monkeypatch.setattr(mesh, "_muse_send", send)
+
+
+def test_v1_uncertain_caught_up_refresh_counts_toward_the_bound(monkeypatch, tmp_path):
+    rig = _r1._Rig(monkeypatch, tmp_path, "muse")
+    _uncertain_after(rig, monkeypatch)
+    rig.unread["n"] = 1
+    rig.arrive(1)
+    rig.poll(_r1.T0)                      # admitted; nothing owed after it
+    rig.drive(_r1.T0 + 30, _r1.T0 + 86400)  # 24h, the cell never reads
+    assert rig.send_times() == [0, 600, 1800, 4200], rig.send_times()
+    assert len(rig.alert_calls) == 1
+    assert int(round(rig.alert_calls[0][0] - _r1.T0)) == 7800
+
+
+def test_v1_owed_path_stops_after_three_uncertain_sends_of_one_body(monkeypatch, tmp_path):
+    rig = _r1._Rig(monkeypatch, tmp_path, "muse")
+    _uncertain_after(rig, monkeypatch, first_ok=False)
+    rig.unread["n"] = 1
+    rig.arrive(1)
+    rig.drive(_r1.T0, _r1.T0 + 86400)     # never admitted, never read
+    assert rig.send_times() == [0, 600, 1800], rig.send_times()
+    assert int(rig.led["last_delivered_id"]) == 0  # still owed, never advanced
+    # a new DM is a new body: it may be sent once
+    rig.arrive(2)
+    rig.poll(_r1.T0 + 86430)
+    assert len(rig.send_times()) == 4
+
+
+def test_v1_drain_after_uncertain_moves_the_cursor_with_no_resend(monkeypatch, tmp_path):
+    rig = _r1._Rig(monkeypatch, tmp_path, "muse")
+    _uncertain_after(rig, monkeypatch, first_ok=False)
+    rig.unread["n"] = 1
+    rig.arrive(1)
+    rig.poll(_r1.T0)
+    rig.unread["n"] = 0                   # the cell read it: the proof
+    rig.drive(_r1.T0 + 30, _r1.T0 + 7200)
+    assert rig.send_times() == [0]
+    assert int(rig.led["last_delivered_id"]) == 1
+
+
+def test_v2_missing_session_cwd_is_named(cell):
+    rows = json.loads((cell.grok_home / "active_sessions.json").read_text())
+    rows[0]["cwd"] = str(cell.home / "gone")
+    (cell.grok_home / "active_sessions.json").write_text(json.dumps(rows))
+    ok, why = _send(cell)
+    assert ok is False and "cwd" in why and "no longer exists" in why
+    assert not cell.log.exists()  # nothing launched
+
+
+def test_v3_unreadable_grok_home_is_named(cell, monkeypatch):
+    def boom(self):
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(mesh.Path, "exists", boom)
+    ok, why = _send(cell)
+    assert ok is False and "unreadable" in why
+
+
+def test_v3_any_exception_after_the_prompt_write_is_uncertain(cell, monkeypatch):
+    monkeypatch.setenv("FAKE_GROK_MODE", "deep")
+    ok, why = _send(cell)
+    assert ok is None and "RecursionError" in why and "after the prompt write" in why
+
+
+def test_gap_running_text_alone_admits(cell, monkeypatch):
+    monkeypatch.setenv("FAKE_GROK_MODE", "running_only")
+    assert _send(cell) == (True, "")
+
+
+def test_gap_cwd_is_passed_to_the_client(cell):
+    assert _send(cell) == (True, "")
+    start, _ = _requests(cell)
+    assert os.path.realpath(start["cwd"]) == os.path.realpath(cell.cwd)
+
+
+@pytest.mark.parametrize("mode", ["helper", "helper_ignores_term"])
+def test_gap_client_and_its_helper_are_reaped(cell, monkeypatch, mode):
+    import subprocess as sp
+    monkeypatch.setenv("FAKE_GROK_MODE", mode)
+    procs = []
+
+    def spy(*a, **k):
+        p = sp.Popen(*a, **k)
+        procs.append(p)
+        return p
+    assert mesh._grok_leader_send(str(cell.grok_home), "x", _which=lambda n: cell.fake,
+                                  _popen=spy, _start_ticks=cell.ticks, _admit=1.0) == (True, "")
+    assert procs and procs[0].returncode is not None  # the client was waited on
+    helper = int((cell.home.parent / "helper.pid").read_text())
+    for _ in range(50):
+        try:
+            os.kill(helper, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError(f"helper {helper} still running")
+
+
+def test_gap_post_prompt_error_with_non_int_code_is_uncertain(cell, monkeypatch):
+    monkeypatch.setenv("FAKE_GROK_MODE", "prompt_error_strcode")
+    ok, why = _send(cell)
+    assert ok is None and "malformed error member" in why
+
+
+def test_gap_expired_uncertain_refresh_marks_the_send_and_backs_off(monkeypatch, fake_state):
+    monkeypatch.setattr(mesh, "_grok_leader_send", lambda home, text: (None, "uncertain: x"))
+    from swarph_cli.commands import watchdog
+    monkeypatch.setattr(watchdog, "_gateway_unread_count", lambda *a, **k: 2)
+    sink = mesh.GrokLeaderSink("/h/.grok")
+    led = fake_state.ledger(sink.name)
+    led.update(wake_outstanding=True, last_wake_injected_at=1.0, wake_progress_at=1.0,
+               wake_last_unread=2, wake_backoff_k=0, last_delivered_id=5)  # caught up
+    assert sink.deliver(fake_state, [], 5) is None
+    assert sink.uncertain_send is True and sink.refresh_send is True
+    assert led["wake_backoff_k"] == 1  # the expiry backoff was taken

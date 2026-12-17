@@ -1819,6 +1819,10 @@ class Sink:
         # refresh must not reset the deferred-tick stall count or clear a
         # stall alert — no send may hide a cell that never drains.
         self.refresh_send = False
+        # Card #2060 (validate #9466 V1): True when a None outcome was an
+        # UNCERTAIN send (a prompt may have landed), not a deferral. The
+        # engine counts it toward the caught-up refresh bound like a send.
+        self.uncertain_send = False
 
     def deliver(self, state: "MonitorState", dms: list, up_to_id: int) -> Optional[bool]:
         """Push `dms` (may be a bounded/empty replay). Three outcomes:
@@ -2560,6 +2564,7 @@ class MuseSink(Sink):
         led = state.ledger(self.name)
         self.deferred_reason = None
         self.refresh_send = False
+        self.uncertain_send = False
         unread = None
         if led.get("wake_outstanding"):
             # Lazy: watchdog imports mesh module-level, so the reverse must
@@ -2571,6 +2576,7 @@ class MuseSink(Sink):
             swake = _standing_wake_verdict(led, unread)
             if swake == "drained":
                 led["wake_outstanding"] = False  # drained since — re-arm
+                led["uncertain_count"] = 0
                 if not dms and up_to_id <= int(led.get("last_delivered_id", 0)):
                     # Caught-up evaluation (item 2): the engine has already
                     # advanced the ledger on this drain (item 5) — no send.
@@ -2580,13 +2586,28 @@ class MuseSink(Sink):
                     print(f"[monitor] {self.name}: {up_to_id} observed but no body "
                           f"recoverable from inbox.log for the owed range", flush=True)
                     return False
+                n_unc = (int(led.get("uncertain_count", 0) or 0)
+                         if led.get("uncertain_for_id") == up_to_id else 0)
+                if dms and n_unc >= STANDING_WAKE_MAX_CAUGHTUP_REFRESHES:
+                    # Card #2060 (validate #9466 V1, owed path): the same owed
+                    # body went out this many times with no proof and no drain.
+                    # Each resend may queue one more copy in the TUI, so stop;
+                    # the deferred-tick stall alert carries the stall. A drain
+                    # or a new DM ends this hold.
+                    print(f"[monitor] {self.name}: {self.send_label} uncertain "
+                          f"{n_unc} times for id {up_to_id} — no further resend; "
+                          f"DM held owed", flush=True)
+                    self.deferred_reason = (f"{self.send_label} uncertain {n_unc} "
+                                            f"times for id {up_to_id}: no further resend")
+                    return None
                 # Item 5: with nothing newly owed the original body is gone
                 # from the owed range; the refresh names what is unread.
                 text = (self._prompt(dms) if dms
                         else _standing_refresh_prompt(unread, up_to_id))
                 ok, reason = self._send(text)
                 if ok is None:
-                    return self._hold_uncertain(led, reason, unread, expired=True)
+                    return self._hold_uncertain(led, reason, unread, expired=True,
+                                                owed_id=up_to_id if dms else None)
                 if ok:
                     limit = _standing_wake_limit(led)
                     led["wake_outstanding"] = True
@@ -2621,8 +2642,9 @@ class MuseSink(Sink):
         # `mesh._muse_send`, and a `from`-import here would silently bypass them.
         ok, reason = self._send(self._prompt(dms))
         if ok is None:
-            return self._hold_uncertain(led, reason, unread)
+            return self._hold_uncertain(led, reason, unread, owed_id=up_to_id)
         if ok:
+            led["uncertain_count"] = 0
             led["wake_outstanding"] = True
             led["last_wake_injected_at"] = time.time()
             _note_fresh_wake(led, unread)
@@ -2630,7 +2652,8 @@ class MuseSink(Sink):
         print(f"[monitor] {self.name}: {self.send_label} FAILED: {reason}", flush=True)
         return False
 
-    def _hold_uncertain(self, led: dict, reason: str, unread, *, expired=False):
+    def _hold_uncertain(self, led: dict, reason: str, unread, *, expired=False,
+                        owed_id=None):
         """A send that may have landed (card #2060, plan-review #9467 F1).
 
         Not delivered: the DM stays owed (None), so the cursor does not move.
@@ -2641,6 +2664,12 @@ class MuseSink(Sink):
         led["wake_outstanding"] = True
         led["last_wake_injected_at"] = time.time()
         _note_fresh_wake(led, unread, expired=expired)
+        self.uncertain_send = True  # a send attempt, not a deferral (V1)
+        self.refresh_send = expired
+        if owed_id is not None:  # count resends of the same owed body
+            n = (int(led.get("uncertain_count", 0) or 0)
+                 if led.get("uncertain_for_id") == owed_id else 0)
+            led["uncertain_for_id"], led["uncertain_count"] = owed_id, n + 1
         print(f"[monitor] {self.name}: {self.send_label} UNCERTAIN: {reason} "
               f"— DM held owed, no resend until the cell drains or the "
               f"standing wake expires", flush=True)
@@ -2744,7 +2773,11 @@ def _grok_leader_send(grok_home: str, text: str, *,
 
     home = Path(grok_home)
     sock = home / "leader.sock"
-    if not sock.exists():
+    try:
+        have_sock = sock.exists()
+    except OSError as exc:  # validate #9466 V3: an unreadable grok home
+        return (False, f"grok home {home} unreadable: {exc}")
+    if not have_sock:
         return (False, f"leader socket {sock} missing: the cell's grok TUI is "
                        "not in leader mode (needs [cli] use_leader = true and "
                        "no --sandbox profile, which turns leader mode off)")
@@ -2754,17 +2787,19 @@ def _grok_leader_send(grok_home: str, text: str, *,
     prog = _which("grok")
     if not prog:
         return (False, "grok binary not found on PATH")
+    if cwd and not os.path.isdir(cwd):  # validate #9466 V2: name it, not "binary"
+        return (False, f"the live session's cwd {cwd} no longer exists")
     # An attempt-unique tail makes the whole prompt text a correlation key, so
     # neither another prompt nor an earlier attempt of this one can admit it.
     text = f"{text}\n\n[swarph delivery {os.urandom(8).hex()}]"
     argv = [prog, "agent", "--leader", "--leader-socket", str(sock), "stdio"]
     env = dict(os.environ, HOME=str(home.parent))
     try:
+        # Own process group: cleanup reaches any helper the client starts,
+        # which would otherwise hold stdout (and a pump thread) open.
         proc = _popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                       stderr=subprocess.DEVNULL, text=True, bufsize=1, env=env,
-                      cwd=cwd or None)
-    except FileNotFoundError:
-        return (False, "grok binary not found on PATH")
+                      cwd=cwd or None, start_new_session=True)
     except OSError as exc:
         return (False, f"grok agent stdio failed to launch: {exc}")
 
@@ -2900,7 +2935,7 @@ def _grok_leader_send(grok_home: str, text: str, *,
                 return text in "".join(echoed)
         return False
 
-    ok, reason = False, ""
+    ok, reason, started = False, "", False
     try:
         reason = (_call(1, "initialize", {
                       "protocolVersion": 1,
@@ -2911,6 +2946,7 @@ def _grok_leader_send(grok_home: str, text: str, *,
                                                "mcpServers": []},
                            f"session/load {sid}"))
         if not reason:
+            started = True
             why = _write({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
                           "params": {"sessionId": sid, "prompt": [
                               {"type": "text", "text": text}]}})
@@ -2939,12 +2975,29 @@ def _grok_leader_send(grok_home: str, text: str, *,
                 else:
                     ok, reason = None, (f"uncertain: no admission of the prompt "
                                         f"within {_admit:.0f}s")
+    except Exception as exc:  # validate #9466 V3: every exception is an outcome
+        what = f"{type(exc).__name__}: {str(exc)[:120]}"
+        if started:
+            ok, reason = None, f"uncertain: {what} after the prompt write started"
+        else:
+            ok, reason = False, f"before the prompt: {what}"
     finally:
+        import signal as _signal
+
+        def _signal_group(sig):
+            # The client leads its own group (start_new_session): signal the
+            # group so helpers go too; a test double without a pid gets the
+            # plain call.
+            try:
+                os.killpg(proc.pid, sig)
+            except (AttributeError, TypeError, ProcessLookupError, PermissionError):
+                (proc.kill if sig == _signal.SIGKILL else proc.terminate)()
+
         if stuck:
             # A writer is blocked in the full pipe and holds the stream lock:
             # kill first so its write fails, then never touch stdin.
             try:
-                proc.kill()
+                _signal_group(_signal.SIGKILL)
             except Exception:
                 pass
             for t in stuck:
@@ -2955,17 +3008,22 @@ def _grok_leader_send(grok_home: str, text: str, *,
             except (OSError, ValueError):
                 pass
             try:
-                proc.terminate()
+                _signal_group(_signal.SIGTERM)
             except Exception:
                 pass
         try:
             proc.wait(timeout=5)
         except Exception:
             try:
-                proc.kill()
+                _signal_group(_signal.SIGKILL)
                 proc.wait(timeout=5)
             except Exception:
                 pass
+        try:
+            # Stragglers in the group (a helper that ignored SIGTERM) go too.
+            os.killpg(proc.pid, _signal.SIGKILL)
+        except Exception:
+            pass
     return (True, "") if ok else (ok, reason)
 
 
@@ -5445,6 +5503,20 @@ def _monitor_deliver(state: MonitorState) -> None:
                         changed = True
                     continue
                 outcome = sink.deliver(state, [], observed)
+                if outcome is None and getattr(sink, "uncertain_send", False):
+                    # Card #2060 (validate #9466 V1): an UNCERTAIN refresh was a
+                    # send attempt (a prompt may have landed), not a deferral.
+                    # Count it like a sent one so the bound and the single
+                    # stall alert still come; the sink already restarted the
+                    # clock and set the flag.
+                    led["standing_refresh_count"] = refresh_count + 1
+                    led["standing_refresh_for_id"] = delivered
+                    print(f"{state.log_prefix} standing wake refresh for {sink.name} "
+                          f"UNCERTAIN (refresh {refresh_count + 1}/"
+                          f"{STANDING_WAKE_MAX_CAUGHTUP_REFRESHES} for id {delivered})",
+                          flush=True)
+                    changed = True
+                    continue
                 if outcome is None:
                     # Card #1452 rework 2 (note 89818 item 1): plain tmux
                     # clears wake_outstanding when a turn is running (#620)
