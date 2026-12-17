@@ -2726,28 +2726,55 @@ def _proc_socket_inodes(pids) -> set:
     return inodes
 
 
+def _is_grok_leader(pid) -> bool:
+    """True when /proc/<pid>/cmdline is exactly `<grok…> agent leader …`."""
+    try:
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+    except OSError:
+        return False
+    return (len(argv) >= 3 and os.path.basename(argv[0]).startswith(b"grok")
+            and argv[1:3] == [b"agent", b"leader"])
+
+
 def _sock_servers(sock: str, inodes: set, *, _which=shutil.which, _run=subprocess.run):
-    """(server_pids, any_connection, why) for accepted connections on the
-    unix path `sock` whose PEER is one of `inodes`. ss -xpn lists the server
-    side of each accepted connection with the path, then its local inode,
-    the peer address, the PEER INODE and the owning process."""
+    """(leader_pids, any_connection, why) for accepted connections on the
+    unix path `sock` whose PEER is one of `inodes`.
+
+    ss -xpn lists the server side of each accepted connection with the
+    path, its local inode, the peer address, the PEER INODE and every
+    process holding that socket. A child that inherited the descriptor is
+    a second owner of the SAME socket (validate #9482 F2), so only owners
+    that are `grok agent leader` count; a matched socket with no such owner
+    is named. The path matches as given or fully resolved (F4: ss shows it
+    as it was bound). An ss error is named (F3).
+    """
     prog = _which("ss")
     if not prog:
         return (set(), False, "ss not found: cannot tell which leader a "
                               "connection reaches, so no send")
     try:
-        out = _run([prog, "-xpn"], capture_output=True, text=True, timeout=5).stdout
+        res = _run([prog, "-xpn"], capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError) as exc:
         return (set(), False, f"ss failed: {exc}")
-    any_conn, servers = False, set()
-    for line in (out or "").splitlines():
-        if f" {sock} " not in line:
+    if getattr(res, "returncode", 0) not in (0, None):
+        return (set(), False, f"ss failed (rc={res.returncode}): "
+                              f"{(getattr(res, 'stderr', '') or '').strip()[:120]}")
+    paths = {sock, os.path.realpath(sock)}
+    any_conn, leaders = False, set()
+    for line in (res.stdout or "").splitlines():
+        path = next((x for x in paths if f" {x} " in line), None)
+        if path is None:
             continue
         any_conn = True
-        rest = line.split(f" {sock} ", 1)[1].split()
+        rest = line.split(f" {path} ", 1)[1].split()
         if len(rest) >= 3 and rest[2] in inodes:
-            servers.update(int(m) for m in re.findall(r"pid=(\d+)", " ".join(rest[3:])))
-    return (servers, any_conn, "")
+            owners = [int(m) for m in re.findall(r"pid=(\d+)", " ".join(rest[3:]))]
+            mine = [o for o in owners if _is_grok_leader(o)]
+            if not mine:
+                return (set(), True, f"pid(s) {owners} serving {sock} are not "
+                                     "`grok agent leader`")
+            leaders.update(mine)
+    return (leaders, any_conn, "")
 
 
 def _grok_tui_leader(grok_home, tui_pid, *, _which=shutil.which,
@@ -2783,14 +2810,7 @@ def _grok_tui_leader(grok_home, tui_pid, *, _which=shutil.which,
     if len(servers) != 1:
         return (None, f"the TUI's connection on {sock} is served by {sorted(servers)}: "
                       "refusing to guess which is its leader")
-    (pid,) = servers
-    try:
-        argv = Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0").split(b"\0")
-    except OSError as exc:
-        return (None, f"leader pid {pid} unreadable: {exc}")
-    if not (len(argv) >= 3 and os.path.basename(argv[0]).startswith(b"grok")
-            and argv[1:3] == [b"agent", b"leader"]):
-        return (None, f"pid {pid} serving {sock} is not `grok agent leader`")
+    (pid,) = servers  # already checked to be `grok agent leader`
     ticks = _start_ticks(pid)
     if ticks is None:
         return (None, f"leader pid {pid} exited during the check")

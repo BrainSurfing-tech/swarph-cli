@@ -721,6 +721,11 @@ end = time.time() + 20
 while time.time() < end:
     try:
         conns.append(s.accept()[0])
+        if os.environ.get("INHERIT") == "1" and len(conns) == 1:
+            import subprocess  # a child that inherits the TUI's connection
+            subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"],
+                             pass_fds=(conns[0].fileno(),))
+            open(os.environ["READY"] + ".child", "w").write("1")
     except socket.timeout:
         pass
 """
@@ -760,7 +765,7 @@ def topo(tmp_path):
     home = Path(tempfile.mkdtemp(prefix="g2060-", dir="/tmp"))
     procs = []
 
-    def leader(grok_named=True, verb="agent"):
+    def leader(grok_named=True, verb="agent", inherit=False):
         d = tmp_path / ("ld" + str(len(procs)))
         d.mkdir()
         (d / verb).write_text(_LEADER_CODE)  # python runs ./<verb>, argv stays as given
@@ -768,8 +773,10 @@ def topo(tmp_path):
         exe.symlink_to(sys.executable)
         ready = d / "ready"
         p = sp.Popen([str(exe), verb, "leader"], cwd=d,
-                     env=dict(os.environ, SOCK=str(home / "leader.sock"), READY=str(ready)))
+                     env=dict(os.environ, SOCK=str(home / "leader.sock"), READY=str(ready),
+                              INHERIT="1" if inherit else "0"))
         procs.append(p)
+        p.ready = ready
         _wait(ready)
         return p
 
@@ -836,7 +843,7 @@ def test_9483_a_non_grok_server_is_refused_even_if_argv_says_leader(topo):
     leader(grok_named=False)   # cmdline: other-fake agent leader
     t = tui()
     ident, why = mesh._grok_tui_leader(home, t.pid)
-    assert ident is None and "is not `grok agent leader`" in why
+    assert ident is None and "not `grok agent leader`" in why
 
 
 @_needs_ss
@@ -845,7 +852,7 @@ def test_9483_grok_binary_without_the_agent_leader_argv_is_refused(topo):
     leader(verb="serve")       # cmdline: grok-fake serve leader
     t = tui()
     ident, why = mesh._grok_tui_leader(home, t.pid)
-    assert ident is None and "is not `grok agent leader`" in why
+    assert ident is None and "not `grok agent leader`" in why
 
 
 @_needs_ss
@@ -1011,3 +1018,36 @@ def test_security_a_process_name_that_is_not_utf8_does_not_break_the_checks(topo
     finally:
         proc.kill()
         proc.wait()
+
+
+
+# --- validate #9482 follow-ups F2-F4 ----------------------------------------
+
+@_needs_ss
+def test_f2_a_child_that_inherits_the_leaders_socket_does_not_block(topo):
+    home, leader, tui = topo
+    ld = leader(inherit=True)
+    t = tui()
+    _wait(str(ld.ready) + ".child")
+    time.sleep(0.3)
+    ident, why = mesh._grok_tui_leader(home, t.pid)
+    assert why == "" and ident[0] == ld.pid   # the grok leader, not the child
+
+
+def test_f3_an_ss_error_is_named(tmp_path):
+    class R:
+        returncode, stdout, stderr = 1, "", "Cannot open netlink socket"
+    ident, why = mesh._grok_tui_leader(tmp_path, os.getpid(), _which=lambda n: "/bin/ss",
+                                       _run=lambda *a, **k: R())
+    assert ident is None and "ss failed (rc=1)" in why and "netlink" in why
+
+
+@_needs_ss
+def test_f4_a_grok_home_reached_through_a_symlink_still_matches(topo, tmp_path):
+    home, leader, tui = topo
+    ld = leader()
+    t = tui()
+    link = tmp_path / "linked-home"
+    link.symlink_to(home)
+    ident, why = mesh._grok_tui_leader(link, t.pid)
+    assert why == "" and ident[0] == ld.pid
