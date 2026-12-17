@@ -2654,8 +2654,10 @@ class MuseSink(Sink):
 
 _GROK_LEADER_SEND_TIMEOUT_S = 60.0
 #: After writing session/prompt, wait up to this long for the leader to
-#: ADMIT it: a `_x.ai/queue/changed` frame listing the prompt text, a
-#: `user_message_chunk` echo of it, or the prompt's own result. The turn
+#: ADMIT it: a same-session `_x.ai/queue/changed` frame listing the WHOLE
+#: prompt text (which ends in an attempt-unique nonce), same-session
+#: `user_message_chunk` echoes that together contain it, or a well-formed
+#: result object for our own request id. The turn
 #: itself survives the detach (card #2060, post 126197), so the sink never
 #: waits for the turn. No admission in the window is UNCERTAIN, not success
 #: (plan-review #9467 F1).
@@ -2752,6 +2754,9 @@ def _grok_leader_send(grok_home: str, text: str, *,
     prog = _which("grok")
     if not prog:
         return (False, "grok binary not found on PATH")
+    # An attempt-unique tail makes the whole prompt text a correlation key, so
+    # neither another prompt nor an earlier attempt of this one can admit it.
+    text = f"{text}\n\n[swarph delivery {os.urandom(8).hex()}]"
     argv = [prog, "agent", "--leader", "--leader-socket", str(sock), "stdio"]
     env = dict(os.environ, HOME=str(home.parent))
     try:
@@ -2832,14 +2837,28 @@ def _grok_leader_send(grok_home: str, text: str, *,
                 if admitted is not None and admitted(msg):
                     return "admitted"
                 continue
-            if msg.get("id") == req_id:
-                return msg
+            rid = msg.get("id")
+            if type(rid) is int and rid == req_id:  # bool is not an id
+                bad = _bad_response(msg)
+                return ("bad", bad) if bad else msg
+
+    def _bad_response(msg) -> str:
+        """"" for a well-formed JSON-RPC 2.0 response, else why not
+        (plan-review #9476 F3: check version and shape before classifying)."""
+        if msg.get("jsonrpc") != "2.0":
+            return f"response id={msg.get('id')} without jsonrpc 2.0"
+        if ("result" in msg) == ("error" in msg):
+            return f"response id={msg.get('id')} has neither or both result and error"
+        if "error" in msg:
+            e = msg["error"]
+            if not (isinstance(e, dict) and type(e.get("code")) is int
+                    and isinstance(e.get("message"), str)):
+                return f"response id={msg.get('id')} has a malformed error member"
+        return ""
 
     def _err(msg) -> str:
-        e = msg.get("error")
-        if isinstance(e, dict):
-            return f"{e.get('code', '?')} {str(e.get('message', ''))[:160]}"
-        return f"? {str(e)[:160]}"
+        e = msg["error"]  # shape checked by _bad_response
+        return f"{e['code']} {e['message'][:160]}"
 
     def _call(req_id, method, params, what):
         why = _write({"jsonrpc": "2.0", "id": req_id, "method": method,
@@ -2857,7 +2876,12 @@ def _grok_leader_send(grok_home: str, text: str, *,
             return f"{what} refused: {_err(msg)}"
         return ""
 
+    echoed = []  # same-session user_message_chunk texts seen after the write
+
     def _is_admission(msg) -> bool:
+        # Correlation is on the WHOLE attempt-unique text (it ends in this
+        # attempt's nonce), never a prefix: MuseSink prompts share a generic
+        # header, and a resend repeats the body (plan-review #9476 F1).
         p = msg.get("params")
         if not isinstance(p, dict) or p.get("sessionId") != sid:
             return False
@@ -2871,8 +2895,9 @@ def _grok_leader_send(grok_home: str, text: str, *,
                 and u.get("sessionUpdate") == "user_message_chunk":
             c = u.get("content")
             t = c.get("text") if isinstance(c, dict) else None
-            return (isinstance(t, str) and len(t) >= min(len(text), 40)
-                    and text.startswith(t))
+            if isinstance(t, str):
+                echoed.append(t)
+                return text in "".join(echoed)
         return False
 
     ok, reason = False, ""
@@ -2896,10 +2921,15 @@ def _grok_leader_send(grok_home: str, text: str, *,
                 reason = f"session/prompt: {why}"
             else:
                 msg = _await(3, time.monotonic() + _admit, _is_admission)
-                if msg == "admitted" or (isinstance(msg, dict) and "error" not in msg):
-                    ok = True  # admitted, or a fast turn already answered
-                elif isinstance(msg, dict):
+                if msg == "admitted":
+                    ok = True
+                elif isinstance(msg, dict) and "error" in msg:
                     reason = f"session/prompt refused: {_err(msg)}"
+                elif isinstance(msg, dict) and isinstance(msg["result"], dict):
+                    ok = True  # a fast turn already answered OUR request id
+                elif isinstance(msg, dict):
+                    ok, reason = None, ("uncertain: session/prompt result is "
+                                        f"{type(msg['result']).__name__}, not an object")
                 elif isinstance(msg, tuple):
                     ok, reason = None, f"uncertain: protocol error after prompt: {msg[1]}"
                 elif msg == "eof":

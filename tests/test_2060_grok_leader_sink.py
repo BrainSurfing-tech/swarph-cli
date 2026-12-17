@@ -10,6 +10,7 @@ Run: venv/bin/python -m pytest tests/test_2060_grok_leader_sink.py -v
 """
 import json
 import os
+import re
 import stat
 import sys
 import time
@@ -41,6 +42,12 @@ for line in sys.stdin:
         if mode == "nonobject":
             sys.stdout.write("[1, 2]\n"); sys.stdout.flush()
             continue
+        if mode == "bool_id":
+            out({"jsonrpc": "2.0", "id": True, "result": {}})  # True == 1 in Python
+            continue
+        if mode == "no_jsonrpc":
+            out({"id": mid, "result": {}})
+            continue
         out({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
     elif meth == "session/load":
         if mode == "perm":
@@ -69,9 +76,26 @@ for line in sys.stdin:
             out({"jsonrpc": "2.0", "method": "_x.ai/queue/changed", "params": {
                 "sessionId": "other", "entries": [{"kind": "prompt", "text": text}]}})
         elif mode == "echo":
+            half = len(text) // 2  # the whole text, in two chunks
+            for part in (text[:half], text[half:]):
+                out({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": sid, "update": {"sessionUpdate": "user_message_chunk",
+                    "content": {"type": "text", "text": part}}}})
+        elif mode == "chunk_env":
             out({"jsonrpc": "2.0", "method": "session/update", "params": {
                 "sessionId": sid, "update": {"sessionUpdate": "user_message_chunk",
-                "content": {"type": "text", "text": text[:50]}}}})
+                "content": {"type": "text", "text": os.environ["FAKE_GROK_CHUNK"]}}}})
+            sys.exit(0)
+        elif mode == "queue_env":
+            out({"jsonrpc": "2.0", "method": "_x.ai/queue/changed", "params": {
+                "sessionId": sid, "entries": [{"kind": "prompt", "position": 0,
+                "text": os.environ["FAKE_GROK_QTEXT"]}]}})
+        elif mode == "bare_response":
+            out({"jsonrpc": "2.0", "id": mid})
+        elif mode == "prompt_error_array":
+            out({"jsonrpc": "2.0", "id": mid, "error": [1]})
+        elif mode == "result_null":
+            out({"jsonrpc": "2.0", "id": mid, "result": None})
         else:
             # ok: a foreign session's frame first (must not count), then the
             # leader queues OUR prompt; the turn runs on after the detach
@@ -184,7 +208,9 @@ def test_success_runs_initialize_load_prompt_and_detaches(cell):
                                            "session/prompt"]
     assert reqs[1]["params"] == {"sessionId": "sess-live", "cwd": cell.cwd,
                                  "mcpServers": []}
-    assert reqs[2]["params"]["prompt"] == [{"type": "text", "text": "full DM body"}]
+    (block,) = reqs[2]["params"]["prompt"]
+    assert block["type"] == "text" and block["text"].startswith("full DM body\n\n")
+    assert re.fullmatch(r"full DM body\n\n\[swarph delivery [0-9a-f]{16}\]", block["text"])
     assert start["argv"] == ["agent", "--leader", "--leader-socket",
                              str(cell.grok_home / "leader.sock"), "stdio"]
     assert start["home"] == str(cell.home)  # the cell's home, not the monitor's
@@ -292,8 +318,73 @@ def test_f3_non_object_frame_is_a_named_protocol_error(cell, monkeypatch):
 def test_f3_non_object_error_member_is_named(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "load_error_str")
     ok, why = _send(cell)
-    assert ok is False and "session/load sess-live refused" in why
-    assert "Session not found" in why
+    # before the prompt nothing was injected: a named failure, safe to retry
+    assert ok is False and "session/load sess-live: protocol error" in why
+    assert "malformed error member" in why
+
+
+# --- plan-review #9476: attempt-unique correlation, response shape ---------
+
+def _two_muse_prompts():
+    a = mesh.MuseSink("s")._prompt([_dm(101, "first body")])
+    b = mesh.MuseSink("s")._prompt([_dm(102, "a different second body")])
+    assert a != b and a[:45] == b[:45]  # the shared generic header
+    return a, b
+
+
+def test_f1r2_other_prompts_header_chunk_is_not_admission(cell, monkeypatch):
+    a, b = _two_muse_prompts()
+    monkeypatch.setenv("FAKE_GROK_MODE", "chunk_env")
+    monkeypatch.setenv("FAKE_GROK_CHUNK", b[:45])
+    ok, why = _send(cell, a)
+    assert ok is None and why.startswith("uncertain:")
+
+
+def test_f1r2_stale_queue_entry_of_an_earlier_attempt_is_not_admission(cell, monkeypatch):
+    a, _ = _two_muse_prompts()
+    monkeypatch.setenv("FAKE_GROK_MODE", "queue_env")
+    monkeypatch.setenv("FAKE_GROK_QTEXT", a + "\n\n[swarph delivery 0000000000000000]")
+    ok, why = _send(cell, a, _admit=0.5)
+    assert ok is None and "no admission of the prompt" in why
+
+
+def test_f1r2_each_attempt_gets_its_own_nonce(cell):
+    assert _send(cell, "same body") == (True, "")
+    assert _send(cell, "same body") == (True, "")
+    prompts = [r["params"]["prompt"][0]["text"]
+               for r in (json.loads(l) for l in cell.log.read_text().splitlines())
+               if r.get("method") == "session/prompt"]
+    assert len(prompts) == 2 and prompts[0] != prompts[1]
+
+
+def test_f3r2_matching_id_with_neither_result_nor_error_is_uncertain(cell, monkeypatch):
+    monkeypatch.setenv("FAKE_GROK_MODE", "bare_response")
+    ok, why = _send(cell)
+    assert ok is None and "neither or both result and error" in why
+
+
+def test_f3r2_malformed_error_after_prompt_is_uncertain_not_refusal(cell, monkeypatch):
+    monkeypatch.setenv("FAKE_GROK_MODE", "prompt_error_array")
+    ok, why = _send(cell)
+    assert ok is None and "malformed error member" in why
+
+
+def test_f3r2_non_object_prompt_result_is_uncertain(cell, monkeypatch):
+    monkeypatch.setenv("FAKE_GROK_MODE", "result_null")
+    ok, why = _send(cell)
+    assert ok is None and "not an object" in why
+
+
+def test_f3r2_bool_id_does_not_match_request_one(cell, monkeypatch):
+    monkeypatch.setenv("FAKE_GROK_MODE", "bool_id")
+    ok, why = _send(cell, _timeout=1.0)
+    assert ok is False and "initialize timed out" in why
+
+
+def test_f3r2_response_without_jsonrpc_version_is_named(cell, monkeypatch):
+    monkeypatch.setenv("FAKE_GROK_MODE", "no_jsonrpc")
+    ok, why = _send(cell)
+    assert ok is False and "initialize: protocol error" in why and "jsonrpc 2.0" in why
 
 
 # --- the sink -------------------------------------------------------------
