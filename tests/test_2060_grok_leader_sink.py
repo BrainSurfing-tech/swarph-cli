@@ -987,3 +987,27 @@ def test_9486_a_connection_held_by_a_child_in_the_clients_group_counts(topo, tmp
     finally:
         os.killpg(parent.pid, 9)
         parent.wait()
+
+
+
+@_needs_ss
+def test_security_a_process_name_that_is_not_utf8_does_not_break_the_checks(topo, tmp_path):
+    # Any local user can name a process with bytes that are not UTF-8; the
+    # group scan and the start-tick parse must not fail on it.
+    import subprocess as sp
+    home, leader, tui = topo
+    leader()
+    t = tui()
+    ident, _ = mesh._grok_tui_leader(home, t.pid)
+    evil = os.path.join(os.fsencode(str(tmp_path)), b"\xff\xfe(evil) x")
+    os.symlink(b"/bin/sleep", evil)
+    proc = sp.Popen([evil, "20"])
+    try:
+        time.sleep(0.2)
+        assert b"\xff" in Path(f"/proc/{proc.pid}/stat").read_bytes()
+        assert isinstance(mesh._proc_start_ticks(proc.pid), int)
+        client = tui()
+        assert mesh._grok_client_bound(home, client.pid, ident) == (True, "")
+    finally:
+        proc.kill()
+        proc.wait()

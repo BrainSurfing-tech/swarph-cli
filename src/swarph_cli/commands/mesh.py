@@ -2696,11 +2696,12 @@ _GROK_LEADER_ADMIT_S = 15.0
 def _proc_start_ticks(pid: int) -> "int | None":
     """Field 22 of /proc/<pid>/stat (start time in clock ticks), or None."""
     try:
-        raw = Path(f"/proc/{int(pid)}/stat").read_text()
+        raw = Path(f"/proc/{int(pid)}/stat").read_bytes()
     except (OSError, ValueError):
         return None
-    # comm (field 2) may hold spaces or parens; fields resume after the last ')'.
-    rest = raw.rsplit(")", 1)[-1].split()
+    # comm (field 2) is raw bytes any process can set (spaces, parens, invalid
+    # UTF-8); parse bytes, and fields resume after the last ')'.
+    rest = raw.rsplit(b")", 1)[-1].split()
     try:
         return int(rest[19])  # rest[0] is field 3, so field 22 is rest[19]
     except (IndexError, ValueError):
@@ -2814,11 +2815,12 @@ def _grok_client_bound(grok_home, client_pid, leader, *, _which=shutil.which,
         for d in os.listdir("/proc"):
             if d.isdigit() and int(d) != client_pid:
                 try:
-                    rest = Path(f"/proc/{d}/stat").read_text().rsplit(")", 1)[1].split()
+                    # getpgid, not a /proc/<pid>/stat text parse: another
+                    # user's process name can hold bytes that are not UTF-8.
+                    if os.getpgid(int(d)) == client_pid:
+                        group.append(int(d))
                 except OSError:
                     continue
-                if len(rest) > 2 and rest[2] == str(client_pid):  # field 5: pgrp
-                    group.append(int(d))
     except OSError:
         pass
     servers, _any, why = _sock_servers(sock, _proc_socket_inodes(group),
