@@ -150,6 +150,7 @@ def cell(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "ok")
     # The TUI-owned-leader check reads /proc; its own tests are below.
     monkeypatch.setattr(mesh, "_grok_tui_leader", lambda home, pid: ((777001, 5), ""))
+    monkeypatch.setattr(mesh, "_grok_client_bound", lambda home, pid, leader: (True, ""))
 
     class Cell:
         pass
@@ -903,3 +904,86 @@ def test_9466_uncertain_send_flag_is_reset_at_the_next_deliver(monkeypatch, fake
     assert sink.deliver(fake_state, [_dm(12)], 12) is None and sink.uncertain_send is True
     assert sink.deliver(fake_state, [_dm(12)], 12) is None  # held: no send this poll
     assert sink.uncertain_send is False
+
+
+
+# --- plan-review #9486: the client's OWN connection must reach the leader --
+
+@_needs_ss
+def test_9486_client_reaching_the_tuis_leader_is_bound(topo):
+    home, leader, tui = topo
+    a = leader()
+    t = tui()
+    ident, _ = mesh._grok_tui_leader(home, t.pid)
+    client = tui()  # the injected client connects to the same path
+    assert mesh._grok_client_bound(home, client.pid, ident) == (True, "")
+
+
+@_needs_ss
+def test_9486_rebound_path_sends_the_client_to_another_leader_refused(topo):
+    home, leader, tui = topo
+    a = leader()
+    t = tui()                          # the TUI stays linked to A
+    ident, _ = mesh._grok_tui_leader(home, t.pid)
+    assert ident[0] == a.pid
+    (home / "leader.sock").unlink()    # the pathname is rebound to B
+    b = leader()
+    client = tui()                     # a new client lands on B
+    assert mesh._grok_tui_leader(home, t.pid)[0] == ident  # the TUI still sees A
+    ok, why = mesh._grok_client_bound(home, client.pid, ident)
+    assert ok is False and f"reaches [{b.pid}]" in why
+
+
+@_needs_ss
+def test_9486_client_without_a_connection_is_refused(topo):
+    home, leader, tui = topo
+    a = leader()
+    t = tui()
+    ident, _ = mesh._grok_tui_leader(home, t.pid)
+    lone = tui(connect=False)
+    ok, why = mesh._grok_client_bound(home, lone.pid, ident)
+    assert ok is False and "holds no connection" in why
+
+
+def test_9486_send_stops_before_load_when_the_client_is_not_bound(cell, monkeypatch):
+    seen = []
+    monkeypatch.setattr(mesh, "_grok_client_bound",
+                        lambda home, pid, leader: seen.append(leader) or (False, "reaches [9]"))
+    ok, why = _send(cell)
+    assert ok is False and why == "before session/load: reaches [9]"
+    assert seen == [(777001, 5)]       # bound against the TUI's verified leader
+    assert [r["method"] for r in _requests(cell)[1]] == ["initialize"]  # no load, no prompt
+
+
+@_needs_ss
+def test_9486_a_recycled_leader_identity_is_refused(topo):
+    home, leader, tui = topo
+    leader()
+    t = tui()
+    pid, ticks = mesh._grok_tui_leader(home, t.pid)[0]
+    client = tui()
+    ok, why = mesh._grok_client_bound(home, client.pid, (pid, ticks + 1))
+    assert ok is False and "not the TUI's leader" in why
+
+
+@_needs_ss
+def test_9486_a_connection_held_by_a_child_in_the_clients_group_counts(topo, tmp_path):
+    import subprocess as sp
+    home, leader, tui = topo
+    leader()
+    t = tui()
+    ident, _ = mesh._grok_tui_leader(home, t.pid)
+    ready = tmp_path / "grp.ready"
+    code = ("import os, subprocess, sys, time; "
+            "subprocess.Popen([sys.executable, '-c', " + repr(_TUI_CODE) + "], "
+            "env=dict(os.environ)); time.sleep(20)")
+    parent = sp.Popen([sys.executable, "-c", code], start_new_session=True,
+                      env=dict(os.environ, SOCK=str(home / "leader.sock"),
+                               READY=str(ready), CONNECT="1"))
+    try:
+        _wait(str(ready))
+        time.sleep(0.3)
+        assert mesh._grok_client_bound(home, parent.pid, ident) == (True, "")
+    finally:
+        os.killpg(parent.pid, 9)
+        parent.wait()

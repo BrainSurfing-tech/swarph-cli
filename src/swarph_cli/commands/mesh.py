@@ -2707,6 +2707,48 @@ def _proc_start_ticks(pid: int) -> "int | None":
         return None
 
 
+def _proc_socket_inodes(pids) -> set:
+    """The socket inodes held by `pids` (from /proc/<pid>/fd), as strings."""
+    inodes = set()
+    for pid in pids:
+        try:
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                link = os.readlink(f"/proc/{pid}/fd/{fd}")
+            except OSError:
+                continue
+            if link.startswith("socket:[") and link.endswith("]"):
+                inodes.add(link[8:-1])
+    return inodes
+
+
+def _sock_servers(sock: str, inodes: set, *, _which=shutil.which, _run=subprocess.run):
+    """(server_pids, any_connection, why) for accepted connections on the
+    unix path `sock` whose PEER is one of `inodes`. ss -xpn lists the server
+    side of each accepted connection with the path, then its local inode,
+    the peer address, the PEER INODE and the owning process."""
+    prog = _which("ss")
+    if not prog:
+        return (set(), False, "ss not found: cannot tell which leader a "
+                              "connection reaches, so no send")
+    try:
+        out = _run([prog, "-xpn"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        return (set(), False, f"ss failed: {exc}")
+    any_conn, servers = False, set()
+    for line in (out or "").splitlines():
+        if f" {sock} " not in line:
+            continue
+        any_conn = True
+        rest = line.split(f" {sock} ", 1)[1].split()
+        if len(rest) >= 3 and rest[2] in inodes:
+            servers.update(int(m) for m in re.findall(r"pid=(\d+)", " ".join(rest[3:])))
+    return (servers, any_conn, "")
+
+
 def _grok_tui_leader(grok_home, tui_pid, *, _which=shutil.which,
                      _run=subprocess.run, _start_ticks=None) -> tuple:
     """((leader_pid, start_ticks), "") for the grok leader that serves the
@@ -2719,42 +2761,18 @@ def _grok_tui_leader(grok_home, tui_pid, *, _which=shutil.which,
     - V4d: a leader outlives its TUI, and a restarted TUI (quit or killed,
       then ``--continue``) JOINS that orphaned leader (parent 1). So the
       leader need not be the TUI's child: what counts is the connection.
-    The server side of an accepted connection on the socket names the path;
-    its peer inode must be one of the TUI's sockets, and the server process
-    must be ``<grok…> agent leader``. The returned identity lets the caller
-    prove the SAME leader served before and after the send (#9483).
+    The server process must be ``<grok…> agent leader``. The returned
+    identity lets the caller bind the client's own connection to this
+    leader and prove the same leader served after the send (#9483, #9486).
     """
     _start_ticks = _start_ticks or _proc_start_ticks
     sock = str(Path(grok_home) / "leader.sock")
-    try:
-        fds = os.listdir(f"/proc/{tui_pid}/fd")
-    except OSError as exc:
-        return (None, f"cannot read the TUI's sockets (pid {tui_pid}): {exc}")
-    mine = set()
-    for fd in fds:
-        try:
-            link = os.readlink(f"/proc/{tui_pid}/fd/{fd}")
-        except OSError:
-            continue
-        if link.startswith("socket:[") and link.endswith("]"):
-            mine.add(link[8:-1])
-    prog = _which("ss")
-    if not prog:
-        return (None, "ss not found: cannot tell whether the TUI is attached "
-                      "to the leader, so no send")
-    try:
-        out = _run([prog, "-xpn"], capture_output=True, text=True, timeout=5).stdout
-    except (OSError, subprocess.SubprocessError) as exc:
-        return (None, f"ss failed: {exc}")
-    any_conn, servers = False, set()
-    for line in (out or "").splitlines():
-        if f" {sock} " not in line:
-            continue
-        any_conn = True
-        rest = line.split(f" {sock} ", 1)[1].split()
-        # [local inode, peer addr, PEER INODE, users:((...pid=N,...))]
-        if len(rest) >= 3 and rest[2] in mine:
-            servers.update(int(m) for m in re.findall(r"pid=(\d+)", " ".join(rest[3:])))
+    if not os.path.isdir(f"/proc/{tui_pid}/fd"):
+        return (None, f"cannot read the TUI's sockets (pid {tui_pid})")
+    servers, any_conn, why = _sock_servers(sock, _proc_socket_inodes([tui_pid]),
+                                           _which=_which, _run=_run)
+    if why:
+        return (None, why)
     if not any_conn:
         return (None, f"nothing is connected to {sock}: no leader serves it, or "
                       "the TUI is not in leader mode (a send could start a stray one)")
@@ -2776,6 +2794,44 @@ def _grok_tui_leader(grok_home, tui_pid, *, _which=shutil.which,
     if ticks is None:
         return (None, f"leader pid {pid} exited during the check")
     return ((pid, ticks), "")
+
+
+def _grok_client_bound(grok_home, client_pid, leader, *, _which=shutil.which,
+                       _run=subprocess.run, _start_ticks=None) -> tuple:
+    """(True, "") when the ACP client's OWN connection on leader.sock is
+    served by exactly `leader` (pid, start ticks); else (False, reason).
+
+    Plan-review #9486: the TUI's link says which leader serves the TUI, not
+    where a new client lands. If the path was rebound to another listener,
+    the client reaches that one. So measure the client's own socket. The
+    client leads its own process group (start_new_session), and every
+    process in that group counts as the client.
+    """
+    _start_ticks = _start_ticks or _proc_start_ticks
+    sock = str(Path(grok_home) / "leader.sock")
+    group = [client_pid]
+    try:
+        for d in os.listdir("/proc"):
+            if d.isdigit() and int(d) != client_pid:
+                try:
+                    rest = Path(f"/proc/{d}/stat").read_text().rsplit(")", 1)[1].split()
+                except OSError:
+                    continue
+                if len(rest) > 2 and rest[2] == str(client_pid):  # field 5: pgrp
+                    group.append(int(d))
+    except OSError:
+        pass
+    servers, _any, why = _sock_servers(sock, _proc_socket_inodes(group),
+                                       _which=_which, _run=_run)
+    if why:
+        return (False, why)
+    if not servers:
+        return (False, f"the client (pid {client_pid}) holds no connection to a "
+                       f"leader on {sock}")
+    if servers != {leader[0]} or _start_ticks(leader[0]) != leader[1]:
+        return (False, f"the client's connection on {sock} reaches {sorted(servers)}, "
+                       f"not the TUI's leader {leader}")
+    return (True, "")
 
 
 def _grok_live_session(grok_home: Path, *, _start_ticks=_proc_start_ticks) -> tuple:
@@ -2826,6 +2882,7 @@ def _grok_leader_send(grok_home: str, text: str, *,
                       _timeout: float = _GROK_LEADER_SEND_TIMEOUT_S,
                       _admit: float = _GROK_LEADER_ADMIT_S,
                       _check_leader=None,
+                      _check_client=None,
                       ) -> tuple:
     """Inject `text` as a turn into the cell's live grok TUI, then detach.
 
@@ -3021,14 +3078,20 @@ def _grok_leader_send(grok_home: str, text: str, *,
 
     ok, reason, started = False, "", False
     try:
-        reason = (_call(1, "initialize", {
+        reason = _call(1, "initialize", {
                       "protocolVersion": 1,
                       "clientCapabilities": {"fs": {"readTextFile": False,
                                                     "writeTextFile": False},
                                              "terminal": False}}, "initialize")
-                  or _call(2, "session/load", {"sessionId": sid, "cwd": cwd,
-                                               "mcpServers": []},
-                           f"session/load {sid}"))
+        if not reason:
+            # #9486: the client answered, so it is connected. Its OWN link must
+            # reach the leader that serves the TUI, before any load or prompt.
+            bound, why = (_check_client or _grok_client_bound)(home, getattr(proc, "pid", None), leader)
+            if not bound:
+                reason = f"before session/load: {why}"
+        reason = reason or _call(2, "session/load", {"sessionId": sid, "cwd": cwd,
+                                                     "mcpServers": []},
+                                 f"session/load {sid}")
         if not reason:
             started = True
             why = _write({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
