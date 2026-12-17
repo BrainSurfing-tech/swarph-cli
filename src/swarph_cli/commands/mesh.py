@@ -2707,7 +2707,44 @@ def _proc_start_ticks(pid: int) -> "int | None":
         return None
 
 
+def _grok_tui_leader(grok_home, tui_pid) -> tuple:
+    """(True, "") when the leader named in ``<grok_home>/leader.lock`` runs, is
+    a grok leader, and is a CHILD of the pinned TUI; else (False, reason).
+
+    A leader-mode TUI spawns its own leader as a child. When no leader
+    listens, ``grok agent --leader`` starts a NEW, daemonized one (parent 1)
+    that loads the session from disk and runs the turn where the TUI never
+    shows it, and keeps running after (card #2060, validate #9466 V4c,
+    measured on 1.0.112). Only the TUI's own child is the TUI's leader.
+    """
+    lock = Path(grok_home) / "leader.lock"
+    try:
+        pid = int(lock.read_text().strip())
+    except (OSError, ValueError) as exc:
+        return (False, f"{lock} unreadable or empty ({exc}): no leader recorded")
+    try:
+        rest = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        ppid = int(rest[1])
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except (OSError, ValueError, IndexError):
+        return (False, f"leader pid {pid} in {lock} is not running: the TUI's "
+                       "leader is down (a send would start a stray one)")
+    if b"leader" not in cmd:
+        return (False, f"pid {pid} in {lock} is not a grok leader")
+    if ppid != tui_pid:
+        return (False, f"leader pid {pid} is not the TUI's (its parent is {ppid}, "
+                       f"the TUI is {tui_pid}): a stray leader holds the socket")
+    return (True, "")
+
+
 def _grok_live_session(grok_home: Path, *, _start_ticks=_proc_start_ticks) -> tuple:
+    e, why = _grok_live_entry(grok_home, _start_ticks=_start_ticks)
+    if e is None:
+        return (None, None, why)
+    return (str(e["session_id"]), str(e.get("cwd") or ""), "")
+
+
+def _grok_live_entry(grok_home: Path, *, _start_ticks=_proc_start_ticks) -> tuple:
     """(session_id, cwd, "") of the ONE live TUI session, else (None, None, reason).
 
     Pinned from grok's own ``<grok_home>/active_sessions.json``: an entry is live
@@ -2719,11 +2756,11 @@ def _grok_live_session(grok_home: Path, *, _start_ticks=_proc_start_ticks) -> tu
     try:
         entries = json.loads(path.read_text())
     except FileNotFoundError:
-        return (None, None, f"{path} missing: no grok TUI has run in this home")
+        return (None, f"{path} missing: no grok TUI has run in this home")
     except (OSError, ValueError) as exc:
-        return (None, None, f"{path} unreadable: {exc}")
+        return (None, f"{path} unreadable: {exc}")
     if not isinstance(entries, list):
-        return (None, None, f"{path} is not a list")
+        return (None, f"{path} is not a list")
     live = []
     for e in entries:
         if not isinstance(e, dict) or not e.get("session_id"):
@@ -2732,14 +2769,13 @@ def _grok_live_session(grok_home: Path, *, _start_ticks=_proc_start_ticks) -> tu
         if isinstance(pid, int) and isinstance(start, int) and _start_ticks(pid) == start:
             live.append(e)
     if not live:
-        return (None, None, f"no live session in {path} ({len(entries)} listed, "
-                            "none with a running pid): the cell's grok TUI is down")
+        return (None, f"no live session in {path} ({len(entries)} listed, "
+                      "none with a running pid): the cell's grok TUI is down")
     if len(live) > 1:
         ids = ", ".join(str(e["session_id"]) for e in live)
-        return (None, None, f"{len(live)} live sessions in {path} ({ids}): "
-                            "refusing to guess which one is the cell")
-    e = live[0]
-    return (str(e["session_id"]), str(e.get("cwd") or ""), "")
+        return (None, f"{len(live)} live sessions in {path} ({ids}): "
+                      "refusing to guess which one is the cell")
+    return (live[0], "")
 
 
 def _grok_leader_send(grok_home: str, text: str, *,
@@ -2748,6 +2784,7 @@ def _grok_leader_send(grok_home: str, text: str, *,
                       _start_ticks=_proc_start_ticks,
                       _timeout: float = _GROK_LEADER_SEND_TIMEOUT_S,
                       _admit: float = _GROK_LEADER_ADMIT_S,
+                      _check_leader=None,
                       ) -> tuple:
     """Inject `text` as a turn into the cell's live grok TUI, then detach.
 
@@ -2781,8 +2818,14 @@ def _grok_leader_send(grok_home: str, text: str, *,
         return (False, f"leader socket {sock} missing: the cell's grok TUI is "
                        "not in leader mode (needs [cli] use_leader = true and "
                        "no --sandbox profile, which turns leader mode off)")
-    sid, cwd, why = _grok_live_session(home, _start_ticks=_start_ticks)
-    if not sid:
+    entry, why = _grok_live_entry(home, _start_ticks=_start_ticks)
+    if entry is None:
+        return (False, why)
+    sid, cwd, tui_pid = str(entry["session_id"]), str(entry.get("cwd") or ""), entry["pid"]
+    # Module-global lookup at call time so a suite can patch the check.
+    _check_leader = _check_leader or _grok_tui_leader
+    good, why = _check_leader(home, tui_pid)
+    if not good:  # V4c: never let the client start a stray leader
         return (False, why)
     prog = _which("grok")
     if not prog:
@@ -3024,6 +3067,12 @@ def _grok_leader_send(grok_home: str, text: str, *,
             os.killpg(proc.pid, _signal.SIGKILL)
         except Exception:
             pass
+    if ok:
+        # V4c, the race: the TUI's leader may have died during the send and
+        # the client started a stray one, where the turn runs unseen.
+        good, why = _check_leader(home, tui_pid)
+        if not good:
+            ok, reason = None, f"uncertain: the leader changed during the send: {why}"
     return (True, "") if ok else (ok, reason)
 
 

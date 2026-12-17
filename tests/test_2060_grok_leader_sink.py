@@ -147,6 +147,8 @@ def cell(tmp_path, monkeypatch):
     log = tmp_path / "fake.log"
     monkeypatch.setenv("FAKE_GROK_LOG", str(log))
     monkeypatch.setenv("FAKE_GROK_MODE", "ok")
+    # The TUI-owned-leader check reads /proc; its own tests are below.
+    monkeypatch.setattr(mesh, "_grok_tui_leader", lambda home, pid: (True, ""))
 
     class Cell:
         pass
@@ -698,3 +700,63 @@ def test_gap_expired_uncertain_refresh_marks_the_send_and_backs_off(monkeypatch,
     assert sink.deliver(fake_state, [], 5) is None
     assert sink.uncertain_send is True and sink.refresh_send is True
     assert led["wake_backoff_k"] == 1  # the expiry backoff was taken
+
+
+
+# --- validate #9466 V4c: only the TUI's own leader may take the prompt ----
+
+def _spawn(argv):
+    import subprocess as sp
+    return sp.Popen(argv)
+
+
+def _lock(tmp_path, pid):
+    (tmp_path / "leader.lock").write_text(f"{pid}\n")
+    return tmp_path
+
+
+def test_v4c_tui_child_leader_passes(tmp_path):
+    child = _spawn([sys.executable, "-c", "import time; time.sleep(10)", "agent", "leader"])
+    try:
+        assert mesh._grok_tui_leader(_lock(tmp_path, child.pid), os.getpid()) == (True, "")
+    finally:
+        child.kill(); child.wait()
+
+
+def test_v4c_stray_leader_not_the_tuis_child_is_refused(tmp_path):
+    child = _spawn([sys.executable, "-c", "import time; time.sleep(10)", "agent", "leader"])
+    try:
+        ok, why = mesh._grok_tui_leader(_lock(tmp_path, child.pid), 1)  # TUI is not its parent
+        assert ok is False and "stray leader" in why
+    finally:
+        child.kill(); child.wait()
+
+
+def test_v4c_dead_or_missing_or_foreign_leader_is_refused(tmp_path):
+    ok, why = mesh._grok_tui_leader(tmp_path, os.getpid())
+    assert ok is False and "no leader recorded" in why
+    ok, why = mesh._grok_tui_leader(_lock(tmp_path, 2 ** 31 - 2), os.getpid())
+    assert ok is False and "is not running" in why
+    child = _spawn(["sleep", "10"])
+    try:
+        ok, why = mesh._grok_tui_leader(_lock(tmp_path, child.pid), os.getpid())
+        assert ok is False and "not a grok leader" in why
+    finally:
+        child.kill(); child.wait()
+
+
+def test_v4c_send_refuses_before_launch_when_the_leader_is_not_the_tuis(cell, monkeypatch):
+    seen = []
+    monkeypatch.setattr(mesh, "_grok_tui_leader",
+                        lambda home, pid: seen.append(pid) or (False, "a stray leader holds the socket"))
+    ok, why = _send(cell)
+    assert (ok, why) == (False, "a stray leader holds the socket")
+    assert seen == [4242]          # checked against the PINNED TUI pid
+    assert not cell.log.exists()   # nothing launched, so nothing spawned
+
+
+def test_v4c_leader_changed_during_the_send_is_uncertain(cell, monkeypatch):
+    answers = iter([(True, ""), (False, "leader pid 9 is not the TUI's")])
+    monkeypatch.setattr(mesh, "_grok_tui_leader", lambda home, pid: next(answers))
+    ok, why = _send(cell)
+    assert ok is None and "leader changed during the send" in why
