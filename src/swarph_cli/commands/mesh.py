@@ -2528,10 +2528,16 @@ class MuseSink(Sink):
     """
 
     is_push = True
+    send_label = "muse send"
 
     def __init__(self, session: str):
         super().__init__(f"muse:{session}")
         self.session = session
+
+    def _send(self, text: str) -> tuple:
+        # Module-global lookup on purpose: the sidecar regression suites patch
+        # `mesh._muse_send`, and a bound reference would silently bypass them.
+        return _muse_send(self.session, text)
 
     def _prompt(self, dms: list) -> str:
         # Full bodies cross: this prompt IS the delivery, and the cell must
@@ -2578,7 +2584,7 @@ class MuseSink(Sink):
                 # from the owed range; the refresh names what is unread.
                 text = (self._prompt(dms) if dms
                         else _standing_refresh_prompt(unread, up_to_id))
-                ok, reason = _muse_send(self.session, text)
+                ok, reason = self._send(text)
                 if ok:
                     limit = _standing_wake_limit(led)
                     led["wake_outstanding"] = True
@@ -2589,7 +2595,7 @@ class MuseSink(Sink):
                           f"{limit:.0f}s without drain progress "
                           f"— sent one fresh wake", flush=True)
                     return True
-                print(f"[monitor] {self.name}: muse send FAILED: {reason}", flush=True)
+                print(f"[monitor] {self.name}: {self.send_label} FAILED: {reason}", flush=True)
                 return False
             elif swake == "unreadable":
                 print(f"[monitor] {self.name}: standing wake, unread unreadable "
@@ -2611,18 +2617,242 @@ class MuseSink(Sink):
             return False
         # Module-global lookup on purpose: the sidecar regression suites patch
         # `mesh._muse_send`, and a `from`-import here would silently bypass them.
-        ok, reason = _muse_send(self.session, self._prompt(dms))
+        ok, reason = self._send(self._prompt(dms))
         if ok:
             led["wake_outstanding"] = True
             led["last_wake_injected_at"] = time.time()
             _note_fresh_wake(led, unread)
             return True
-        print(f"[monitor] {self.name}: muse send FAILED: {reason}", flush=True)
+        print(f"[monitor] {self.name}: {self.send_label} FAILED: {reason}", flush=True)
         return False
 
     def pending_label(self, count: int) -> str:
         plural = "s" if count != 1 else ""
         return f"{count} DM{plural} not yet delivered to {self.name}"
+
+
+_GROK_LEADER_SEND_TIMEOUT_S = 60.0
+#: After writing session/prompt, wait this long for an immediate refusal
+#: before detaching. The turn itself survives the detach (card #2060,
+#: post 126197: measured on a throwaway TUI), so the sink never waits for it.
+_GROK_LEADER_PROMPT_SETTLE_S = 2.0
+
+
+def _proc_start_ticks(pid: int) -> "int | None":
+    """Field 22 of /proc/<pid>/stat (start time in clock ticks), or None."""
+    try:
+        raw = Path(f"/proc/{int(pid)}/stat").read_text()
+    except (OSError, ValueError):
+        return None
+    # comm (field 2) may hold spaces or parens; fields resume after the last ')'.
+    rest = raw.rsplit(")", 1)[-1].split()
+    try:
+        return int(rest[19])  # rest[0] is field 3, so field 22 is rest[19]
+    except (IndexError, ValueError):
+        return None
+
+
+def _grok_live_session(grok_home: Path, *, _start_ticks=_proc_start_ticks) -> tuple:
+    """(session_id, cwd, "") of the ONE live TUI session, else (None, None, reason).
+
+    Pinned from grok's own ``<grok_home>/active_sessions.json``: an entry is live
+    only when its pid runs AND that pid's start time equals the recorded
+    ``pid_start`` (a recycled pid does not count). Never newest-by-cwd: one cwd
+    held three sessions in the #2060 probe, one of them empty (#1956).
+    """
+    path = Path(grok_home) / "active_sessions.json"
+    try:
+        entries = json.loads(path.read_text())
+    except FileNotFoundError:
+        return (None, None, f"{path} missing: no grok TUI has run in this home")
+    except (OSError, ValueError) as exc:
+        return (None, None, f"{path} unreadable: {exc}")
+    if not isinstance(entries, list):
+        return (None, None, f"{path} is not a list")
+    live = []
+    for e in entries:
+        if not isinstance(e, dict) or not e.get("session_id"):
+            continue
+        pid, start = e.get("pid"), e.get("pid_start")
+        if isinstance(pid, int) and isinstance(start, int) and _start_ticks(pid) == start:
+            live.append(e)
+    if not live:
+        return (None, None, f"no live session in {path} ({len(entries)} listed, "
+                            "none with a running pid): the cell's grok TUI is down")
+    if len(live) > 1:
+        ids = ", ".join(str(e["session_id"]) for e in live)
+        return (None, None, f"{len(live)} live sessions in {path} ({ids}): "
+                            "refusing to guess which one is the cell")
+    e = live[0]
+    return (str(e["session_id"]), str(e.get("cwd") or ""), "")
+
+
+def _grok_leader_send(grok_home: str, text: str, *,
+                      _which=shutil.which,
+                      _popen=subprocess.Popen,
+                      _start_ticks=_proc_start_ticks,
+                      _timeout: float = _GROK_LEADER_SEND_TIMEOUT_S,
+                      _settle: float = _GROK_LEADER_PROMPT_SETTLE_S,
+                      ) -> tuple:
+    """Inject `text` as a turn into the cell's live grok TUI, then detach.
+
+    Speaks ACP to the TUI's shared leader (``grok agent --leader
+    --leader-socket <grok_home>/leader.sock stdio``): ``initialize``, then
+    ``session/load`` of the pinned live session, then ``session/prompt``. It
+    returns once the prompt is written and no refusal arrived within
+    `_settle`; the turn runs on in the TUI after the detach, and the cell
+    answers through its own MCP tools. HOME is the cell's (the parent of
+    `grok_home`), so the client uses the cell's grok home, not the monitor's.
+    Returns (True, "") or (False, NAMED reason); the whole exchange is
+    bounded by `_timeout`.
+    """
+    import queue as _queue
+    import threading as _threading
+
+    home = Path(grok_home)
+    sock = home / "leader.sock"
+    if not sock.exists():
+        return (False, f"leader socket {sock} missing: the cell's grok TUI is "
+                       "not in leader mode (needs [cli] use_leader = true and "
+                       "no --sandbox profile, which turns leader mode off)")
+    sid, cwd, why = _grok_live_session(home, _start_ticks=_start_ticks)
+    if not sid:
+        return (False, why)
+    prog = _which("grok")
+    if not prog:
+        return (False, "grok binary not found on PATH")
+    argv = [prog, "agent", "--leader", "--leader-socket", str(sock), "stdio"]
+    env = dict(os.environ, HOME=str(home.parent))
+    try:
+        proc = _popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                      stderr=subprocess.DEVNULL, text=True, bufsize=1, env=env,
+                      cwd=cwd or None)
+    except FileNotFoundError:
+        return (False, "grok binary not found on PATH")
+    except OSError as exc:
+        return (False, f"grok agent stdio failed to launch: {exc}")
+
+    lines: "_queue.Queue" = _queue.Queue()
+
+    def _pump():
+        try:
+            for line in proc.stdout:
+                lines.put(line)
+        except (OSError, ValueError):
+            pass
+        lines.put(None)
+
+    _threading.Thread(target=_pump, daemon=True).start()
+    deadline = time.monotonic() + _timeout
+
+    def _write(obj) -> bool:
+        try:
+            proc.stdin.write(json.dumps(obj) + "\n")
+            proc.stdin.flush()
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def _await(req_id, until):
+        """The response to req_id, None on timeout, or "eof"."""
+        while True:
+            left = min(until, deadline) - time.monotonic()
+            if left <= 0:
+                return None
+            try:
+                line = lines.get(timeout=left)
+            except _queue.Empty:
+                return None
+            if line is None:
+                return "eof"
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if "method" in msg and "id" in msg:
+                # Agent->client request: refuse it; the TUI owns approvals.
+                if msg["method"] == "session/request_permission":
+                    _write({"jsonrpc": "2.0", "id": msg["id"],
+                            "result": {"outcome": {"outcome": "cancelled"}}})
+                else:
+                    _write({"jsonrpc": "2.0", "id": msg["id"], "error": {
+                        "code": -32601, "message": "swarph sink: not supported"}})
+                continue
+            if msg.get("id") == req_id:
+                return msg
+
+    def _err(msg) -> str:
+        e = msg.get("error") or {}
+        return f"{e.get('code', '?')} {str(e.get('message', ''))[:160]}"
+
+    def _call(req_id, method, params, what):
+        if not _write({"jsonrpc": "2.0", "id": req_id, "method": method,
+                       "params": params}):
+            return f"{what}: leader client closed its stdin"
+        msg = _await(req_id, deadline)
+        if msg is None:
+            return f"{what} timed out after {_timeout:.0f}s"
+        if msg == "eof":
+            return f"{what}: leader client exited (rc={proc.poll()})"
+        if "error" in msg:
+            return f"{what} refused: {_err(msg)}"
+        return ""
+
+    reason = ""
+    try:
+        reason = (_call(1, "initialize", {
+                      "protocolVersion": 1,
+                      "clientCapabilities": {"fs": {"readTextFile": False,
+                                                    "writeTextFile": False},
+                                             "terminal": False}}, "initialize")
+                  or _call(2, "session/load", {"sessionId": sid, "cwd": cwd,
+                                               "mcpServers": []},
+                           f"session/load {sid}"))
+        if not reason:
+            if not _write({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                           "params": {"sessionId": sid, "prompt": [
+                               {"type": "text", "text": text}]}}):
+                reason = "session/prompt: leader client closed its stdin"
+            else:
+                msg = _await(3, time.monotonic() + _settle)
+                if isinstance(msg, dict) and "error" in msg:
+                    reason = f"session/prompt refused: {_err(msg)}"
+                # None (still running) or a result (a fast turn) both mean
+                # the turn was accepted; "eof" right after the write is a
+                # detach the turn survives, so it is not a failure either.
+    finally:
+        try:
+            proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    return (False, reason) if reason else (True, "")
+
+
+class GrokLeaderSink(MuseSink):
+    """Wake a live grok TUI by injecting a turn through its shared leader.
+
+    Same standing-wake and edge-trigger rules as MuseSink (#1452); only the
+    send differs (card #2060 step 2). The TUI must run in leader mode, which
+    grok turns off under any ``--sandbox`` profile.
+    """
+
+    send_label = "grok-leader send"
+
+    def __init__(self, grok_home: str):
+        Sink.__init__(self, f"grok-leader:{grok_home}")
+        self.session = grok_home
+        self.grok_home = grok_home
+
+    def _send(self, text: str) -> tuple:
+        return _grok_leader_send(self.grok_home, text)
 
 
 _CODEX_SEND_TIMEOUT_S = 120.0
@@ -2897,6 +3127,14 @@ def parse_sink(spec: str) -> Sink:
                 "sink 'muse:' needs a session, e.g. muse:<session-uuid>"
             )
         return MuseSink(session)
+    if spec.startswith("grok-leader:"):
+        home = spec[len("grok-leader:"):]
+        if not home:
+            raise MonitorSinkError(
+                "sink 'grok-leader:' needs the cell's grok home, e.g. "
+                "grok-leader:/home/ubuntu/grok-researcher/.grok-cell/.grok"
+            )
+        return GrokLeaderSink(home)
     if spec.startswith("codex:"):
         thread = spec[len("codex:"):]
         if not thread:
@@ -2917,7 +3155,7 @@ def parse_sink(spec: str) -> Sink:
     raise MonitorSinkError(
         f"unknown sink {spec!r}; expected pull, none, stdout, tmux:<target>, "
         "tmux-notify:<target>, cursor-print:<cell>, muse:<session>, "
-        "or codex:<thread>"
+        "grok-leader:<grok-home>, or codex:<thread>"
     )
 
 

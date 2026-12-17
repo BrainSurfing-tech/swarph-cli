@@ -1,0 +1,270 @@
+"""grok-leader DM sink (card #2060 step 2, build row #9465).
+
+The monitor injects a DM batch into a cell's live grok TUI through the TUI's
+shared leader over ACP: initialize, session/load of the ONE live session
+pinned from grok's active_sessions.json, session/prompt, then detach. Every
+refusal is NAMED. A scripted fake leader stands in for `grok agent --leader
+... stdio`.
+
+Run: venv/bin/python -m pytest tests/test_2060_grok_leader_sink.py -v
+"""
+import json
+import os
+import stat
+import sys
+import time
+
+import pytest
+
+from swarph_cli.commands import mesh
+from swarph_cli.scripts import wake_watchdog
+
+FAKE_LEADER = r'''
+import json, os, sys, time
+mode = os.environ.get("FAKE_GROK_MODE", "ok")
+log = open(os.environ["FAKE_GROK_LOG"], "a")
+log.write(json.dumps({"argv": sys.argv[1:], "home": os.environ.get("HOME"),
+                      "cwd": os.getcwd()}) + "\n"); log.flush()
+def out(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    log.write(json.dumps(m) + "\n"); log.flush()
+    meth, mid = m.get("method"), m.get("id")
+    if meth is None:
+        continue  # a response to our own request
+    if mode == "hang":
+        continue
+    if meth == "initialize":
+        if mode == "exit_after_init":
+            sys.exit(3)
+        out({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+    elif meth == "session/load":
+        if mode == "perm":
+            out({"jsonrpc": "2.0", "id": 99, "method": "session/request_permission",
+                 "params": {"sessionId": m["params"]["sessionId"]}})
+        if mode == "load_error":
+            out({"jsonrpc": "2.0", "id": mid,
+                 "error": {"code": -32002, "message": "Session not found"}})
+        else:
+            out({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif meth == "session/prompt":
+        if mode == "prompt_error":
+            out({"jsonrpc": "2.0", "id": mid,
+                 "error": {"code": -32000, "message": "busy"}})
+        # ok: the turn "runs"; no response before the client detaches
+'''
+
+
+@pytest.fixture()
+def cell(tmp_path, monkeypatch):
+    """A cell grok home with a leader socket, one live session and a fake grok."""
+    home = tmp_path / "cellhome"
+    gh = home / ".grok"
+    gh.mkdir(parents=True)
+    (gh / "leader.sock").write_text("")  # existence is all the sink checks
+    (gh / "active_sessions.json").write_text(json.dumps([
+        {"session_id": "sess-live", "pid": 4242, "pid_start": 777,
+         "cwd": str(tmp_path), "opened_at": "2026-12-17T06:00:00Z"},
+    ]))
+    fake = tmp_path / "grok"
+    fake.write_text(f"#!{sys.executable}\n{FAKE_LEADER}")
+    fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+    log = tmp_path / "fake.log"
+    monkeypatch.setenv("FAKE_GROK_LOG", str(log))
+    monkeypatch.setenv("FAKE_GROK_MODE", "ok")
+
+    class Cell:
+        pass
+
+    c = Cell()
+    c.home, c.grok_home, c.fake, c.log, c.cwd = home, gh, str(fake), log, str(tmp_path)
+    c.ticks = lambda pid: 777 if pid == 4242 else None
+    return c
+
+
+def _send(c, text="DM body", **kw):
+    kw.setdefault("_settle", 0.3)
+    return mesh._grok_leader_send(str(c.grok_home), text, _which=lambda n: c.fake,
+                                  _start_ticks=c.ticks, **kw)
+
+
+def _requests(c):
+    rows = [json.loads(l) for l in c.log.read_text().splitlines()]
+    return rows[0], [r for r in rows[1:] if "method" in r]
+
+
+# --- parse_sink and watchdog ---------------------------------------------
+
+def test_parse_sink_grok_leader_needs_home():
+    with pytest.raises(mesh.MonitorSinkError):
+        mesh.parse_sink("grok-leader:")
+
+
+def test_parse_sink_grok_leader_names_home():
+    sink = mesh.parse_sink("grok-leader:/h/.grok")
+    assert isinstance(sink, mesh.GrokLeaderSink)
+    assert sink.name == "grok-leader:/h/.grok"
+    assert sink.is_push is True
+
+
+def test_watchdog_counts_grok_leader_as_push_sink():
+    assert wake_watchdog._is_push_sink("grok-leader:/h/.grok")
+    assert not wake_watchdog._is_push_sink("grok-leader:")
+
+
+# --- session pinning ------------------------------------------------------
+
+def test_live_session_pinned_by_pid_and_start(cell):
+    assert mesh._grok_live_session(cell.grok_home, _start_ticks=cell.ticks) == (
+        "sess-live", cell.cwd, "")
+
+
+def test_recycled_pid_is_not_live(cell):
+    sid, _, why = mesh._grok_live_session(cell.grok_home,
+                                          _start_ticks=lambda pid: 778)
+    assert sid is None and "no live session" in why
+
+
+def test_two_live_sessions_refused(cell):
+    rows = json.loads((cell.grok_home / "active_sessions.json").read_text())
+    rows.append(dict(rows[0], session_id="sess-two"))
+    (cell.grok_home / "active_sessions.json").write_text(json.dumps(rows))
+    sid, _, why = mesh._grok_live_session(cell.grok_home, _start_ticks=cell.ticks)
+    assert sid is None and "2 live sessions" in why and "refusing to guess" in why
+
+
+def test_missing_registry_named(tmp_path):
+    sid, _, why = mesh._grok_live_session(tmp_path)
+    assert sid is None and "missing" in why
+
+
+def test_proc_start_ticks_reads_own_process():
+    raw = open(f"/proc/{os.getpid()}/stat").read()
+    want = int(raw.rsplit(")", 1)[1].split()[19])
+    assert mesh._proc_start_ticks(os.getpid()) == want
+    assert mesh._proc_start_ticks(2 ** 31 - 2) is None
+
+
+# --- the send -------------------------------------------------------------
+
+def test_success_runs_initialize_load_prompt_and_detaches(cell):
+    t0 = time.monotonic()
+    assert _send(cell, "full DM body") == (True, "")
+    assert time.monotonic() - t0 < 10
+    start, reqs = _requests(cell)
+    assert [r["method"] for r in reqs] == ["initialize", "session/load",
+                                           "session/prompt"]
+    assert reqs[1]["params"] == {"sessionId": "sess-live", "cwd": cell.cwd,
+                                 "mcpServers": []}
+    assert reqs[2]["params"]["prompt"] == [{"type": "text", "text": "full DM body"}]
+    assert start["argv"] == ["agent", "--leader", "--leader-socket",
+                             str(cell.grok_home / "leader.sock"), "stdio"]
+    assert start["home"] == str(cell.home)  # the cell's home, not the monitor's
+
+
+def test_socket_missing_named(cell):
+    (cell.grok_home / "leader.sock").unlink()
+    ok, why = _send(cell)
+    assert not ok and "leader socket" in why and "--sandbox" in why
+    assert not cell.log.exists()  # nothing was launched
+
+
+def test_no_live_session_named(cell):
+    ok, why = mesh._grok_leader_send(str(cell.grok_home), "x",
+                                     _which=lambda n: cell.fake,
+                                     _start_ticks=lambda pid: None)
+    assert not ok and "no live session" in why
+
+
+def test_missing_binary_named(cell):
+    ok, why = mesh._grok_leader_send(str(cell.grok_home), "x",
+                                     _which=lambda n: None, _start_ticks=cell.ticks)
+    assert (ok, why) == (False, "grok binary not found on PATH")
+
+
+def test_load_error_named(cell, monkeypatch):
+    monkeypatch.setenv("FAKE_GROK_MODE", "load_error")
+    ok, why = _send(cell)
+    assert not ok and "session/load sess-live refused" in why
+    assert "Session not found" in why
+    assert [r["method"] for r in _requests(cell)[1]] == ["initialize", "session/load"]
+
+
+def test_prompt_refusal_named(cell, monkeypatch):
+    monkeypatch.setenv("FAKE_GROK_MODE", "prompt_error")
+    ok, why = _send(cell)
+    assert not ok and "session/prompt refused" in why and "busy" in why
+
+
+def test_hang_times_out_within_bound(cell, monkeypatch):
+    monkeypatch.setenv("FAKE_GROK_MODE", "hang")
+    t0 = time.monotonic()
+    ok, why = _send(cell, _timeout=1.5)
+    assert not ok and "initialize timed out" in why
+    assert time.monotonic() - t0 < 1.5 + 6  # timeout plus the terminate wait
+
+
+def test_client_exit_named(cell, monkeypatch):
+    monkeypatch.setenv("FAKE_GROK_MODE", "exit_after_init")
+    ok, why = _send(cell)
+    assert not ok and "initialize: leader client exited" in why
+
+
+def test_agent_permission_request_is_cancelled_and_flow_continues(cell, monkeypatch):
+    monkeypatch.setenv("FAKE_GROK_MODE", "perm")
+    assert _send(cell) == (True, "")
+    rows = [json.loads(l) for l in cell.log.read_text().splitlines()[1:]]
+    answer = [r for r in rows if r.get("id") == 99 and "method" not in r]
+    assert answer and answer[0]["result"] == {"outcome": {"outcome": "cancelled"}}
+
+
+# --- the sink -------------------------------------------------------------
+
+@pytest.fixture()
+def fake_state():
+    ledgers = {}
+
+    class FakeState:
+        gateway = "http://gw:8788"
+        self_name = "grok-researcher"
+        token = "tok"
+
+        def ledger(self, name):
+            return ledgers.setdefault(name, {"last_delivered_id": 0,
+                                             "last_delivery_at": 0.0,
+                                             "consecutive_failures": 0})
+
+    return FakeState()
+
+
+def _dm(i, content="please look at card 2060"):
+    return {"id": i, "from_node": "lab-ovh", "kind": "question",
+            "content": content, "read_at": None}
+
+
+def test_sink_sends_full_body_once_then_holds(monkeypatch, fake_state):
+    calls = []
+    monkeypatch.setattr(mesh, "_grok_leader_send",
+                        lambda home, text: calls.append((home, text)) or (True, ""))
+    sink = mesh.GrokLeaderSink("/h/.grok")
+    assert sink.deliver(fake_state, [_dm(7, "full body here")], 7) is True
+    assert calls[0][0] == "/h/.grok" and "full body here" in calls[0][1]
+    assert fake_state.ledger(sink.name)["wake_outstanding"] is True
+
+
+def test_sink_failure_is_named_and_not_delivered(monkeypatch, fake_state, capsys):
+    monkeypatch.setattr(mesh, "_grok_leader_send",
+                        lambda home, text: (False, "leader socket x missing"))
+    sink = mesh.GrokLeaderSink("/h/.grok")
+    assert sink.deliver(fake_state, [_dm(8)], 8) is False
+    out = capsys.readouterr().out
+    assert "grok-leader send FAILED: leader socket x missing" in out
+
+
+def test_muse_sink_still_uses_module_muse_send(monkeypatch, fake_state):
+    calls = []
+    monkeypatch.setattr(mesh, "_muse_send",
+                        lambda s, t: calls.append(s) or (True, ""))
+    assert mesh.MuseSink("sess-m").deliver(fake_state, [_dm(9)], 9) is True
+    assert calls == ["sess-m"]
