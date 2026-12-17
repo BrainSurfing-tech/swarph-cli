@@ -387,6 +387,88 @@ def test_f3r2_response_without_jsonrpc_version_is_named(cell, monkeypatch):
     assert ok is False and "initialize: protocol error" in why and "jsonrpc 2.0" in why
 
 
+# --- plan-review #9477: a started prompt write that errors is UNCERTAIN ---
+
+class _FlushBreaksOnPrompt:
+    """In-process client double: answers initialize and session/load, then
+    write() takes the WHOLE nonce-bearing session/prompt frame and flush()
+    raises BrokenPipeError, before any admission evidence (gpt-lc's #9477)."""
+
+    def __init__(self):
+        import queue
+        self.out, self.frames, self.launched = queue.Queue(), [], 0
+        outer = self
+
+        class _In:
+            def write(self, data):
+                outer.frames.append(json.loads(data))
+
+            def flush(self):
+                m = outer.frames[-1]
+                if m.get("method") == "session/prompt":
+                    raise BrokenPipeError(32, "Broken pipe")
+                outer.out.put(json.dumps({"jsonrpc": "2.0", "id": m["id"],
+                                          "result": {}}) + "\n")
+
+            def close(self):
+                outer.out.put(None)
+
+        class _Out:
+            def __iter__(self):
+                while True:
+                    line = outer.out.get()
+                    if line is None:
+                        return
+                    yield line
+
+        self.stdin, self.stdout = _In(), _Out()
+
+    def __call__(self, *a, **k):  # the _popen seam
+        self.launched += 1
+        return self
+
+    def poll(self):
+        return 0
+
+    def terminate(self):
+        self.out.put(None)
+
+    kill = terminate
+
+    def wait(self, timeout=None):
+        return 0
+
+
+def test_f2r3_whole_prompt_written_then_flush_error_is_uncertain(cell):
+    fake = _FlushBreaksOnPrompt()
+    ok, why = mesh._grok_leader_send(str(cell.grok_home), "DM body",
+                                     _which=lambda n: cell.fake, _popen=fake,
+                                     _start_ticks=cell.ticks, _admit=0.5)
+    assert ok is None and "after the write started" in why
+    prompt = fake.frames[-1]
+    assert prompt["method"] == "session/prompt"
+    assert prompt["params"]["prompt"][0]["text"].startswith("DM body\n\n[swarph delivery ")
+
+
+def test_f2r3_sink_holds_it_owed_with_no_cursor_advance_or_resend(
+        cell, monkeypatch, fake_state, capsys):
+    import functools
+    fake = _FlushBreaksOnPrompt()
+    real = mesh._grok_leader_send
+    monkeypatch.setattr(mesh, "_grok_leader_send", functools.partial(
+        real, _which=lambda n: cell.fake, _popen=fake,
+        _start_ticks=cell.ticks, _admit=0.5))
+    from swarph_cli.commands import watchdog
+    monkeypatch.setattr(watchdog, "_gateway_unread_count", lambda *a, **k: 1)
+    sink = mesh.GrokLeaderSink(str(cell.grok_home))
+    assert sink.deliver(fake_state, [_dm(11)], 11) is None
+    led = fake_state.ledger(sink.name)
+    assert led["last_delivered_id"] == 0 and led["wake_outstanding"] is True
+    assert "UNCERTAIN" in capsys.readouterr().out
+    assert sink.deliver(fake_state, [_dm(11)], 11) is None  # next poll: held
+    assert fake.launched == 1  # no blind resend
+
+
 # --- the sink -------------------------------------------------------------
 
 @pytest.fixture()

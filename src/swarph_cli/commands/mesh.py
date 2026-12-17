@@ -2914,11 +2914,12 @@ def _grok_leader_send(grok_home: str, text: str, *,
             why = _write({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
                           "params": {"sessionId": sid, "prompt": [
                               {"type": "text", "text": text}]}})
-            if why.startswith("write timed out"):
-                # Part of the prompt may be in the pipe: not provably absent.
-                ok, reason = None, f"uncertain: session/prompt {why}"
-            elif why:
-                reason = f"session/prompt: {why}"
+            if why:
+                # The write had STARTED: a timeout or a broken pipe can come
+                # after the whole frame reached the client (plan-review #9477:
+                # write() consumed it, then flush() raised). Not provably
+                # absent, so never the retryable REFUSED.
+                ok, reason = None, f"uncertain: session/prompt {why} after the write started"
             else:
                 msg = _await(3, time.monotonic() + _admit, _is_admission)
                 if msg == "admitted":
