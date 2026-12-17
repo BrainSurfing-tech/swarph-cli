@@ -1819,6 +1819,10 @@ class Sink:
         # refresh must not reset the deferred-tick stall count or clear a
         # stall alert — no send may hide a cell that never drains.
         self.refresh_send = False
+        # Card #2060 (validate #9466 V1): True when a None outcome was an
+        # UNCERTAIN send (a prompt may have landed), not a deferral. The
+        # engine counts it toward the caught-up refresh bound like a send.
+        self.uncertain_send = False
 
     def deliver(self, state: "MonitorState", dms: list, up_to_id: int) -> Optional[bool]:
         """Push `dms` (may be a bounded/empty replay). Three outcomes:
@@ -2528,10 +2532,16 @@ class MuseSink(Sink):
     """
 
     is_push = True
+    send_label = "muse send"
 
     def __init__(self, session: str):
         super().__init__(f"muse:{session}")
         self.session = session
+
+    def _send(self, text: str) -> tuple:
+        # Module-global lookup on purpose: the sidecar regression suites patch
+        # `mesh._muse_send`, and a bound reference would silently bypass them.
+        return _muse_send(self.session, text)
 
     def _prompt(self, dms: list) -> str:
         # Full bodies cross: this prompt IS the delivery, and the cell must
@@ -2554,6 +2564,7 @@ class MuseSink(Sink):
         led = state.ledger(self.name)
         self.deferred_reason = None
         self.refresh_send = False
+        self.uncertain_send = False
         unread = None
         if led.get("wake_outstanding"):
             # Lazy: watchdog imports mesh module-level, so the reverse must
@@ -2565,6 +2576,7 @@ class MuseSink(Sink):
             swake = _standing_wake_verdict(led, unread)
             if swake == "drained":
                 led["wake_outstanding"] = False  # drained since — re-arm
+                led["uncertain_count"] = 0
                 if not dms and up_to_id <= int(led.get("last_delivered_id", 0)):
                     # Caught-up evaluation (item 2): the engine has already
                     # advanced the ledger on this drain (item 5) — no send.
@@ -2574,11 +2586,28 @@ class MuseSink(Sink):
                     print(f"[monitor] {self.name}: {up_to_id} observed but no body "
                           f"recoverable from inbox.log for the owed range", flush=True)
                     return False
+                n_unc = (int(led.get("uncertain_count", 0) or 0)
+                         if led.get("uncertain_for_id") == up_to_id else 0)
+                if dms and n_unc >= STANDING_WAKE_MAX_CAUGHTUP_REFRESHES:
+                    # Card #2060 (validate #9466 V1, owed path): the same owed
+                    # body went out this many times with no proof and no drain.
+                    # Each resend may queue one more copy in the TUI, so stop;
+                    # the deferred-tick stall alert carries the stall. A drain
+                    # or a new DM ends this hold.
+                    print(f"[monitor] {self.name}: {self.send_label} uncertain "
+                          f"{n_unc} times for id {up_to_id} — no further resend; "
+                          f"DM held owed", flush=True)
+                    self.deferred_reason = (f"{self.send_label} uncertain {n_unc} "
+                                            f"times for id {up_to_id}: no further resend")
+                    return None
                 # Item 5: with nothing newly owed the original body is gone
                 # from the owed range; the refresh names what is unread.
                 text = (self._prompt(dms) if dms
                         else _standing_refresh_prompt(unread, up_to_id))
-                ok, reason = _muse_send(self.session, text)
+                ok, reason = self._send(text)
+                if ok is None:
+                    return self._hold_uncertain(led, reason, unread, expired=True,
+                                                owed_id=up_to_id if dms else None)
                 if ok:
                     limit = _standing_wake_limit(led)
                     led["wake_outstanding"] = True
@@ -2589,7 +2618,7 @@ class MuseSink(Sink):
                           f"{limit:.0f}s without drain progress "
                           f"— sent one fresh wake", flush=True)
                     return True
-                print(f"[monitor] {self.name}: muse send FAILED: {reason}", flush=True)
+                print(f"[monitor] {self.name}: {self.send_label} FAILED: {reason}", flush=True)
                 return False
             elif swake == "unreadable":
                 print(f"[monitor] {self.name}: standing wake, unread unreadable "
@@ -2611,18 +2640,587 @@ class MuseSink(Sink):
             return False
         # Module-global lookup on purpose: the sidecar regression suites patch
         # `mesh._muse_send`, and a `from`-import here would silently bypass them.
-        ok, reason = _muse_send(self.session, self._prompt(dms))
+        ok, reason = self._send(self._prompt(dms))
+        if ok is None:
+            return self._hold_uncertain(led, reason, unread, owed_id=up_to_id)
         if ok:
+            led["uncertain_count"] = 0
             led["wake_outstanding"] = True
             led["last_wake_injected_at"] = time.time()
             _note_fresh_wake(led, unread)
             return True
-        print(f"[monitor] {self.name}: muse send FAILED: {reason}", flush=True)
+        print(f"[monitor] {self.name}: {self.send_label} FAILED: {reason}", flush=True)
         return False
+
+    def _hold_uncertain(self, led: dict, reason: str, unread, *, expired=False,
+                        owed_id=None):
+        """A send that may have landed (card #2060, plan-review #9467 F1).
+
+        Not delivered: the DM stays owed (None), so the cursor does not move.
+        Not retried blindly: the standing wake is set as if sent, so the next
+        polls hold until the cell drains (the gateway's unread count is the
+        correlated proof) or the standing wake expires into ONE fresh wake.
+        """
+        led["wake_outstanding"] = True
+        led["last_wake_injected_at"] = time.time()
+        _note_fresh_wake(led, unread, expired=expired)
+        self.uncertain_send = True  # a send attempt, not a deferral (V1)
+        self.refresh_send = expired
+        if owed_id is not None:  # count resends of the same owed body
+            n = (int(led.get("uncertain_count", 0) or 0)
+                 if led.get("uncertain_for_id") == owed_id else 0)
+            led["uncertain_for_id"], led["uncertain_count"] = owed_id, n + 1
+        print(f"[monitor] {self.name}: {self.send_label} UNCERTAIN: {reason} "
+              f"— DM held owed, no resend until the cell drains or the "
+              f"standing wake expires", flush=True)
+        self.deferred_reason = f"{self.send_label} uncertain: {reason}"
+        return None
 
     def pending_label(self, count: int) -> str:
         plural = "s" if count != 1 else ""
         return f"{count} DM{plural} not yet delivered to {self.name}"
+
+
+_GROK_LEADER_SEND_TIMEOUT_S = 60.0
+#: After writing session/prompt, wait up to this long for the leader to
+#: ADMIT it: a same-session `_x.ai/queue/changed` frame listing the WHOLE
+#: prompt text (which ends in an attempt-unique nonce), same-session
+#: `user_message_chunk` echoes that together contain it, or a well-formed
+#: result object for our own request id. The turn
+#: itself survives the detach (card #2060, post 126197), so the sink never
+#: waits for the turn. No admission in the window is UNCERTAIN, not success
+#: (plan-review #9467 F1).
+_GROK_LEADER_ADMIT_S = 15.0
+
+
+def _proc_start_ticks(pid: int) -> "int | None":
+    """Field 22 of /proc/<pid>/stat (start time in clock ticks), or None."""
+    try:
+        raw = Path(f"/proc/{int(pid)}/stat").read_bytes()
+    except (OSError, ValueError):
+        return None
+    # comm (field 2) is raw bytes any process can set (spaces, parens, invalid
+    # UTF-8); parse bytes, and fields resume after the last ')'.
+    rest = raw.rsplit(b")", 1)[-1].split()
+    try:
+        return int(rest[19])  # rest[0] is field 3, so field 22 is rest[19]
+    except (IndexError, ValueError):
+        return None
+
+
+def _proc_socket_inodes(pids) -> set:
+    """The socket inodes held by `pids` (from /proc/<pid>/fd), as strings."""
+    inodes = set()
+    for pid in pids:
+        try:
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                link = os.readlink(f"/proc/{pid}/fd/{fd}")
+            except OSError:
+                continue
+            if link.startswith("socket:[") and link.endswith("]"):
+                inodes.add(link[8:-1])
+    return inodes
+
+
+def _is_grok_leader(pid) -> bool:
+    """True when /proc/<pid>/cmdline is exactly `<grok…> agent leader …`."""
+    try:
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+    except OSError:
+        return False
+    return (len(argv) >= 3 and os.path.basename(argv[0]).startswith(b"grok")
+            and argv[1:3] == [b"agent", b"leader"])
+
+
+def _sock_servers(sock: str, inodes: set, *, _which=shutil.which, _run=subprocess.run):
+    """(leader_pids, any_connection, why) for accepted connections on the
+    unix path `sock` whose PEER is one of `inodes`.
+
+    ss -xpn lists the server side of each accepted connection with the
+    path, its local inode, the peer address, the PEER INODE and every
+    process holding that socket. A child that inherited the descriptor is
+    a second owner of the SAME socket (validate #9482 F2), so only owners
+    that are `grok agent leader` count; a matched socket with no such owner
+    is named. The path matches as given or fully resolved (F4: ss shows it
+    as it was bound). An ss error is named (F3).
+    """
+    prog = _which("ss")
+    if not prog:
+        return (set(), False, "ss not found: cannot tell which leader a "
+                              "connection reaches, so no send")
+    try:
+        res = _run([prog, "-xpn"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return (set(), False, f"ss failed: {exc}")
+    if getattr(res, "returncode", 0) not in (0, None):
+        return (set(), False, f"ss failed (rc={res.returncode}): "
+                              f"{(getattr(res, 'stderr', '') or '').strip()[:120]}")
+    paths = {sock, os.path.realpath(sock)}
+    any_conn, leaders = False, set()
+    for line in (res.stdout or "").splitlines():
+        path = next((x for x in paths if f" {x} " in line), None)
+        if path is None:
+            continue
+        any_conn = True
+        rest = line.split(f" {path} ", 1)[1].split()
+        if len(rest) >= 3 and rest[2] in inodes:
+            owners = [int(m) for m in re.findall(r"pid=(\d+)", " ".join(rest[3:]))]
+            mine = [o for o in owners if _is_grok_leader(o)]
+            if not mine:
+                return (set(), True, f"pid(s) {owners} serving {sock} are not "
+                                     "`grok agent leader`")
+            leaders.update(mine)
+    return (leaders, any_conn, "")
+
+
+def _grok_tui_leader(grok_home, tui_pid, *, _which=shutil.which,
+                     _run=subprocess.run, _start_ticks=None) -> tuple:
+    """((leader_pid, start_ticks), "") for the grok leader that serves the
+    pinned TUI's own connection on ``<grok_home>/leader.sock``; else
+    (None, reason).
+
+    Live findings (card #2060, grok 1.0.112):
+    - V4c: with no leader listening, ``grok agent --leader`` starts a NEW
+      daemonized leader that runs the turn where the TUI never shows it.
+    - V4d: a leader outlives its TUI, and a restarted TUI (quit or killed,
+      then ``--continue``) JOINS that orphaned leader (parent 1). So the
+      leader need not be the TUI's child: what counts is the connection.
+    The server process must be ``<grok…> agent leader``. The returned
+    identity lets the caller bind the client's own connection to this
+    leader and prove the same leader served after the send (#9483, #9486).
+    """
+    _start_ticks = _start_ticks or _proc_start_ticks
+    sock = str(Path(grok_home) / "leader.sock")
+    if not os.path.isdir(f"/proc/{tui_pid}/fd"):
+        return (None, f"cannot read the TUI's sockets (pid {tui_pid})")
+    servers, any_conn, why = _sock_servers(sock, _proc_socket_inodes([tui_pid]),
+                                           _which=_which, _run=_run)
+    if why:
+        return (None, why)
+    if not any_conn:
+        return (None, f"nothing is connected to {sock}: no leader serves it, or "
+                      "the TUI is not in leader mode (a send could start a stray one)")
+    if not servers:
+        return (None, f"the TUI (pid {tui_pid}) is not connected to the leader "
+                      f"on {sock}: a stray leader holds the socket")
+    if len(servers) != 1:
+        return (None, f"the TUI's connection on {sock} is served by {sorted(servers)}: "
+                      "refusing to guess which is its leader")
+    (pid,) = servers  # already checked to be `grok agent leader`
+    ticks = _start_ticks(pid)
+    if ticks is None:
+        return (None, f"leader pid {pid} exited during the check")
+    return ((pid, ticks), "")
+
+
+def _grok_client_bound(grok_home, client_pid, leader, *, _which=shutil.which,
+                       _run=subprocess.run, _start_ticks=None) -> tuple:
+    """(True, "") when the ACP client's OWN connection on leader.sock is
+    served by exactly `leader` (pid, start ticks); else (False, reason).
+
+    Plan-review #9486: the TUI's link says which leader serves the TUI, not
+    where a new client lands. If the path was rebound to another listener,
+    the client reaches that one. So measure the client's own socket. The
+    client leads its own process group (start_new_session), and every
+    process in that group counts as the client.
+    """
+    _start_ticks = _start_ticks or _proc_start_ticks
+    sock = str(Path(grok_home) / "leader.sock")
+    group = [client_pid]
+    try:
+        for d in os.listdir("/proc"):
+            if d.isdigit() and int(d) != client_pid:
+                try:
+                    # getpgid, not a /proc/<pid>/stat text parse: another
+                    # user's process name can hold bytes that are not UTF-8.
+                    if os.getpgid(int(d)) == client_pid:
+                        group.append(int(d))
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    servers, _any, why = _sock_servers(sock, _proc_socket_inodes(group),
+                                       _which=_which, _run=_run)
+    if why:
+        return (False, why)
+    if not servers:
+        return (False, f"the client (pid {client_pid}) holds no connection to a "
+                       f"leader on {sock}")
+    if servers != {leader[0]} or _start_ticks(leader[0]) != leader[1]:
+        return (False, f"the client's connection on {sock} reaches {sorted(servers)}, "
+                       f"not the TUI's leader {leader}")
+    return (True, "")
+
+
+def _grok_live_session(grok_home: Path, *, _start_ticks=_proc_start_ticks) -> tuple:
+    e, why = _grok_live_entry(grok_home, _start_ticks=_start_ticks)
+    if e is None:
+        return (None, None, why)
+    return (str(e["session_id"]), str(e.get("cwd") or ""), "")
+
+
+def _grok_live_entry(grok_home: Path, *, _start_ticks=_proc_start_ticks) -> tuple:
+    """(session_id, cwd, "") of the ONE live TUI session, else (None, None, reason).
+
+    Pinned from grok's own ``<grok_home>/active_sessions.json``: an entry is live
+    only when its pid runs AND that pid's start time equals the recorded
+    ``pid_start`` (a recycled pid does not count). Never newest-by-cwd: one cwd
+    held three sessions in the #2060 probe, one of them empty (#1956).
+    """
+    path = Path(grok_home) / "active_sessions.json"
+    try:
+        entries = json.loads(path.read_text())
+    except FileNotFoundError:
+        return (None, f"{path} missing: no grok TUI has run in this home")
+    except (OSError, ValueError) as exc:
+        return (None, f"{path} unreadable: {exc}")
+    if not isinstance(entries, list):
+        return (None, f"{path} is not a list")
+    live = []
+    for e in entries:
+        if not isinstance(e, dict) or not e.get("session_id"):
+            continue
+        pid, start = e.get("pid"), e.get("pid_start")
+        if isinstance(pid, int) and isinstance(start, int) and _start_ticks(pid) == start:
+            live.append(e)
+    if not live:
+        return (None, f"no live session in {path} ({len(entries)} listed, "
+                      "none with a running pid): the cell's grok TUI is down")
+    if len(live) > 1:
+        ids = ", ".join(str(e["session_id"]) for e in live)
+        return (None, f"{len(live)} live sessions in {path} ({ids}): "
+                      "refusing to guess which one is the cell")
+    return (live[0], "")
+
+
+def _grok_leader_send(grok_home: str, text: str, *,
+                      _which=shutil.which,
+                      _popen=subprocess.Popen,
+                      _start_ticks=_proc_start_ticks,
+                      _timeout: float = _GROK_LEADER_SEND_TIMEOUT_S,
+                      _admit: float = _GROK_LEADER_ADMIT_S,
+                      _check_leader=None,
+                      _check_client=None,
+                      ) -> tuple:
+    """Inject `text` as a turn into the cell's live grok TUI, then detach.
+
+    Speaks ACP to the TUI's shared leader (``grok agent --leader
+    --leader-socket <grok_home>/leader.sock stdio``): ``initialize``, then
+    ``session/load`` of the pinned live session, then ``session/prompt``,
+    then waits up to `_admit` for the leader to admit the prompt (see
+    `_GROK_LEADER_ADMIT_S`) and detaches; the turn runs on in the TUI and
+    the cell answers through its own MCP tools. HOME is the cell's (the
+    parent of `grok_home`), so the client uses the cell's grok home.
+
+    Returns one of three outcomes, every one bounded by `_timeout` (reads
+    AND writes, plan-review #9467 F2):
+      (True, "")       admitted: delivery proven by a correlated frame
+      (False, reason)  refused, or failed before the prompt was written:
+                       nothing was injected, so a later retry is safe
+      (None, reason)   UNCERTAIN: the prompt was (being) written but no
+                       admission was seen. The caller must neither advance
+                       the cursor nor resend blindly.
+    """
+    import queue as _queue
+    import threading as _threading
+
+    home = Path(grok_home)
+    sock = home / "leader.sock"
+    try:
+        have_sock = sock.exists()
+    except OSError as exc:  # validate #9466 V3: an unreadable grok home
+        return (False, f"grok home {home} unreadable: {exc}")
+    if not have_sock:
+        return (False, f"leader socket {sock} missing: the cell's grok TUI is "
+                       "not in leader mode (needs [cli] use_leader = true and "
+                       "no --sandbox profile, which turns leader mode off)")
+    entry, why = _grok_live_entry(home, _start_ticks=_start_ticks)
+    if entry is None:
+        return (False, why)
+    sid, cwd, tui_pid = str(entry["session_id"]), str(entry.get("cwd") or ""), entry["pid"]
+    # Module-global lookup at call time so a suite can patch the check.
+    _check_leader = _check_leader or _grok_tui_leader
+    leader, why = _check_leader(home, tui_pid)
+    if leader is None:  # V4c/V4d: only the leader serving the TUI's own link
+        return (False, why)
+    prog = _which("grok")
+    if not prog:
+        return (False, "grok binary not found on PATH")
+    if cwd and not os.path.isdir(cwd):  # validate #9466 V2: name it, not "binary"
+        return (False, f"the live session's cwd {cwd} no longer exists")
+    # An attempt-unique tail makes the whole prompt text a correlation key, so
+    # neither another prompt nor an earlier attempt of this one can admit it.
+    text = f"{text}\n\n[swarph delivery {os.urandom(8).hex()}]"
+    argv = [prog, "agent", "--leader", "--leader-socket", str(sock), "stdio"]
+    env = dict(os.environ, HOME=str(home.parent))
+    try:
+        # Own process group: cleanup reaches any helper the client starts,
+        # which would otherwise hold stdout (and a pump thread) open.
+        proc = _popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                      stderr=subprocess.DEVNULL, text=True, bufsize=1, env=env,
+                      cwd=cwd or None, start_new_session=True)
+    except OSError as exc:
+        return (False, f"grok agent stdio failed to launch: {exc}")
+
+    lines: "_queue.Queue" = _queue.Queue()
+
+    def _pump():
+        try:
+            for line in proc.stdout:
+                lines.put(line)
+        except (OSError, ValueError):
+            pass
+        lines.put(None)
+
+    _threading.Thread(target=_pump, daemon=True).start()
+    deadline = time.monotonic() + _timeout
+    stuck = []  # writer threads still blocked in a full pipe
+
+    def _write(obj) -> str:
+        """Write one frame within the deadline: "" or a NAMED reason."""
+        data = json.dumps(obj) + "\n"
+        res = []
+
+        def _w():
+            try:
+                proc.stdin.write(data)
+                proc.stdin.flush()
+                res.append("")
+            except (OSError, ValueError):
+                res.append("leader client closed its stdin")
+
+        t = _threading.Thread(target=_w, daemon=True)
+        t.start()
+        t.join(max(0.0, deadline - time.monotonic()))
+        if t.is_alive():
+            stuck.append(t)
+            return f"write timed out after {_timeout:.0f}s (leader client not reading)"
+        return res[0] if res else "leader client closed its stdin"
+
+    def _await(req_id, until, admitted=None):
+        """The response to req_id, None on timeout, "eof", "admitted" when
+        `admitted(frame)` matches a notification, or ("bad", why) for a
+        frame that is valid JSON but not an object."""
+        while True:
+            left = min(until, deadline) - time.monotonic()
+            if left <= 0:
+                return None
+            try:
+                line = lines.get(timeout=left)
+            except _queue.Empty:
+                return None
+            if line is None:
+                return "eof"
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue  # non-JSON noise on stdout
+            if not isinstance(msg, dict):
+                return ("bad", f"non-object frame {type(msg).__name__}: "
+                               f"{line.strip()[:80]}")
+            if "method" in msg and "id" in msg:
+                # Agent->client request: refuse it; the TUI owns approvals.
+                if msg["method"] == "session/request_permission":
+                    _write({"jsonrpc": "2.0", "id": msg["id"],
+                            "result": {"outcome": {"outcome": "cancelled"}}})
+                else:
+                    _write({"jsonrpc": "2.0", "id": msg["id"], "error": {
+                        "code": -32601, "message": "swarph sink: not supported"}})
+                continue
+            if "method" in msg:
+                if admitted is not None and admitted(msg):
+                    return "admitted"
+                continue
+            rid = msg.get("id")
+            if type(rid) is int and rid == req_id:  # bool is not an id
+                bad = _bad_response(msg)
+                return ("bad", bad) if bad else msg
+
+    def _bad_response(msg) -> str:
+        """"" for a well-formed JSON-RPC 2.0 response, else why not
+        (plan-review #9476 F3: check version and shape before classifying)."""
+        if msg.get("jsonrpc") != "2.0":
+            return f"response id={msg.get('id')} without jsonrpc 2.0"
+        if ("result" in msg) == ("error" in msg):
+            return f"response id={msg.get('id')} has neither or both result and error"
+        if "error" in msg:
+            e = msg["error"]
+            if not (isinstance(e, dict) and type(e.get("code")) is int
+                    and isinstance(e.get("message"), str)):
+                return f"response id={msg.get('id')} has a malformed error member"
+        return ""
+
+    def _err(msg) -> str:
+        e = msg["error"]  # shape checked by _bad_response
+        return f"{e['code']} {e['message'][:160]}"
+
+    def _call(req_id, method, params, what):
+        why = _write({"jsonrpc": "2.0", "id": req_id, "method": method,
+                      "params": params})
+        if why:
+            return f"{what}: {why}"
+        msg = _await(req_id, deadline)
+        if msg is None:
+            return f"{what} timed out after {_timeout:.0f}s"
+        if msg == "eof":
+            return f"{what}: leader client exited (rc={proc.poll()})"
+        if isinstance(msg, tuple):
+            return f"{what}: protocol error: {msg[1]}"
+        if "error" in msg:
+            return f"{what} refused: {_err(msg)}"
+        return ""
+
+    echoed = []  # same-session user_message_chunk texts seen after the write
+
+    def _is_admission(msg) -> bool:
+        # Correlation is on the WHOLE attempt-unique text (it ends in this
+        # attempt's nonce), never a prefix: MuseSink prompts share a generic
+        # header, and a resend repeats the body (plan-review #9476 F1).
+        p = msg.get("params")
+        if not isinstance(p, dict) or p.get("sessionId") != sid:
+            return False
+        if msg.get("method") == "_x.ai/queue/changed":
+            ents = p.get("entries")
+            texts = ([e.get("text") for e in ents if isinstance(e, dict)]
+                     if isinstance(ents, list) else [])
+            return text in texts or p.get("runningText") == text
+        u = p.get("update")
+        if msg.get("method") == "session/update" and isinstance(u, dict) \
+                and u.get("sessionUpdate") == "user_message_chunk":
+            c = u.get("content")
+            t = c.get("text") if isinstance(c, dict) else None
+            if isinstance(t, str):
+                echoed.append(t)
+                return text in "".join(echoed)
+        return False
+
+    ok, reason, started = False, "", False
+    try:
+        reason = _call(1, "initialize", {
+                      "protocolVersion": 1,
+                      "clientCapabilities": {"fs": {"readTextFile": False,
+                                                    "writeTextFile": False},
+                                             "terminal": False}}, "initialize")
+        if not reason:
+            # #9486: the client answered, so it is connected. Its OWN link must
+            # reach the leader that serves the TUI, before any load or prompt.
+            bound, why = (_check_client or _grok_client_bound)(home, getattr(proc, "pid", None), leader)
+            if not bound:
+                reason = f"before session/load: {why}"
+        reason = reason or _call(2, "session/load", {"sessionId": sid, "cwd": cwd,
+                                                     "mcpServers": []},
+                                 f"session/load {sid}")
+        if not reason:
+            started = True
+            why = _write({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                          "params": {"sessionId": sid, "prompt": [
+                              {"type": "text", "text": text}]}})
+            if why:
+                # The write had STARTED: a timeout or a broken pipe can come
+                # after the whole frame reached the client (plan-review #9477:
+                # write() consumed it, then flush() raised). Not provably
+                # absent, so never the retryable REFUSED.
+                ok, reason = None, f"uncertain: session/prompt {why} after the write started"
+            else:
+                msg = _await(3, time.monotonic() + _admit, _is_admission)
+                if msg == "admitted":
+                    ok = True
+                elif isinstance(msg, dict) and "error" in msg:
+                    reason = f"session/prompt refused: {_err(msg)}"
+                elif isinstance(msg, dict) and isinstance(msg["result"], dict):
+                    ok = True  # a fast turn already answered OUR request id
+                elif isinstance(msg, dict):
+                    ok, reason = None, ("uncertain: session/prompt result is "
+                                        f"{type(msg['result']).__name__}, not an object")
+                elif isinstance(msg, tuple):
+                    ok, reason = None, f"uncertain: protocol error after prompt: {msg[1]}"
+                elif msg == "eof":
+                    ok, reason = None, (f"uncertain: leader client exited "
+                                        f"(rc={proc.poll()}) before admitting the prompt")
+                else:
+                    ok, reason = None, (f"uncertain: no admission of the prompt "
+                                        f"within {_admit:.0f}s")
+    except Exception as exc:  # validate #9466 V3: every exception is an outcome
+        what = f"{type(exc).__name__}: {str(exc)[:120]}"
+        if started:
+            ok, reason = None, f"uncertain: {what} after the prompt write started"
+        else:
+            ok, reason = False, f"before the prompt: {what}"
+    finally:
+        import signal as _signal
+
+        def _signal_group(sig):
+            # The client leads its own group (start_new_session): signal the
+            # group so helpers go too; a test double without a pid gets the
+            # plain call.
+            try:
+                os.killpg(proc.pid, sig)
+            except (AttributeError, TypeError, ProcessLookupError, PermissionError):
+                (proc.kill if sig == _signal.SIGKILL else proc.terminate)()
+
+        if stuck:
+            # A writer is blocked in the full pipe and holds the stream lock:
+            # kill first so its write fails, then never touch stdin.
+            try:
+                _signal_group(_signal.SIGKILL)
+            except Exception:
+                pass
+            for t in stuck:
+                t.join(2)
+        else:
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+            try:
+                _signal_group(_signal.SIGTERM)
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                _signal_group(_signal.SIGKILL)
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+        try:
+            # Stragglers in the group (a helper that ignored SIGTERM) go too.
+            os.killpg(proc.pid, _signal.SIGKILL)
+        except Exception:
+            pass
+    if ok:
+        # The race: the TUI's leader may have died during the send and the
+        # client started a stray one. Delivered only if the SAME leader
+        # (pid and start time) still serves the TUI (#9483).
+        after, why = _check_leader(home, tui_pid)
+        if after != leader:
+            ok, reason = None, ("uncertain: the leader changed during the send "
+                                f"({leader} before, {after} after){': ' + why if why else ''}")
+    return (True, "") if ok else (ok, reason)
+
+
+class GrokLeaderSink(MuseSink):
+    """Wake a live grok TUI by injecting a turn through its shared leader.
+
+    Same standing-wake and edge-trigger rules as MuseSink (#1452); only the
+    send differs (card #2060 step 2). The TUI must run in leader mode, which
+    grok turns off under any ``--sandbox`` profile.
+    """
+
+    send_label = "grok-leader send"
+
+    def __init__(self, grok_home: str):
+        Sink.__init__(self, f"grok-leader:{grok_home}")
+        self.session = grok_home
+        self.grok_home = grok_home
+
+    def _send(self, text: str) -> tuple:
+        return _grok_leader_send(self.grok_home, text)
 
 
 _CODEX_SEND_TIMEOUT_S = 120.0
@@ -2897,6 +3495,14 @@ def parse_sink(spec: str) -> Sink:
                 "sink 'muse:' needs a session, e.g. muse:<session-uuid>"
             )
         return MuseSink(session)
+    if spec.startswith("grok-leader:"):
+        home = spec[len("grok-leader:"):]
+        if not home:
+            raise MonitorSinkError(
+                "sink 'grok-leader:' needs the cell's grok home, e.g. "
+                "grok-leader:/home/ubuntu/grok-researcher/.grok-cell/.grok"
+            )
+        return GrokLeaderSink(home)
     if spec.startswith("codex:"):
         thread = spec[len("codex:"):]
         if not thread:
@@ -2917,7 +3523,7 @@ def parse_sink(spec: str) -> Sink:
     raise MonitorSinkError(
         f"unknown sink {spec!r}; expected pull, none, stdout, tmux:<target>, "
         "tmux-notify:<target>, cursor-print:<cell>, muse:<session>, "
-        "or codex:<thread>"
+        "grok-leader:<grok-home>, or codex:<thread>"
     )
 
 
@@ -5074,6 +5680,20 @@ def _monitor_deliver(state: MonitorState) -> None:
                         changed = True
                     continue
                 outcome = sink.deliver(state, [], observed)
+                if outcome is None and getattr(sink, "uncertain_send", False):
+                    # Card #2060 (validate #9466 V1): an UNCERTAIN refresh was a
+                    # send attempt (a prompt may have landed), not a deferral.
+                    # Count it like a sent one so the bound and the single
+                    # stall alert still come; the sink already restarted the
+                    # clock and set the flag.
+                    led["standing_refresh_count"] = refresh_count + 1
+                    led["standing_refresh_for_id"] = delivered
+                    print(f"{state.log_prefix} standing wake refresh for {sink.name} "
+                          f"UNCERTAIN (refresh {refresh_count + 1}/"
+                          f"{STANDING_WAKE_MAX_CAUGHTUP_REFRESHES} for id {delivered})",
+                          flush=True)
+                    changed = True
+                    continue
                 if outcome is None:
                     # Card #1452 rework 2 (note 89818 item 1): plain tmux
                     # clears wake_outstanding when a turn is running (#620)

@@ -496,7 +496,7 @@ def _swarph_subcommand(parts: list[str]) -> list[str]:
     return []
 
 
-_PUSH_SINK_PREFIXES = ("tmux:", "muse:", "codex:")
+_PUSH_SINK_PREFIXES = ("tmux:", "muse:", "codex:", "grok-leader:")
 
 
 def _is_push_sink(value: str) -> bool:
