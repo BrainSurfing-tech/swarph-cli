@@ -256,6 +256,24 @@ def report_run(usage_dir, provider, cell, model, input_tokens, output_tokens, co
         raise XaiError("cannot append the private xAI run ledger") from None
 
 
+def _validate_key_mapping(mapping, cells):
+    """Shape rules for the key->cell attribution map; None when invalid.
+
+    Shared by the disk reader below and the card #2126 staged (in-memory)
+    path: an invalid map means unattributed spend, never an error.
+    """
+    if not isinstance(mapping, dict):
+        return None
+    result = {}
+    for key_id, cell in mapping.items():
+        if (not _TEAM.fullmatch(key_id) or not isinstance(cell, str)
+                or cell not in cells or scrub_text(cell) != cell
+                or key_id.lower() in result):
+            return None
+        result[key_id.lower()] = cell
+    return result
+
+
 def _key_map(path, cells):
     """Operator-owned data, not a source of credentials or arbitrary display text."""
     try:
@@ -264,16 +282,7 @@ def _key_map(path, cells):
         if len(raw) > _MAX_BODY:
             return None
         mapping = json.loads(raw)
-        if not isinstance(mapping, dict):
-            return None
-        result = {}
-        for key_id, cell in mapping.items():
-            if (not _TEAM.fullmatch(key_id) or not isinstance(cell, str)
-                    or cell not in cells or scrub_text(cell) != cell
-                    or key_id.lower() in result):
-                return None
-            result[key_id.lower()] = cell
-        return result
+        return _validate_key_mapping(mapping, cells)
     except FileNotFoundError:
         return {}
     except (OSError, ValueError, TypeError, RecursionError):
@@ -331,11 +340,23 @@ def _charged(document, remaining):
         return Decimal(0)
 
 
-def spend_windows(usage_dir, document, cells=()):
+#: Sentinel for spend_windows: read the key map from disk (historic path).
+_READ_KEY_MAP_FROM_DISK = object()
+
+
+def spend_windows(usage_dir, document, cells=(), *, key_map=_READ_KEY_MAP_FROM_DISK):
     """Usage value from the billing sum, minus keys mapped to cells.
 
     Charged is the balance change between the last two reads, and a top-up hides it.
     The all-zero key is subscription or CLI usage, not an unattributed caller.
+
+    ``key_map`` selects the attribution-map source: the default reads
+    ``xai-key-map.json`` from ``usage_dir`` (disk mode). Card #2126 staged
+    (in-memory) callers pass ``(state, parsed)`` where state is "absent"
+    (map file missing -> unattributed-everything baseline ``{}``),
+    "invalid" (unreadable or shape-violating -> None, unattributed), or
+    "present" (``parsed`` shape-validated against ``cells`` here, so the
+    same rules bind both modes).
     """
     cutoff = parse_time(document.get("read_at"))
     if cutoff is None:
@@ -356,7 +377,18 @@ def spend_windows(usage_dir, document, cells=()):
         sum(v[index] for v in by_key.values()) > cost for index, cost in enumerate(truth)
     ):
         by_key = None
-    mapping = _key_map(usage_dir / _KEY_MAP, cells) if by_key is not None else None
+    if by_key is None:
+        mapping = None
+    elif key_map is _READ_KEY_MAP_FROM_DISK:
+        mapping = _key_map(usage_dir / _KEY_MAP, cells)
+    else:
+        state, parsed = key_map
+        if state == "absent":
+            mapping = {}
+        elif state == "invalid":
+            mapping = None
+        else:
+            mapping = _validate_key_mapping(parsed, cells)
     rows = {}
     for index, (window, cost) in enumerate(zip(("day", "month"), truth)):
         attributed = (None if by_key is None or mapping is None else

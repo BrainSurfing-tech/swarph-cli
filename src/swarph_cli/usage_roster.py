@@ -65,7 +65,8 @@ def _finite_pct(value) -> bool:
             and math.isfinite(value))
 
 
-def plan_roster_writes(*, usage_dir, pool_map, now) -> tuple:
+def plan_roster_writes(*, usage_dir, pool_map, now, documents=None,
+                       invalid_names=(), xai_key_map_info=None) -> tuple:
     """Plan the pool-to-roster push. Returns (writes, skips).
 
     ``writes`` is [{peer, pool, body}] with body the exact PUT payload —
@@ -79,10 +80,26 @@ def plan_roster_writes(*, usage_dir, pool_map, now) -> tuple:
     the last pool wins by iteration order. ``skips`` is [{pool, reason}],
     one entry per pool that yields nothing. Pure: no network, no token,
     no clock reads (``now`` is passed in).
+
+    Card #2126 staged mode (``documents`` given: filename to parsed dict
+    or None, as collect_rows documents): rows derive from those staged
+    bytes (the SAME bytes the generation bundle binds — no reload after
+    the push network phase) and skip reasons derive from staged states
+    (``invalid_names`` holds the filenames whose staged record is
+    invalid). Disk mode (``documents`` None) reads the usage dir exactly
+    as before.
     """
-    usage_dir = Path(usage_dir)
-    rows = collect_rows(usage_dir=usage_dir, pool_map=pool_map, now=now,
-                        snapshot={"readings": {}})
+    in_memory = documents is not None
+    invalid = set(invalid_names)
+    if usage_dir is not None:
+        usage_dir = Path(usage_dir)
+    if in_memory:
+        rows = collect_rows(usage_dir=usage_dir, pool_map=pool_map, now=now,
+                            snapshot={"readings": {}}, documents=documents,
+                            xai_key_map_info=xai_key_map_info)
+    else:
+        rows = collect_rows(usage_dir=usage_dir, pool_map=pool_map, now=now,
+                            snapshot={"readings": {}})
     planned: list = []
     skips: list = []
     for pool in pool_map.get("pools", []):
@@ -111,7 +128,17 @@ def plan_roster_writes(*, usage_dir, pool_map, now) -> tuple:
             continue
         # No fresh percentage window: name exactly why, then move on —
         # other pools still sync.
-        docs = _read_files(usage_dir, pool.get("files") or [])
+        if in_memory:
+            docs = {}
+            for filename in pool.get("files") or []:
+                if filename in invalid:
+                    docs[filename] = _MALFORMED
+                elif isinstance(documents.get(filename), dict):
+                    docs[filename] = documents[filename]
+                else:
+                    docs[filename] = _MISSING
+        else:
+            docs = _read_files(usage_dir, pool.get("files") or [])
         stated = [d for d in docs.values() if isinstance(d, dict)]
         aged = [r for r in rows
                 if r.get("pool") == name and _finite_pct(r.get("used_pct"))]

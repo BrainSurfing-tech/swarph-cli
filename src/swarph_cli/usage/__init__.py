@@ -200,6 +200,11 @@ def _iso_z(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _iso_us(moment: datetime) -> str:
+    """UTC ISO with MICROSECONDS and a Z suffix (in-memory view precision)."""
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
 def pool_for_file(pool_map: dict, filename: str, provider) -> "dict | None":
     """Which pool a usage file belongs to, by filename then provider."""
     for pool in pool_map["pools"]:
@@ -242,12 +247,31 @@ def plan_from_document(document: dict) -> "str | None":
     return None
 
 
-def _windows_from_document(document: "dict | None") -> "tuple | None":
+def _windows_from_document(document: "dict | None", *,
+                           raw_strings: bool = False) -> "tuple | None":
     if document is None:
         return None
     read_at = parse_time(document.get("read_at"))
     if read_at is None:
         return None
+    if raw_strings:
+        # Card #2126 in-memory view: carry the source's own strings
+        # verbatim (microseconds preserved); non-string stamps (epoch
+        # numbers) normalise to microsecond ISO. Disk mode keeps the
+        # historic seconds-truncated _iso_z rendering byte-identically.
+        raw_read = document.get("read_at")
+        read_iso = raw_read if isinstance(raw_read, str) else _iso_us(read_at)
+    else:
+        read_iso = _iso_z(read_at)
+
+    def _resets_iso(raw_value):
+        parsed = parse_time(raw_value)
+        if raw_strings:
+            if isinstance(raw_value, str) and parsed is not None:
+                return raw_value
+            return _iso_us(parsed) if parsed is not None else None
+        return _iso_z(parsed) if parsed is not None else None
+
     windows = document.get("windows")
     quota = document.get("quota")
     rows: list[tuple] = []
@@ -258,10 +282,9 @@ def _windows_from_document(document: "dict | None") -> "tuple | None":
             used = entry.get("used_percentage")
             if isinstance(used, bool) or not isinstance(used, (int, float)):
                 continue
-            resets = parse_time(entry.get("resets_at"))
             rows.append((str(name), float(used),
-                         _iso_z(resets) if resets else None,
-                         _iso_z(read_at),
+                         _resets_iso(entry.get("resets_at")),
+                         read_iso,
                          document.get("provider"), document.get("source")))
     elif isinstance(quota, dict):
         for name, entry in quota.items():
@@ -271,10 +294,9 @@ def _windows_from_document(document: "dict | None") -> "tuple | None":
             if (isinstance(remaining, bool)
                     or not isinstance(remaining, (int, float))):
                 continue
-            resets = parse_time(entry.get("reset_time"))
             rows.append((str(name), 100.0 * (1.0 - float(remaining)),
-                         _iso_z(resets) if resets else None,
-                         _iso_z(read_at),
+                         _resets_iso(entry.get("reset_time")),
+                         read_iso,
                          document.get("provider"), document.get("source")))
     else:
         return None
@@ -300,9 +322,26 @@ def _producer_fields(pool: dict, default_stale_h: float) -> dict:
     }
 
 
-def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
-                 snapshot: "dict | None" = None) -> list:
-    """One row per pool+window in map order; missing pools keep a row."""
+def collect_rows(*, usage_dir=None, pool_map, now: "datetime | None" = None,
+                 snapshot: "dict | None" = None, documents=None,
+                 xai_key_map_info=None) -> list:
+    """One row per pool+window in map order; missing pools keep a row.
+
+    Two modes. Disk mode (``documents`` None, the historic default) reads
+    the usage dir exactly as before — byte-identical behaviour. Staged
+    in-memory mode (card #2126: ``documents`` maps filename to the parsed
+    dict, or None for absent/strict-invalid files) performs ZERO
+    filesystem reads: ``usage_dir`` may be None and is never touched, the
+    xAI attribution map comes from ``xai_key_map_info`` (a
+    ``(state, parsed)`` pair as spend_windows documents; None means the
+    map file was absent), and the generic pool branch carries the source's
+    own read_at/resets_at strings verbatim (microseconds preserved; the
+    grok and xAI branches already did). In-memory rows are otherwise
+    derived by the same code as disk rows.
+    """
+    in_memory = documents is not None
+    if in_memory and xai_key_map_info is None:
+        xai_key_map_info = ("absent", None)
     moment = now or datetime.now(timezone.utc)
     default_stale_h = float(pool_map.get("stale_after_hours", 6))
     prev_map = (snapshot or {}).get("readings")
@@ -318,17 +357,26 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
             name not in newest_by_pool or previous_at > newest_by_pool[name][0]
         ):
             newest_by_pool[name] = previous_at, reading
+    if in_memory:
+        names = sorted(documents)
+    else:
+        names = [p.name for p in _pool_files(Path(usage_dir))]
     seen: dict = {}
-    for path in _pool_files(Path(usage_dir)):
-        document = read_document(path)
+    for name in names:
+        if in_memory:
+            document = documents[name]
+            path = None
+        else:
+            path = Path(usage_dir) / name
+            document = read_document(path)
         if document is None:
             continue
-        pool = pool_for_file(pool_map, path.name, document.get("provider"))
+        pool = pool_for_file(pool_map, name, document.get("provider"))
         if pool is None:
             continue
         producer = _producer_fields(pool, default_stale_h)
         metered = {}
-        grok = path.name == "grok.json" and document.get("provider") == "grok"
+        grok = name == "grok.json" and document.get("provider") == "grok"
         if grok:
             windows = document.get("windows")
             if not isinstance(windows, dict):
@@ -339,12 +387,18 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
                       if isinstance(fields := windows.get(name, {}), dict)]
         elif document.get("provider") == "xai-api":
             from swarph_cli.usage.xai import spend_windows
-            metered = spend_windows(Path(usage_dir), document, pool.get("cells") or [])
+            if in_memory:
+                metered = spend_windows(None, document,
+                                        pool.get("cells") or [],
+                                        key_map=xai_key_map_info)
+            else:
+                metered = spend_windows(Path(usage_dir), document,
+                                        pool.get("cells") or [])
             parsed = [(window, None, document["windows"][window].get("resets_at"),
                        document["read_at"], document["provider"], document.get("source"))
                       for window in metered]
         else:
-            parsed = _windows_from_document(document)
+            parsed = _windows_from_document(document, raw_strings=in_memory)
         if not parsed:
             continue
         plan = plan_from_document(document)

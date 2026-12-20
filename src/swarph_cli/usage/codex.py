@@ -197,31 +197,15 @@ def build_document(rate_limits: dict, *, read_at: datetime,
     }
 
 
-def write_openai_json(*, sessions_dir=None, usage_dir=None,
-                       read_at=None) -> "dict | None":
-    """Write openai.json from the newest mappable rate_limits reading.
+def _build_openai_document(*, sessions_dir=None,
+                           read_at=None) -> "tuple | None":
+    """The openai.json body for the newest mappable reading, or None.
 
-    Every rollout's LAST rate_limits event is a candidate reading, ranked
-    by that event's own timestamp (the file mtime when the event has none);
-    equal times keep the newer-mtime file. A rollout with no rate_limits
-    event, or whose rate_limits cannot be mapped (windows empty, for
-    example used_percent present but resets_at absent), is skipped. A
-    resumed session keeps its old dated name and can be the newest file
-    while holding an old reading, so mtime alone never picks the winner.
-
-    ``read_at`` in the written file is the chosen event's own timestamp.
-    When that event has no timestamp it is the rollout file's mtime, and
-    ``source`` says so. The optional ``read_at`` argument overrides that
-    clock for a caller that already resolved one; the default is never
-    ``datetime.now``.
-
-    Returns {"path", "windows", "rollout"} on a write, None when nothing
-    was written (no file anywhere, or no mappable rate_limits event in
-    any rollout — and then no file or partial is created). Never raises
-    on I/O: a reader that crashes the table is worse than a missing pool.
+    Returns ``(document, rollout)``. No usage-dir I/O: acquisition only
+    (rollout reads tolerate per-file OSError exactly as before). None
+    means NO_EVIDENCE (no file anywhere, or no mappable rate_limits
+    event in any rollout).
     """
-    from swarph_cli.usage import default_usage_dir
-
     rollout = None
     document = None
     best_moment = None
@@ -251,24 +235,81 @@ def write_openai_json(*, sessions_dir=None, usage_dir=None,
             rollout, document, best_moment = candidate, draft, moment
     if rollout is None or document is None:
         return None
-    target_dir = Path(usage_dir) if usage_dir is not None else default_usage_dir()
+    return document, rollout
+
+
+def _write_document_strict(target_dir: Path, document: dict) -> Path:
+    """Atomically write FILENAME into target_dir. Raises OSError.
+
+    Card #2126: the sync path classifies a target-side write failure as
+    IO_ERROR (sync rc 1, no generation), distinct from NO_EVIDENCE (None,
+    no write attempted). The public wrapper below keeps the historic
+    swallow-into-None for its other callers.
+    """
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / FILENAME
+    fd, tmp_name = tempfile.mkstemp(dir=str(target_dir),
+                                    prefix=FILENAME + ".", suffix=".tmp")
     try:
-        target_dir.mkdir(parents=True, exist_ok=True)
-        target = target_dir / FILENAME
-        fd, tmp_name = tempfile.mkstemp(dir=str(target_dir),
-                                        prefix=FILENAME + ".", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(document, handle, indent=2)
+            handle.write("\n")
+        os.replace(tmp_name, target)
+    except BaseException:
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(document, handle, indent=2)
-                handle.write("\n")
-            os.replace(tmp_name, target)
-        except BaseException:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
-    except OSError:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def write_openai_json_strict(*, sessions_dir=None, usage_dir=None,
+                             read_at=None) -> "dict | None":
+    """Strict sync-path writer: None on NO_EVIDENCE, raises OSError on IO_ERROR.
+
+    Returns {"path", "windows", "rollout"} on a write, None when nothing
+    was written (no file anywhere, or no mappable rate_limits event in
+    any rollout — and then no file or partial is created).
+    """
+    from swarph_cli.usage import default_usage_dir
+
+    built = _build_openai_document(sessions_dir=sessions_dir, read_at=read_at)
+    if built is None:
         return None
+    document, rollout = built
+    target_dir = Path(usage_dir) if usage_dir is not None else default_usage_dir()
+    target = _write_document_strict(target_dir, document)
     return {"path": str(target), "windows": document["windows"],
             "rollout": str(rollout)}
+
+
+def write_openai_json(*, sessions_dir=None, usage_dir=None,
+                       read_at=None) -> "dict | None":
+    """Write openai.json from the newest mappable rate_limits reading.
+
+    Every rollout's LAST rate_limits event is a candidate reading, ranked
+    by that event's own timestamp (the file mtime when the event has none);
+    equal times keep the newer-mtime file. A rollout with no rate_limits
+    event, or whose rate_limits cannot be mapped (windows empty, for
+    example used_percent present but resets_at absent), is skipped. A
+    resumed session keeps its old dated name and can be the newest file
+    while holding an old reading, so mtime alone never picks the winner.
+
+    ``read_at`` in the written file is the chosen event's own timestamp.
+    When that event has no timestamp it is the rollout file's mtime, and
+    ``source`` says so. The optional ``read_at`` argument overrides that
+    clock for a caller that already resolved one; the default is never
+    ``datetime.now``.
+
+    Returns {"path", "windows", "rollout"} on a write, None when nothing
+    was written (no file anywhere, or no mappable rate_limits event in
+    any rollout — and then no file or partial is created). Never raises
+    on I/O: a reader that crashes the table is worse than a missing pool.
+    """
+    try:
+        return write_openai_json_strict(sessions_dir=sessions_dir,
+                                        usage_dir=usage_dir,
+                                        read_at=read_at)
+    except OSError:
+        return None
