@@ -1725,6 +1725,69 @@ def test_commit_applies_sqlite_durability_profile(tmp_path, monkeypatch):
         conn.rollback()
 
 
+def test_writer_connection_executes_durability_pragmas(tmp_path, monkeypatch):
+    # synchronous is per-connection and NOT stored, so a readback on a
+    # fresh connection cannot pin it (it reports that connection's own
+    # default). Trace the WRITER connection's statements instead: the
+    # durability profile must be executed, in WAL with FULL sync, and
+    # the write must begin IMMEDIATE.
+    usage_dir = tmp_path / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    pool_map, staged = _fresh_staged(usage_dir)
+    statements = []
+    real_connect = sqlite3.connect
+
+    def traced(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(gen.sqlite3, "connect", traced)
+    entry = gen.commit(usage_dir, pool_map, gen.now(), staged)
+    assert entry["seq"] == 1
+    executed = "\n".join(statements).upper()
+    assert "PRAGMA JOURNAL_MODE=WAL" in executed, executed
+    assert "PRAGMA SYNCHRONOUS=FULL" in executed, executed
+    assert "BEGIN IMMEDIATE" in executed, executed
+
+
+def test_view_succeeds_on_readonly_db_file(tmp_path: Path):
+    # The reader must be opened read-only in fact, not just by intent:
+    # with the DB file chmod 444 (post-checkpoint, no live -wal), a
+    # read-write open fails at the OS while mode=ro serves rows.
+    import os as _os
+    if _os.geteuid() == 0:
+        pytest.skip("root ignores file modes")
+    state_root, home, usage_dir = _seeded_state(tmp_path)
+    db_path = _db_path(state_root)
+    _os.chmod(db_path, 0o444)
+    try:
+        view = _generation(state_root, home, "--json")
+        assert view.returncode == 0, view.stderr
+        assert json.loads(view.stdout)["generation"]["seq"] == 1
+    finally:
+        _os.chmod(db_path, 0o644)
+
+
+def test_reader_opens_mode_ro_uri(tmp_path: Path, monkeypatch):
+    # The bar names the mechanism itself: readers open mode=ro (never
+    # rwc). A well-behaved rwc reader writes nothing either, so only the
+    # open URI distinguishes them — pin it at the connect call.
+    state_root, home, usage_dir = _seeded_state(tmp_path)
+    uris = []
+    real_connect = sqlite3.connect
+
+    def recording(*args, **kwargs):
+        uris.append(args[0] if args else kwargs.get("database", ""))
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(gen.sqlite3, "connect", recording)
+    _entry, _bundle = gen.load_committed(usage_dir)
+    assert uris, "reader never connected"
+    assert all("mode=ro" in u for u in uris), uris
+    assert not any("mode=rwc" in u for u in uris), uris
+
+
 def test_commit_fsyncs_usage_dir_and_parent_on_creation(
         tmp_path, monkeypatch):
     # On DB creation the parent dir (usage_dir) is fsync'd, and when the
