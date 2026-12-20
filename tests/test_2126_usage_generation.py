@@ -843,3 +843,57 @@ def test_no_state_then_first_sync_is_seq_1(tmp_path: Path):
     match = GEN_LINE.search(proc.stdout)
     assert match and int(match.group(2)) == 1
     assert _read_pointer(state_root)["seq"] == 1
+
+
+# ── verifier additions: digest recompute + completed_at are load-bearing ──
+
+def test_swapped_file_contents_fail_only_on_bundle_digest(tmp_path: Path):
+    # Swap two present files' (content, sha256, length) inside the bundle:
+    # every per-file check and the pointer comparison still pass, so only
+    # the name-bound bundle digest recompute can catch this.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+    timer = tmp_path / "timer.json"
+    _write_timer(timer, read_at, resets)
+    proc = _sync(state_root, home, tmp_path / "nosessions",
+                 opencode_file=timer)
+    assert proc.returncode == 0, proc.stderr
+
+    bundle_path = usage_dir / "generations" / "gen-00000000000000000001.json"
+    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    a, b = bundle["files"]["openai.json"], bundle["files"]["opencode.json"]
+    assert "content_b64" in a and "content_b64" in b
+    bundle["files"]["openai.json"], bundle["files"]["opencode.json"] = b, a
+    bundle_path.write_text(json.dumps(bundle, indent=2) + "\n",
+                           encoding="utf-8")
+
+    view = _generation(state_root, home)
+    assert view.returncode == 2, view.stdout
+    assert "digest" in view.stderr.lower(), view.stderr
+    assert view.stdout == ""
+
+
+def test_view_derives_rows_at_completed_at_not_wall_clock(tmp_path: Path):
+    # Sync in the fake past: at completed_at the reading is 30 minutes old
+    # (fresh); at any later wall clock it is years stale. The view must
+    # still report it fresh with age ~0.5h, proving rows are derived at
+    # completed_at, never at the reader's clock.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    _write_openai(usage_dir, "2019-12-31T23:30:00Z", "2020-01-31T00:00:00Z")
+    proc = _sync(state_root, home, tmp_path / "nosessions",
+                 now="2020-01-01T00:00:00Z")
+    assert proc.returncode == 0, proc.stderr
+
+    view = _generation(state_root, home, "--json", now="2031-05-01T00:00:00Z")
+    assert view.returncode == 0, view.stderr
+    doc = json.loads(view.stdout)
+    rows = [r for r in doc["rows"] if r.get("pool") == "OpenAI"]
+    assert rows, doc
+    assert all(r["stale"] is False for r in rows), rows
+    assert all(abs(r["age_h"] - 0.5) < 0.05 for r in rows), rows
