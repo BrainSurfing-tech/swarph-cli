@@ -79,7 +79,10 @@ def test_distinct_subscription_windows(command):
 
 @pytest.mark.parametrize("case,reason", [("version", "schemaVersion"), ("missing", "resetsAtMs"),
                                           ("timeout", "timed out"), ("absent", "binary not found")])
-def test_failed_read_keeps_prior_bytes(command, case, reason, monkeypatch, capsys):
+def test_failed_read_keeps_prior_bytes(command, case, reason, monkeypatch, capsys, tmp_path):
+    # Card #2126: a failed acquisition (timeout, command, schema, field)
+    # is sync rc 1 with no generation; only a genuinely absent source
+    # (binary not found) still succeeds.
     sample, stub, sync, out = command
     out.parent.mkdir()
     out.write_bytes(b"untouched\n")
@@ -93,9 +96,11 @@ def test_failed_read_keeps_prior_bytes(command, case, reason, monkeypatch, capsy
         stub("import time; time.sleep(2)")
     elif case != "absent":
         stub("print(" + repr(json.dumps(sample)) + ")")
-    assert sync() == 0
+    assert sync() == (0 if case == "absent" else 1)
     assert reason in capsys.readouterr().out
     assert out.read_bytes() == b"untouched\n"
+    if case != "absent":
+        assert not (tmp_path / "usage" / "generation.json").exists()
 
 
 def test_root_notes_are_quoted_and_dry_run_never_executes(command, tmp_path):
@@ -146,7 +151,11 @@ def test_first_idle_logs_only_and_single_line(command, capsys):
 
 @pytest.mark.parametrize("change", [{"reason": None}, {"reason": "  "}, {"reason": 2},
                                     {"hint": 5}, {"schemaVersion": True}, {"omit": "allowance"}])
-def test_malformed_idle_keeps_good_bytes(command, change):
+def test_malformed_idle_keeps_good_bytes(command, change, tmp_path):
+    # Card #2126: malformed idle payloads are failed acquisitions (rc 1,
+    # no new generation); the prior good bytes are untouched.
+    import json as _json
+
     sample, stub, sync, out = command
     stub(f"print({json.dumps(sample)!r})")
     assert sync() == 0
@@ -155,15 +164,21 @@ def test_malformed_idle_keeps_good_bytes(command, change):
     if "omit" in idle:
         del idle[idle.pop("omit")]
     stub(f"print({json.dumps(idle)!r})")
-    assert sync() == 0
+    assert sync() == 1
     assert out.read_bytes() == prior
+    manifest = _json.loads((tmp_path / "usage" / "generation.json"
+                            ).read_text())
+    assert [e["seq"] for e in manifest["entries"]] == [1]
 
 
 @pytest.mark.parametrize("bad_prior", [b"not JSON", b"[]", b'{"windows": {}, "read_at":"bad"}'])
-def test_idle_keeps_unusable_prior_bytes(command, bad_prior):
+def test_idle_keeps_unusable_prior_bytes(command, bad_prior, tmp_path):
+    # Card #2126: idle over a corrupt prior cannot annotate it (failed
+    # acquisition, rc 1); the prior bytes are left untouched.
     _, stub, sync, out = command
     out.parent.mkdir()
     out.write_bytes(bad_prior)
     stub('print(\'{"schemaVersion":1,"allowance":null,"reason":"idle","hint":null}\')')
-    assert sync() == 0
+    assert sync() == 1
     assert out.read_bytes() == bad_prior
+    assert not (tmp_path / "usage" / "generation.json").exists()
