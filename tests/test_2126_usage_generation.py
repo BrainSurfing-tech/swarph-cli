@@ -1,14 +1,19 @@
 """Card #2126 — `swarph usage sync` commits an atomic generation record.
 
 Drives the REAL CLI (`python -m swarph_cli usage ... --state-root <tmp>`
-via subprocess) for every pin: bundle+pointer commit under the usage
-state dir, serialized+durable protocol, strictly read-only
-`swarph usage generation` view. A fake Codex sessions dir (a rollout
-with a rate_limits event), a fake opencode timer file, SWARPH_USAGE_NOW
-fake clock, and a tiny local HTTP stub for the roster push. The roster
-is unconfigured (disabled) by default; HOME points at an empty dir so
-the real `muse` binary is never found and the real ~/.codex is never
-read.
+via subprocess) for every pin: one SQLite generations.db transaction
+under the usage state dir, serialized+durable protocol, strictly
+read-only `swarph usage generation` view. A fake Codex sessions dir (a
+rollout with a rate_limits event), a fake opencode timer file,
+SWARPH_USAGE_NOW fake clock, and a tiny local HTTP stub for the roster
+push. The roster is unconfigured (disabled) by default; HOME points at
+an empty dir so the real `muse` binary is never found and the real
+~/.codex is never read.
+
+Store terms: the retired file store (generation.json manifest,
+generations/ bundles, committed.log) is GONE — corruption cases go
+through the sqlite3 module in-test, and legacy markers refuse with a
+dedicated message.
 """
 
 from __future__ import annotations
@@ -18,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -29,6 +35,8 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from swarph_cli.usage import generation as gen  # noqa: E402
 
 SRC = str(Path(__file__).resolve().parents[1] / "src")
 GEN_LINE = re.compile(
@@ -228,13 +236,62 @@ def _tree_snapshot(root: Path) -> dict:
     return out
 
 
+def _db_path(state_root: Path) -> Path:
+    return state_root / "usage" / "generations.db"
+
+
+def _db_connect(state_root: Path):
+    return sqlite3.connect(str(_db_path(state_root)))
+
+
+def _db_connect_ro(state_root: Path):
+    """Read-only open: never creates -wal/-shm sidecars (read-only pins)."""
+    uri = ("file:" + str(_db_path(state_root)).replace("?", "%3F")
+           + "?mode=ro&immutable=1")
+    return sqlite3.connect(uri, uri=True)
+
+
+def _latest_seq(state_root: Path) -> int:
+    with _db_connect_ro(state_root) as conn:
+        row = conn.execute(
+            "SELECT max(seq) FROM generations").fetchone()
+    return row[0]
+
+
+def _stream_id(state_root: Path) -> str:
+    with _db_connect_ro(state_root) as conn:
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key='stream_id'").fetchone()
+    return row[0]
+
+
+def _generation_count(state_root: Path) -> int:
+    with _db_connect_ro(state_root) as conn:
+        return conn.execute("SELECT count(*) FROM generations").fetchone()[0]
+
+
+def _db_exec(state_root: Path, sql: str, args=()) -> None:
+    """Direct SQLite tampering in-test (corruption pins)."""
+    with _db_connect(state_root) as conn:
+        conn.execute(sql, args)
+        conn.commit()
+
+
+def _read_bundle(state_root: Path, seq: int) -> dict:
+    """The committed generation bundle, assembled from the store."""
+    _entry, bundle = gen.load_committed(state_root / "usage", seq=seq)
+    return bundle
+
+
 def _hand_digest(bundle: dict) -> str:
-    """Recompute the bundle digest exactly per the module docstring."""
+    """Recompute the content digest exactly per the module docstring."""
     names = sorted(bundle["files"])
     parts = []
     for name in names:
         entry = bundle["files"][name]
-        if entry.get("absent") is True:
+        state = entry["state"]
+        assert state in ("present", "absent", "invalid", "unreadable"), name
+        if state in ("absent", "unreadable"):
             parts.append(f"{name}\nABSENT\n0\n")
         else:
             raw = base64.b64decode(entry["content_b64"])
@@ -249,42 +306,53 @@ def _hand_digest(bundle: dict) -> str:
     return hashlib.sha256("".join(parts).encode("utf-8")).hexdigest()
 
 
-def _read_bundle(state_root: Path, seq: int) -> dict:
-    path = (state_root / "usage" / "generations"
-            / f"gen-{seq:020d}.json")
-    return json.loads(path.read_text(encoding="utf-8"))
+def _db_resign(state_root: Path, seq: int, transform) -> dict:
+    """Apply transform(bundle) and re-sign the stored row (DB terms).
 
-
-def _read_manifest(state_root: Path) -> dict:
-    return json.loads(
-        (state_root / "usage" / "generation.json").read_text(
-            encoding="utf-8"))
-
-
-def _latest_seq(state_root: Path) -> int:
-    return _read_manifest(state_root)["entries"][-1]["seq"]
-
-
-def _read_log_lines(state_root: Path) -> list:
-    path = state_root / "usage" / "generations" / "committed.log"
-    return [json.loads(line) for line in
-            path.read_text(encoding="utf-8").splitlines() if line]
+    Loads the assembled bundle, applies the transform, recomputes the
+    content and record digests, and UPDATEs the generation row — the
+    store-level equivalent of the old re-sign helper.
+    """
+    usage_dir = state_root / "usage"
+    _entry, bundle = gen.load_committed(usage_dir, seq=seq)
+    bundle = transform(bundle)
+    content = _hand_digest(bundle)
+    entries = {}
+    for name, record in list(bundle["files"].items()
+                             ) + list(bundle["inputs"].items()):
+        entries[name] = (record["kind"], record["state"],
+                         record.get("sha256"), record.get("length"))
+    body = gen._record_body(
+        stream_id=bundle["stream_id"],
+        generation_id=bundle["generation_id"],
+        started_at=bundle["started_at"],
+        completed_at=bundle["completed_at"],
+        prev_record_digest=bundle["prev_record_digest"],
+        pool_map_digest=bundle["pool_map_digest"],
+        pool_map=bundle["pool_map"], file_entries=entries)
+    record_digest = gen.record_digest_of(body)
+    _db_exec(state_root,
+             "UPDATE generations SET started_at=?, completed_at=?,"
+             " content_digest=?, record_digest=? WHERE seq=?",
+             (bundle["started_at"], bundle["completed_at"], content,
+              record_digest, seq))
+    return bundle
 
 
 # ── pin 1: success commits; view rows match show rows ────────────────────
 
-def test_success_commits_pointer_bundle_and_view_matches_show(
+def test_success_commits_bundle_and_view_matches_show(
         tmp_path: Path):
     """Codex-rollout sync commits seq 1; digest verifies by hand-recompute.
 
-    The stdout generation tuple matches the manifest entry+bundle on
-    disk, and the generation view rows match `show --json` rows for the
-    same inputs (read_at pinned 2h back so the seconds between the two
-    reads cannot cross a rounding boundary).
+    The stdout generation tuple matches the stored row+bundle, and the
+    generation view rows match `show --json` rows for the same inputs
+    (read_at pinned 2h back so the seconds between the two reads cannot
+    cross a rounding boundary).
 
-    (Adapted for the history manifest: generation.json is now the
-    manifest, not the pointer; the bundle carries content_digest,
-    record_digest and the prev_record_digest chain.)
+    (Adapted for the SQLite store: generations.db holds one row plus
+    file rows; the bundle carries content_digest, record_digest and
+    the prev_record_digest chain.)
     """
     state_root, home = tmp_path / "state", tmp_path / "home"
     home.mkdir()
@@ -307,24 +375,21 @@ def test_success_commits_pointer_bundle_and_view_matches_show(
     assert seq == 1
     assert completed_at == now_iso.replace("Z", ".000000Z")
 
-    manifest = _read_manifest(state_root)
+    usage_dir = state_root / "usage"
+    assert _db_path(state_root).is_file()
+    assert _stream_id(state_root) == generation_id.partition(":")[0]
+    assert _latest_seq(state_root) == 1
+    assert _generation_count(state_root) == 1
     bundle = _read_bundle(state_root, 1)
-    assert manifest["schema_version"] == 2
-    assert len(manifest["entries"]) == 1
-    entry = manifest["entries"][0]
-    assert entry["generation_id"] == generation_id == bundle["generation_id"]
-    assert entry["seq"] == seq == bundle["seq"] == 1
-    assert entry["completed_at"] == completed_at == bundle["completed_at"]
-    assert entry["content_digest"] == digest == bundle["content_digest"]
-    assert entry["record_digest"] == bundle["record_digest"]
-    assert entry["bundle"] == "generations/gen-00000000000000000001.json"
+    assert bundle["schema_version"] == 1
+    assert bundle["generation_id"] == generation_id
+    assert bundle["seq"] == seq == 1
+    assert bundle["completed_at"] == completed_at
+    assert bundle["content_digest"] == digest
     assert bundle["prev_record_digest"] is None
-    assert bundle["schema_version"] == 2
-    assert bundle["inputs"] == {"xai-key-map.json": {"absent": True}}
+    assert bundle["inputs"] == {"xai-key-map.json": {"kind": "input",
+                                                    "state": "absent"}}
     assert _hand_digest(bundle) == digest
-    assert [line["seq"] for line in _read_log_lines(state_root)] == [1]
-    assert _read_log_lines(state_root)[0]["record_digest"] == (
-        bundle["record_digest"])
 
     view = _generation(state_root, home, "--json")
     assert view.returncode == 0, view.stderr
@@ -361,13 +426,12 @@ def test_json_sync_last_line_is_the_generation_tuple(tmp_path: Path):
     assert set(doc) == {"generation_id", "seq", "completed_at",
                         "digest", "record_digest", "state_root",
                         "usage_dir"}
-    manifest = _read_manifest(state_root)
-    entry = manifest["entries"][0]
-    assert doc["generation_id"] == entry["generation_id"]
-    assert doc["seq"] == entry["seq"] == 1
-    assert doc["completed_at"] == entry["completed_at"]
-    assert doc["digest"] == entry["content_digest"]
-    assert doc["record_digest"] == entry["record_digest"]
+    bundle = _read_bundle(state_root, 1)
+    assert doc["generation_id"] == bundle["generation_id"]
+    assert doc["seq"] == bundle["seq"] == 1
+    assert doc["completed_at"] == bundle["completed_at"]
+    assert doc["digest"] == bundle["content_digest"]
+    assert doc["record_digest"] == bundle["record_digest"]
     assert doc["state_root"] == str(state_root.resolve())
     assert doc["usage_dir"] == str((state_root.resolve() / "usage"))
     # The text generation line carries the same absolute roots.
@@ -394,8 +458,7 @@ def test_dry_run_writes_no_generation_files(tmp_path: Path):
     proc = _sync(state_root, home, tmp_path / "nosessions", dry_run=True)
     assert proc.returncode == 0, proc.stderr
     assert "dry-run" in proc.stdout
-    assert not (usage_dir / "generations").exists()
-    assert not (usage_dir / "generation.json").exists()
+    assert not _db_path(state_root).exists()
     assert not (usage_dir / ".sync.lock").exists()
 
     # Historic behaviour: an unreadable pool map fails even a dry-run.
@@ -406,7 +469,7 @@ def test_dry_run_writes_no_generation_files(tmp_path: Path):
     assert "pool map unreadable" in bad.stderr
     assert json.loads(bad.stdout.strip().splitlines()[-1]) == {
         "generation_id": None, "reason": "pool map unreadable"}
-    assert not (usage_dir / "generation.json").exists()
+    assert not _db_path(state_root).exists()
 
 
 # ── pin 3: failed PUT => rc 1, no new generation ─────────────────────────
@@ -439,10 +502,8 @@ def test_failed_put_returns_1_and_keeps_prior_generation(tmp_path: Path):
     finally:
         _stop_gateway(failing)
 
-    assert sorted(p.name for p in (usage_dir / "generations").iterdir()
-                  if p.name.startswith("gen-")) == [
-        "gen-00000000000000000001.json"]
     assert _latest_seq(state_root) == 1
+    assert _generation_count(state_root) == 1
     view = _generation(state_root, home)
     assert view.returncode == 0, view.stderr
     assert GEN_VIEW.search(view.stdout)
@@ -495,6 +556,8 @@ def test_identical_second_sync_bumps_seq_with_same_digest(tmp_path: Path):
     assert first_match.group(4) == second_match.group(4), "same digest"
 
     one, two = _read_bundle(state_root, 1), _read_bundle(state_root, 2)
+    assert one["prev_record_digest"] is None
+    assert two["prev_record_digest"] == one["record_digest"]
     assert _hand_digest(one) == _hand_digest(two) == first_match.group(4)
 
     old = _generation(state_root, home, "--seq", "1", "--json")
@@ -540,8 +603,12 @@ def test_two_simultaneous_syncs_serialize(tmp_path: Path):
     seqs = sorted([int(first_match.group(2)), int(second_match.group(2))])
     assert seqs == [1, 2], (first_out, second_out)
     assert _latest_seq(state_root) == 2
+    # WAL serializes the writers (BEGIN IMMEDIATE + 30s busy timeout):
+    # both rows are valid and chained.
     assert _hand_digest(_read_bundle(state_root, 1))
     assert _hand_digest(_read_bundle(state_root, 2))
+    assert (_read_bundle(state_root, 2)["prev_record_digest"]
+            == _read_bundle(state_root, 1)["record_digest"])
 
 
 # ── pin 7: held .sync.lock blocks sync ────────────────────────────────────
@@ -586,13 +653,13 @@ def test_held_lock_blocks_sync(tmp_path: Path):
         holder.close()
 
 
-# ── pin 8: clock rollback refuses ─────────────────────────────────────────
+# ── pin 8: clock rollback refuses (zero skew: as future evidence) ─────────
 
-def test_clock_rollback_refuses_commit(tmp_path: Path):
-    # Adapted: the rollback is small (60s, inside the 5min future skew)
-    # so the previous generation still validates and the commit's own
-    # clock-regression check fires. A large rollback now refuses earlier
-    # as future evidence (see test_big_rollback_refuses_as_future).
+def test_clock_rollback_refuses_as_future(tmp_path: Path):
+    # Adapted for the SQLite store: the reader allows ZERO skew, so even
+    # a small rollback refuses at the sync gate — the previous
+    # generation's completed_at is in the reader's future, and future
+    # evidence is never admitted.
     state_root, home = tmp_path / "state", tmp_path / "home"
     home.mkdir()
     usage_dir = state_root / "usage"
@@ -608,18 +675,14 @@ def test_clock_rollback_refuses_commit(tmp_path: Path):
     rolled = _sync(state_root, home, tmp_path / "nosessions",
                    now=t1.strftime("%Y-%m-%dT%H:%M:%SZ"))
     assert rolled.returncode == 2, (rolled.stdout, rolled.stderr)
-    assert "regression" in rolled.stderr.lower(), rolled.stderr
+    assert "future" in rolled.stderr.lower(), rolled.stderr
     assert not GEN_LINE.search(rolled.stdout), rolled.stdout
-    assert sorted(p.name for p in (usage_dir / "generations").iterdir()
-                  if p.name.startswith("gen-")) == [
-        "gen-00000000000000000001.json"]
     assert _latest_seq(state_root) == 1
 
 
 def test_big_rollback_refuses_as_future(tmp_path: Path):
-    # A rollback beyond the skew window refuses at the check_syncable
-    # gate: the previous generation's completed_at is in the reader's
-    # future, and future evidence is never admitted.
+    # A rollback beyond any window refuses at the check_syncable gate:
+    # the previous generation's completed_at is in the reader's future.
     state_root, home = tmp_path / "state", tmp_path / "home"
     home.mkdir()
     usage_dir = state_root / "usage"
@@ -640,39 +703,7 @@ def test_big_rollback_refuses_as_future(tmp_path: Path):
     assert _latest_seq(state_root) == 1
 
 
-# ── pin 9d: --list flags a corrupt older bundle; --id reads by id ──────
-
-def test_list_reports_invalid_bundle_and_id_reads_older(tmp_path: Path):
-    state_root, home, usage_dir = _seeded_state(tmp_path)
-    nxt = _sync(state_root, home, tmp_path / "nosessions")
-    assert nxt.returncode == 0, nxt.stderr
-    first_id = _read_bundle(state_root, 1)["generation_id"]
-
-    bundle_path = usage_dir / "generations" / "gen-00000000000000000001.json"
-    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
-    last = bundle["content_digest"][-1]
-    bundle["content_digest"] = (
-        bundle["content_digest"][:-1] + ("0" if last != "0" else "1"))
-    bundle_path.write_text(json.dumps(bundle, indent=2) + "\n",
-                           encoding="utf-8")
-
-    listing = _generation(state_root, home, "--list")
-    assert listing.returncode == 2, listing.stdout
-    doc = json.loads(listing.stdout)
-    assert [e["seq"] for e in doc["generations"]] == [2]
-    assert [i["seq"] for i in doc["invalid"]] == [1]
-    assert doc["gaps"] == []
-
-    # The pointer still names seq 2, so the default view is unaffected.
-    view = _generation(state_root, home)
-    assert view.returncode == 0, view.stderr
-
-    by_id = _generation(state_root, home, "--id", first_id)
-    assert by_id.returncode == 2, by_id.stdout
-    assert "digest" in by_id.stderr.lower()
-
-
-# ── pin 9: corrupt pointer / bundle; extra file excluded ─────────────────
+# ── pin 9: store corruption refuses everywhere (whole-read rc 2) ─────────
 
 def _seeded_state(tmp_path: Path, **kwargs):
     state_root, home = tmp_path / "state", tmp_path / "home"
@@ -686,59 +717,290 @@ def _seeded_state(tmp_path: Path, **kwargs):
     return state_root, home, usage_dir
 
 
-def test_corrupt_pointer_refuses_view_and_next_sync(tmp_path: Path):
-    state_root, home, usage_dir = _seeded_state(tmp_path)
-
-    (usage_dir / "generation.json").write_text("{", encoding="utf-8")
+def _assert_refuses_everywhere(state_root: Path, home: Path,
+                               *, sync_message: str | None = None) -> None:
+    """View, --list, --seq and the next sync all refuse rc 2 (SQLite)."""
     view = _generation(state_root, home)
     assert view.returncode == 2, view.stdout
-    assert "generation" in view.stderr.lower()
+    assert "Traceback" not in view.stderr, view.stderr
+    listing = _generation(state_root, home, "--list")
+    assert listing.returncode == 2, listing.stdout
+    assert "Traceback" not in listing.stderr, listing.stderr
+    by_seq = _generation(state_root, home, "--seq", "1")
+    assert by_seq.returncode == 2, by_seq.stdout
+    blocked = _sync(state_root, home, tmp_path_nosessions(state_root))
+    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
+    assert "Traceback" not in blocked.stderr, blocked.stderr
+    assert "refusing to reset" in blocked.stderr, blocked.stderr
+    if sync_message is not None:
+        assert sync_message in blocked.stderr, blocked.stderr
+    assert not GEN_LINE.search(blocked.stdout), blocked.stdout
 
+
+def tmp_path_nosessions(state_root: Path) -> Path:
+    # The sessions dir lives next to the state dir in every test.
+    return state_root.parent / "nosessions"
+
+
+def test_deleted_middle_row_refuses_everywhere(tmp_path: Path):
+    state_root, home, _usage = _seeded_state(tmp_path)
     nxt = _sync(state_root, home, tmp_path / "nosessions")
-    assert nxt.returncode == 2, (nxt.stdout, nxt.stderr)
-    assert "refusing to reset" in nxt.stderr
-    assert not GEN_LINE.search(nxt.stdout), nxt.stdout
-    assert (usage_dir / "generation.json"
-            ).read_text(encoding="utf-8") == "{"
-    assert sorted(p.name for p in (usage_dir / "generations").iterdir()
-                  if p.name.startswith("gen-")) == [
-        "gen-00000000000000000001.json"]
+    assert nxt.returncode == 0, nxt.stderr
+    assert _latest_seq(state_root) == 2
+    _db_exec(state_root,
+             "DELETE FROM generation_files WHERE seq=1")
+    _db_exec(state_root, "DELETE FROM generations WHERE seq=1")
+    _assert_refuses_everywhere(state_root, home,
+                               sync_message="dense 1..latest")
 
 
-def test_corrupt_bundle_byte_fails_view_with_digest_mismatch(
-        tmp_path: Path):
+def test_deleted_latest_row_refuses_everywhere(tmp_path: Path):
+    # Deleting the latest row leaves a dense 1..1 prefix — but
+    # sqlite_sequence still pins the high-water mark, so the stream
+    # cannot silently restart over the deletion.
+    state_root, home, _usage = _seeded_state(tmp_path)
+    nxt = _sync(state_root, home, tmp_path / "nosessions")
+    assert nxt.returncode == 0, nxt.stderr
+    _db_exec(state_root,
+             "DELETE FROM generation_files WHERE seq=2")
+    _db_exec(state_root, "DELETE FROM generations WHERE seq=2")
+    _assert_refuses_everywhere(state_root, home,
+                               sync_message="deleted")
+
+
+def test_updated_blob_refuses_everywhere(tmp_path: Path):
+    # The tamper covers its per-file tracks (content, sha256, length all
+    # rewritten together), so only the name-bound content digest
+    # recompute can catch it.
+    import hashlib as _hashlib
+    state_root, home, _usage = _seeded_state(tmp_path)
+    with _db_connect(state_root) as conn:
+        (content,) = conn.execute(
+            "SELECT content FROM generation_files WHERE seq=1"
+            " AND kind='pool' AND name='openai.json'").fetchone()
+        forged = bytes(content) + b"\x00"
+        conn.execute(
+            "UPDATE generation_files SET content=?, sha256=?, length=?"
+            " WHERE seq=1 AND kind='pool' AND name='openai.json'",
+            (forged, _hashlib.sha256(forged).hexdigest(), len(forged)))
+        conn.commit()
+    _assert_refuses_everywhere(state_root, home,
+                               sync_message="digest")
+
+
+def test_swapped_blobs_refuses_everywhere(tmp_path: Path):
+    # Swap two present files' (content, sha256, length): the name-bound
+    # content digest recompute catches this.
     state_root, home, usage_dir = _seeded_state(tmp_path)
-
-    bundle_path = usage_dir / "generations" / "gen-00000000000000000001.json"
-    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
-    # Corrupt the recorded content digest itself: every file entry still
-    # proves against its own sha256, so only the bundle-level digest
-    # check can catch this.
-    last = bundle["content_digest"][-1]
-    bundle["content_digest"] = (
-        bundle["content_digest"][:-1] + ("0" if last != "0" else "1"))
-    bundle_path.write_text(json.dumps(bundle, indent=2) + "\n",
-                           encoding="utf-8")
-
+    assert (usage_dir / "opencode.json").is_file()
+    with _db_connect(state_root) as conn:
+        first = conn.execute(
+            "SELECT content, sha256, length FROM generation_files"
+            " WHERE seq=1 AND kind='pool' AND name='openai.json'"
+        ).fetchone()
+        second = conn.execute(
+            "SELECT content, sha256, length FROM generation_files"
+            " WHERE seq=1 AND kind='pool' AND name='opencode.json'"
+        ).fetchone()
+        assert first is not None and second is not None
+        conn.execute(
+            "UPDATE generation_files SET content=?, sha256=?, length=?"
+            " WHERE seq=1 AND kind='pool' AND name='openai.json'", second)
+        conn.execute(
+            "UPDATE generation_files SET content=?, sha256=?, length=?"
+            " WHERE seq=1 AND kind='pool' AND name='opencode.json'", first)
+        conn.commit()
     view = _generation(state_root, home)
     assert view.returncode == 2, view.stdout
     assert "digest" in view.stderr.lower(), view.stderr
     assert view.stdout == ""
+    _assert_refuses_everywhere(state_root, home,
+                               sync_message="digest")
 
 
-def test_extra_unlisted_file_excluded_from_next_bundle(tmp_path: Path):
+def test_truncated_db_header_refuses_cleanly(tmp_path: Path):
+    state_root, home, _usage = _seeded_state(tmp_path)
+    with open(_db_path(state_root), "r+b") as handle:
+        handle.truncate(64)
+    _assert_refuses_everywhere(state_root, home,
+                               sync_message="not a readable store")
+
+
+def test_flipped_content_digest_refuses_everywhere(tmp_path: Path):
+    state_root, home, _usage = _seeded_state(tmp_path)
+    with _db_connect(state_root) as conn:
+        (digest,) = conn.execute(
+            "SELECT content_digest FROM generations WHERE seq=1").fetchone()
+        flipped = digest[:-1] + ("0" if digest[-1] != "0" else "1")
+        conn.execute("UPDATE generations SET content_digest=? WHERE seq=1",
+                     (flipped,))
+        conn.commit()
+    view = _generation(state_root, home)
+    assert view.returncode == 2, view.stdout
+    assert "digest" in view.stderr.lower(), view.stderr
+    assert view.stdout == ""
+    _assert_refuses_everywhere(state_root, home,
+                               sync_message="digest")
+
+
+def test_started_after_completed_rejected(tmp_path: Path):
+    state_root, home, _usage = _seeded_state(tmp_path)
+
+    def swap(bundle):
+        bundle["started_at"], bundle["completed_at"] = (
+            bundle["completed_at"], bundle["started_at"])
+        return bundle
+
+    _db_resign(state_root, 1, swap)
+    view = _generation(state_root, home)
+    assert view.returncode == 2, view.stdout
+    assert "started_at is after completed_at" in view.stderr
+    assert _generation(state_root, home, "--seq", "1").returncode == 2
+    blocked = _sync(state_root, home, tmp_path / "nosessions")
+    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
+
+
+def test_future_completed_rejected(tmp_path: Path):
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+    proc = _sync(state_root, home, tmp_path / "nosessions",
+                 now="2099-06-01T00:00:00Z")
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    # The read helpers verify with the real clock, so the committed
+    # stamp is asserted from the sync's own generation line instead.
+    match = GEN_LINE.search(proc.stdout)
+    assert match and match.group(3).startswith("2099-"), proc.stdout
+
+    # Real-clock reads reject the future evidence everywhere (zero
+    # skew, per the audit).
+    view = _generation(state_root, home)
+    assert view.returncode == 2, view.stdout
+    assert "future" in view.stderr
+    assert _generation(state_root, home, "--seq", "1").returncode == 2
+    listing = _generation(state_root, home, "--list")
+    assert listing.returncode == 2, listing.stdout
+
+
+def test_future_completed_with_reader_a_second_behind(tmp_path: Path):
+    # The spec's explicit pin: a reader 1s behind the writer still
+    # refuses (zero skew allowance).
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    t0 = datetime.now(timezone.utc).replace(microsecond=0)
+    read_at = _iso(t0 - timedelta(minutes=30))
+    resets = _iso(t0 + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+    now_iso = t0.strftime("%Y-%m-%dT%H:%M:%SZ")
+    proc = _sync(state_root, home, tmp_path / "nosessions", now=now_iso)
+    assert proc.returncode == 0, proc.stderr
+    behind = _iso(t0 - timedelta(seconds=1))
+    view = _generation(state_root, home, now=behind)
+    assert view.returncode == 2, view.stdout
+    assert "future" in view.stderr
+    listing = _generation(state_root, home, "--list", now=behind)
+    assert listing.returncode == 2, listing.stdout
+
+
+# ── pin 9b: legacy store markers refuse; DB delete resets the stream ────
+
+def test_legacy_manifest_refuses_sync_and_view(tmp_path: Path):
     state_root, home, usage_dir = _seeded_state(tmp_path)
-    old_digest = _read_bundle(state_root, 1)["content_digest"]
+    (usage_dir / "generation.json").write_text("{}", encoding="utf-8")
+    for argv in ((), ("--list",), ("--seq", "1")):
+        proc = _generation(state_root, home, *argv)
+        assert proc.returncode == 2, (argv, proc.stdout)
+        assert "legacy generation store present" in proc.stderr, proc.stderr
+    blocked = _sync(state_root, home, tmp_path / "nosessions")
+    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
+    assert "legacy generation store present" in blocked.stderr
+    assert not GEN_LINE.search(blocked.stdout), blocked.stdout
+    # Nothing was reset: the committed row is untouched.
+    assert _latest_seq(state_root) == 1
 
-    (usage_dir / "extra.json").write_text('{"hello": 1}', encoding="utf-8")
+
+def test_legacy_dir_refuses_with_and_without_db(tmp_path: Path):
+    state_root, home, usage_dir = _seeded_state(tmp_path)
+    generations = usage_dir / "generations"
+    generations.mkdir()
+    (generations / "committed.log").write_text(
+        '{"seq": 1}\n', encoding="utf-8")
+    blocked = _sync(state_root, home, tmp_path / "nosessions")
+    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
+    assert "legacy generation store present" in blocked.stderr
+    view = _generation(state_root, home)
+    assert view.returncode == 2, view.stdout
+    assert "legacy generation store present" in view.stderr
+
+    # Without generations.db too: legacy markers refuse before the
+    # no-committed-generation path.
+    state2, home2 = tmp_path / "state2", tmp_path / "home2"
+    home2.mkdir()
+    usage2 = state2 / "usage"
+    (usage2 / "generations").mkdir(parents=True)
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage2, read_at, resets)
+    blocked2 = _sync(state2, home2, tmp_path / "nosessions")
+    assert blocked2.returncode == 2, (blocked2.stdout, blocked2.stderr)
+    assert "legacy generation store present" in blocked2.stderr
+    assert not _db_path(state2).exists()
+    view2 = _generation(state2, home2)
+    assert view2.returncode == 2, view2.stdout
+    assert "legacy generation store present" in view2.stderr
+
+
+def test_db_delete_resets_to_a_new_stream(tmp_path: Path):
+    # Deleting generations.db is the explicit reset: the view reports
+    # no committed generation (rc 2), and the next sync mints a NEW
+    # stream starting at seq 1.
+    state_root, home, _usage = _seeded_state(tmp_path)
+    first_stream = _stream_id(state_root)
+    _db_path(state_root).unlink()
+
+    view = _generation(state_root, home)
+    assert view.returncode == 2, view.stdout
+    assert "no committed generation" in view.stderr
+    listing = _generation(state_root, home, "--list")
+    assert listing.returncode == 2, listing.stdout
+    assert "no committed generation" in listing.stderr
+
+    nxt = _sync(state_root, home, tmp_path / "nosessions")
+    assert nxt.returncode == 0, (nxt.stdout, nxt.stderr)
+    match = GEN_LINE.search(nxt.stdout)
+    assert match and int(match.group(2)) == 1, nxt.stdout
+    assert _stream_id(state_root) != first_stream
+
+
+# ── pin 9c: --list is a whole read ────────────────────────────────────────
+
+def test_list_reports_no_partial_admit(tmp_path: Path):
+    # A fully valid history lists cleanly with gaps always [] (the old
+    # orphans wart is gone with the file store); any invalidity refuses
+    # the whole read instead of reporting partial rows.
+    state_root, home, _usage = _seeded_state(tmp_path)
     nxt = _sync(state_root, home, tmp_path / "nosessions")
     assert nxt.returncode == 0, nxt.stderr
-    bundle = _read_bundle(state_root, 2)
-    assert "extra.json" not in bundle["files"]
-    assert set(bundle["files"]) == {
-        "claude.json", "google.json", "muse.json", "grok.json",
-        "xai.json", "openai.json", "opencode.json"}
-    assert bundle["content_digest"] == old_digest
+    listing = _generation(state_root, home, "--list")
+    assert listing.returncode == 0, listing.stdout
+    doc = json.loads(listing.stdout)
+    assert set(doc) == {"stream_id", "generations", "gaps"}
+    assert [e["seq"] for e in doc["generations"]] == [1, 2]
+    assert doc["gaps"] == []
+    assert doc["stream_id"] == _stream_id(state_root)
+    for entry in doc["generations"]:
+        assert set(entry) == {"seq", "generation_id", "completed_at",
+                              "content_digest", "record_digest"}
+
+    _db_exec(state_root, "DELETE FROM generation_files WHERE seq=1")
+    _db_exec(state_root, "DELETE FROM generations WHERE seq=1")
+    bad = _generation(state_root, home, "--list")
+    assert bad.returncode == 2, bad.stdout
+    assert bad.stdout == ""
 
 
 # ── pin 10: volatile display — rows frozen at completed_at ───────────────
@@ -780,12 +1042,19 @@ def test_generation_reads_change_no_state_bytes(tmp_path: Path):
     before_files = _tree_snapshot(usage_dir)
     before_opencode = (usage_dir / "opencode.json").read_bytes()
     before_mtime = (usage_dir / "opencode.json").stat().st_mtime_ns
+    before_db = _db_path(state_root).read_bytes()
+    # The committed store checkpoints on write and closes cleanly, so
+    # no -wal sidecar exists: readers take the immutable=1 branch and
+    # cannot create -shm either.
+    assert gen._reader_uses_immutable(_db_path(state_root)) is True
     for argv in ((), ("--list",), ("--json",), ("--seq", "1")):
         proc = _generation(state_root, home, *argv)
         assert proc.returncode == 0, (argv, proc.stderr)
     assert _tree_snapshot(usage_dir) == before_files
     assert (usage_dir / "opencode.json").read_bytes() == before_opencode
     assert (usage_dir / "opencode.json").stat().st_mtime_ns == before_mtime
+    assert _db_path(state_root).read_bytes() == before_db
+    assert not (usage_dir / "generations.db-shm").exists()
 
     # The setup really is one where show would refresh opencode ...
     show = _show(state_root, home, tmp_path / "nosessions",
@@ -794,9 +1063,9 @@ def test_generation_reads_change_no_state_bytes(tmp_path: Path):
     assert (usage_dir / "opencode.json").read_bytes() != before_opencode
 
 
-# ── pin 12: concurrent show during syncs — always one whole generation ──
+# ── pin 12: concurrent syncs+reads — always one whole generation ─────────
 
-def test_concurrent_show_during_syncs_always_whole(tmp_path: Path):
+def test_concurrent_syncs_and_reads_always_whole(tmp_path: Path):
     state_root, home = tmp_path / "state", tmp_path / "home"
     home.mkdir()
     usage_dir = state_root / "usage"
@@ -832,9 +1101,9 @@ def test_concurrent_show_during_syncs_always_whole(tmp_path: Path):
             doc = json.loads(view.stdout)
             bundle = _read_bundle(state_root, doc["generation"]["seq"])
             # The view must be one whole generation: the bundle it names
-            # is self-consistent and its digest verifies. The live
-            # pointer may already have moved past it; it must never
-            # regress behind it.
+            # is self-consistent and its digest verifies. The store may
+            # already have moved past it; it must never regress behind
+            # it.
             if bundle["generation_id"] != doc["generation"]["generation_id"]:
                 errors.append(("mismatch", doc["generation"]))
                 break
@@ -853,278 +1122,14 @@ def test_concurrent_show_during_syncs_always_whole(tmp_path: Path):
         _stop_gateway(server)
     assert not errors, errors[:1]
     assert stop.is_set()
-
-
-# ── pin 13: orphan bundle NEVER served, never reused ───────────────────
-#
-# Rewritten for the history manifest (deliberate change): an unlisted
-# bundle file is an orphan — invisible to --seq/--id/--list even after
-# a later successful sync, and its seq is never reused. The old
-# pointer-rollback semantics (orphan readable after rollback) are gone:
-# a rollback now refuses via the manifest/log cross-check instead.
-
-def _hand_orphan(state_root: Path, seq: int) -> dict:
-    """Craft a valid but UNLISTED bundle file (orphan) for seq.
-
-    Copied from seq 1, re-sequenced and re-chained, written with no log
-    or manifest update.
-    """
-    first = _read_bundle(state_root, 1)
-    orphan = dict(first)
-    stream = first["stream_id"]
-    orphan["seq"] = seq
-    orphan["generation_id"] = f"{stream}:{seq}"
-    orphan["prev_record_digest"] = first["record_digest"]
-    rest = {k: v for k, v in orphan.items() if k != "record_digest"}
-    orphan["record_digest"] = hashlib.sha256(json.dumps(
-        rest, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    return orphan
-
-
-def test_orphan_bundle_skipped_by_next_seq(tmp_path: Path):
-    state_root, home, usage_dir = _seeded_state(tmp_path)
-    stream = _read_bundle(state_root, 1)["stream_id"]
-
-    orphan = _hand_orphan(state_root, 2)
-    (usage_dir / "generations" / "gen-00000000000000000002.json"
-     ).write_text(json.dumps(orphan, indent=2) + "\n", encoding="utf-8")
-
-    # Orphan-after-no-later-success is invisible everywhere ...
-    assert _generation(state_root, home, "--seq", "2").returncode == 2
-    assert "no committed generation with seq 2" in _generation(
-        state_root, home, "--seq", "2").stderr
-    assert _generation(
-        state_root, home, "--id", f"{stream}:2").returncode == 2
-    listing = _generation(state_root, home, "--list")
-    assert listing.returncode == 0, listing.stdout
-    doc = json.loads(listing.stdout)
-    assert [e["seq"] for e in doc["generations"]] == [1]
-    assert doc["uncommitted_bundles"] == 1
-
-    # ... and stays invisible after a later successful sync, whose seq
-    # allocation counts the orphan filename (never reused).
-    nxt = _sync(state_root, home, tmp_path / "nosessions")
-    assert nxt.returncode == 0, nxt.stderr
-    match = GEN_LINE.search(nxt.stdout)
-    assert match and int(match.group(2)) == 3, nxt.stdout
-    assert _latest_seq(state_root) == 3
-    third = _read_bundle(state_root, 3)
-    assert third["prev_record_digest"] == _read_bundle(
-        state_root, 1)["record_digest"]
-    assert _generation(state_root, home, "--seq", "2").returncode == 2
-    # The later sync jumped the orphan seq, so the committed history has
-    # a literal 1..latest hole: --list flags gaps [2] (rc 2) while still
-    # never serving the orphan. Sync and the default view are unaffected.
-    listing = _generation(state_root, home, "--list")
-    assert listing.returncode == 2, listing.stdout
-    doc = json.loads(listing.stdout)
-    assert [e["seq"] for e in doc["generations"]] == [1, 3]
-    assert doc["gaps"] == [2]
-    assert doc["uncommitted_bundles"] == 1
-    assert [i["seq"] for i in doc["invalid"]] == []
-    assert _generation(state_root, home).returncode == 0
-    nxt2 = _sync(state_root, home, tmp_path / "nosessions")
-    assert nxt2.returncode == 0, nxt2.stderr
-    assert _latest_seq(state_root) == 4
-
-
-# ── pin: swapped intact bundles, tail gap, rollback ─────────────────────
-
-def _resign(bundle: dict) -> dict:
-    """Recompute the record digest after hand-editing a test bundle."""
-    bundle = dict(bundle)
-    rest = {k: v for k, v in bundle.items() if k != "record_digest"}
-    bundle["record_digest"] = hashlib.sha256(json.dumps(
-        rest, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    return bundle
-
-
-def test_swapped_intact_bundles_rejected(tmp_path: Path):
-    state_root, home, usage_dir = _seeded_state(tmp_path)
-    nxt = _sync(state_root, home, tmp_path / "nosessions")
-    assert nxt.returncode == 0, nxt.stderr
-    first = usage_dir / "generations" / "gen-00000000000000000001.json"
-    second = usage_dir / "generations" / "gen-00000000000000000002.json"
-    first.write_bytes(second.read_bytes())  # intact bundle 2 at slot 1
-
-    by_seq = _generation(state_root, home, "--seq", "1")
-    assert by_seq.returncode == 2, by_seq.stdout
-    listing = _generation(state_root, home, "--list")
-    assert listing.returncode == 2, listing.stdout
-    doc = json.loads(listing.stdout)
-    assert [e["seq"] for e in doc["generations"]] == [2]
-    assert [i["seq"] for i in doc["invalid"]] == [1]
-
-
-def test_tail_gap_invalid_everywhere_and_blocks_sync(tmp_path: Path):
-    state_root, home, usage_dir = _seeded_state(tmp_path)
-    nxt = _sync(state_root, home, tmp_path / "nosessions")
-    assert nxt.returncode == 0, nxt.stderr
-    (usage_dir / "generations"
-     / "gen-00000000000000000002.json").unlink()
-
-    view = _generation(state_root, home)
-    assert view.returncode == 2, view.stdout
-    listing = _generation(state_root, home, "--list")
-    assert listing.returncode == 2, listing.stdout
-    doc = json.loads(listing.stdout)
-    assert [i["seq"] for i in doc["invalid"]] == [2]
-    assert [e["seq"] for e in doc["generations"]] == [1]
-
-    blocked = _sync(state_root, home, tmp_path / "nosessions")
-    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
-    assert "refusing to reset" in blocked.stderr
-    assert not GEN_LINE.search(blocked.stdout), blocked.stdout
-    assert sorted(p.name for p in (usage_dir / "generations").iterdir()
-                  if p.name.startswith("gen-")) == [
-        "gen-00000000000000000001.json"]
-    assert _latest_seq(state_root) == 2
-
-
-def test_manifest_rollback_refuses_everywhere(tmp_path: Path):
-    state_root, home, usage_dir = _seeded_state(tmp_path)
-    manifest_at_1 = (usage_dir / "generation.json").read_bytes()
-    nxt = _sync(state_root, home, tmp_path / "nosessions")
-    assert nxt.returncode == 0, nxt.stderr
-    assert _latest_seq(state_root) == 2
-    (usage_dir / "generation.json").write_bytes(manifest_at_1)
-
-    for argv in ((), ("--list",), ("--seq", "2")):
-        proc = _generation(state_root, home, *argv)
-        assert proc.returncode == 2, (argv, proc.stdout)
-    blocked = _sync(state_root, home, tmp_path / "nosessions")
-    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
-    assert "mismatch" in blocked.stderr
-    assert not GEN_LINE.search(blocked.stdout), blocked.stdout
-
-    # Restoring the manifest with bundle 2 ALSO deleted still refuses:
-    # no seq is ever reused over a log/manifest mismatch.
-    (usage_dir / "generations"
-     / "gen-00000000000000000002.json").unlink()
-    assert _generation(state_root, home, "--seq", "2").returncode == 2
-    blocked = _sync(state_root, home, tmp_path / "nosessions")
-    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
-    assert sorted(p.name for p in (usage_dir / "generations").iterdir()
-                  if p.name.startswith("gen-")) == [
-        "gen-00000000000000000001.json"]
-
-
-def test_unreadable_committed_log_refuses_everywhere(tmp_path: Path):
-    # F3: an unreadable committed.log is corrupt state (rc 2 everywhere),
-    # never an empty history with rc 0.
-    state_root, home, usage_dir = _seeded_state(tmp_path)
-    log_path = usage_dir / "generations" / "committed.log"
-    log_path.unlink()
-    log_path.mkdir()
-    for argv in ((), ("--list",), ("--seq", "1")):
-        proc = _generation(state_root, home, *argv)
-        assert proc.returncode == 2, (argv, proc.stdout)
-        assert "Traceback" not in proc.stderr, proc.stderr
-    blocked = _sync(state_root, home, tmp_path / "nosessions")
-    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
-    assert not GEN_LINE.search(blocked.stdout), blocked.stdout
-
-    # Fresh state (no manifest at all): the same unreadable log must refuse
-    # BEFORE any sync effect — a mutant that reads it as [] sees "fresh
-    # state" and runs the refresh (here: would write opencode.json).
-    state2, home2 = tmp_path / "state2", tmp_path / "home2"
-    home2.mkdir()
-    usage2 = state2 / "usage"
-    (usage2 / "generations" / "committed.log").mkdir(parents=True)
-    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
-    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
-    _write_openai(usage2, read_at, resets)
-    timer = tmp_path / "timer2.json"
-    _write_timer(timer, read_at, resets)
-    blocked2 = _sync(state2, home2, tmp_path / "nosessions",
-                     opencode_file=timer)
-    assert blocked2.returncode == 2, (blocked2.stdout, blocked2.stderr)
-    assert "committed.log" in blocked2.stderr, blocked2.stderr
-    assert not (usage2 / "opencode.json").exists(), blocked2.stdout
-    assert not (usage2 / "generation.json").exists(), blocked2.stdout
-
-
-def _resign_state(state_root: Path, transform) -> None:
-    """Apply transform(bundle) and re-sign bundle + manifest + log."""
-    usage_dir = state_root / "usage"
-    bundle_path = (usage_dir / "generations"
-                   / "gen-00000000000000000001.json")
-    bundle = transform(json.loads(bundle_path.read_text(encoding="utf-8")))
-    bundle = _resign(bundle)
-    bundle_path.write_text(json.dumps(bundle, indent=2) + "\n",
-                           encoding="utf-8")
-    manifest_path = usage_dir / "generation.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    entry = manifest["entries"][0]
-    entry.update({key: bundle[key] for key in (
-        "started_at", "completed_at", "content_digest", "record_digest")})
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n",
-                             encoding="utf-8")
-    log_path = usage_dir / "generations" / "committed.log"
-    log_path.write_text(json.dumps(
-        {"seq": 1, "generation_id": bundle["generation_id"],
-         "record_digest": bundle["record_digest"]},
-        sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
-
-
-def test_started_after_completed_rejected(tmp_path: Path):
-    state_root, home, _usage = _seeded_state(tmp_path)
-
-    def swap(bundle):
-        bundle["started_at"], bundle["completed_at"] = (
-            bundle["completed_at"], bundle["started_at"])
-        return bundle
-
-    _resign_state(state_root, swap)
-    view = _generation(state_root, home)
-    assert view.returncode == 2, view.stdout
-    assert "started_at is after completed_at" in view.stderr
-    assert _generation(state_root, home, "--seq", "1").returncode == 2
-    blocked = _sync(state_root, home, tmp_path / "nosessions")
-    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
-
-
-def test_future_completed_rejected(tmp_path: Path):
-    state_root, home = tmp_path / "state", tmp_path / "home"
-    home.mkdir()
-    usage_dir = state_root / "usage"
-    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
-    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
-    _write_openai(usage_dir, read_at, resets)
-    proc = _sync(state_root, home, tmp_path / "nosessions",
-                 now="2099-06-01T00:00:00Z")
-    assert proc.returncode == 0, (proc.stdout, proc.stderr)
-    assert _read_bundle(state_root, 1)["completed_at"].startswith("2099-")
-
-    # Real-clock reads reject the future evidence everywhere.
-    view = _generation(state_root, home)
-    assert view.returncode == 2, view.stdout
-    assert "future" in view.stderr
-    assert _generation(state_root, home, "--seq", "1").returncode == 2
-    listing = _generation(state_root, home, "--list")
-    assert listing.returncode == 2, listing.stdout
-
-
-def test_bad_utf8_manifest_is_clean_rc2(tmp_path: Path):
-    state_root, home, usage_dir = _seeded_state(tmp_path)
-    (usage_dir / "generation.json").write_bytes(b"\xff\xfe{\x00bad")
-    view = _generation(state_root, home)
-    assert view.returncode == 2, view.stdout
-    assert "Traceback" not in view.stderr
-    assert "UTF-8" in view.stderr
-    # --list reports the invalidity inside its payload (still rc 2).
-    listing = _generation(state_root, home, "--list")
-    assert listing.returncode == 2, listing.stdout
-    assert "Traceback" not in listing.stderr
-    doc = json.loads(listing.stdout)
-    assert doc["generations"] == []
-    assert [i["path"] for i in doc["invalid"]] == ["generation.json"]
-    assert "UTF-8" in doc["invalid"][0]["error"]
-    blocked = _sync(state_root, home, tmp_path / "nosessions")
-    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
-    assert "Traceback" not in blocked.stderr
+    # Every committed row is valid and chained after the churn.
+    assert _latest_seq(state_root) == 5
+    previous = None
+    for seq in range(1, 6):
+        bundle = _read_bundle(state_root, seq)
+        assert _hand_digest(bundle) == bundle["content_digest"]
+        assert bundle["prev_record_digest"] == previous
+        previous = bundle["record_digest"]
 
 
 # ── pin 14: missing pool file recorded absent ────────────────────────────
@@ -1132,7 +1137,8 @@ def test_bad_utf8_manifest_is_clean_rc2(tmp_path: Path):
 def test_missing_pool_file_recorded_absent(tmp_path: Path):
     state_root, home, usage_dir = _seeded_state(tmp_path)
     bundle = _read_bundle(state_root, 1)
-    assert bundle["files"]["claude.json"] == {"absent": True}
+    assert bundle["files"]["claude.json"] == {"kind": "pool",
+                                             "state": "absent"}
     assert bundle["files"]["openai.json"]["sha256"]
 
     view = _generation(state_root, home, "--json")
@@ -1152,7 +1158,7 @@ def _write_claude_dupkey(usage_dir: Path, read_at: str, resets: str) -> None:
         '"windows": {"day": {"used_percentage": 11.0, '
         '"resets_at": "' + resets + '"}}, '
         '"windows": {"day": {"used_percentage": 99.0, '
-        '"resets_at": "' + resets + '"}}}',
+        '"resets_at": "' + resets + '"}}}"',
         encoding="utf-8")
 
 
@@ -1175,7 +1181,7 @@ def test_duplicate_key_pool_file_is_invalid_evidence(tmp_path: Path):
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
     bundle = _read_bundle(state_root, 1)
     record = bundle["files"]["claude.json"]
-    assert "invalid" in record and "duplicate key" in record["invalid"]
+    assert record["state"] == "invalid" and "duplicate key" in record["invalid"]
     assert record["sha256"] and record["content_b64"]
     rows = _view_rows(state_root, home)
     assert rows["Claude"]["window"] is None
@@ -1206,6 +1212,63 @@ def test_nan_pool_file_is_invalid_evidence(tmp_path: Path):
     assert rows["OpenAI"]["used_pct"] is None
 
 
+def test_nonfinite_float_pool_file_is_invalid_and_never_ok(tmp_path: Path):
+    # Finding 6: 1e400 parses to Infinity and is invalid evidence —
+    # never an ok row, never "Infinity" in the view JSON.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    (usage_dir / "openai.json").write_text(
+        '{"provider": "openai", "source": "test", '
+        f'"read_at": "{read_at}", "windows": {{"week": '
+        f'{{"used_percentage": 1e400, "resets_at": "{resets}"}}}}}}',
+        encoding="utf-8")
+    proc = _sync(state_root, home, tmp_path / "nosessions")
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    bundle = _read_bundle(state_root, 1)
+    record = bundle["files"]["openai.json"]
+    assert record["state"] == "invalid"
+    assert "non-finite" in record["invalid"]
+    view = _generation(state_root, home, "--json")
+    assert view.returncode == 0, view.stderr
+    assert "Infinity" not in view.stdout
+    rows = {row["pool"]: row for row in json.loads(view.stdout)["rows"]}
+    assert rows["OpenAI"]["status"] == "missing"
+    assert rows["OpenAI"]["used_pct"] is None
+
+
+def test_huge_int_pool_file_never_crashes_nor_infinity(tmp_path: Path):
+    # Finding 6 wholesale: an int whose float() overflows parses exactly
+    # at staging, so the derivation — not the parse — must neutralize
+    # it: the window is skipped, the pool reads absent, nothing crashes
+    # and no Infinity reaches the view JSON. (The staged record stays
+    # present: it carries no non-finite value itself.)
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    (usage_dir / "openai.json").write_text(
+        '{"provider": "openai", "source": "test", '
+        f'"read_at": "{read_at}", "windows": {{"week": '
+        f'{{"used_percentage": {"1" * 400}, "resets_at": "{resets}"}}}}}}',
+        encoding="utf-8")
+    proc = _sync(state_root, home, tmp_path / "nosessions")
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    bundle = _read_bundle(state_root, 1)
+    assert bundle["files"]["openai.json"]["state"] == "present"
+    view = _generation(state_root, home, "--json")
+    assert view.returncode == 0, view.stderr
+    assert "Infinity" not in view.stdout
+    rows = {row["pool"]: row for row in json.loads(view.stdout)["rows"]}
+    assert rows["OpenAI"]["status"] == "missing"
+    assert rows["OpenAI"]["used_pct"] is None
+
+
 def test_junk_appended_pool_file_is_invalid_evidence(tmp_path: Path):
     state_root, home = tmp_path / "state", tmp_path / "home"
     home.mkdir()
@@ -1217,7 +1280,8 @@ def test_junk_appended_pool_file_is_invalid_evidence(tmp_path: Path):
         handle.write("\nNOT JSON{{{")
     proc = _sync(state_root, home, tmp_path / "nosessions")
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
-    assert "invalid" in _read_bundle(state_root, 1)["files"]["openai.json"]
+    assert _read_bundle(state_root, 1)["files"]["openai.json"]["state"] == (
+        "invalid")
     rows = _view_rows(state_root, home)
     assert rows["OpenAI"]["status"] == "missing"
 
@@ -1256,12 +1320,41 @@ def test_provider_fallback_file_is_a_generation_input(tmp_path: Path):
     proc = _sync(state_root, home, tmp_path / "nosessions")
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
     bundle = _read_bundle(state_root, 1)
+    assert bundle["files"]["alt.json"]["state"] == "present"
     assert bundle["files"]["alt.json"]["sha256"]
-    assert bundle["files"]["openai.json"] == {"absent": True}
+    assert bundle["files"]["openai.json"] == {"kind": "pool",
+                                             "state": "absent"}
     rows = _view_rows(state_root, home)
     assert rows["OpenAI"]["status"] == "ok"
     assert rows["OpenAI"]["used_pct"] == 33.0
     assert rows["OpenAI"]["source"] == "test"
+
+
+def test_unreadable_pool_file_surfaced_and_recorded(tmp_path: Path):
+    # Finding 6: a listed pool file that cannot be read is surfaced
+    # (loud stderr) and recorded (state=unreadable), never silently
+    # skipped — and the pool reads absent in the view.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    target = _write_openai(usage_dir, read_at, resets)
+    target.chmod(0o000)
+    if os.access(target, os.R_OK):  # pragma: no cover - root schedulers
+        pytest.skip("unreadable fixtures need a non-root reader")
+    proc = _sync(state_root, home, tmp_path / "nosessions")
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    assert "cannot read openai.json" in proc.stderr, proc.stderr
+    record = _read_bundle(state_root, 1)["files"]["openai.json"]
+    assert record["state"] == "unreadable"
+    assert "cannot read openai.json" in record["unreadable"]
+    view = _generation(state_root, home, "--json")
+    assert view.returncode == 0, view.stderr
+    facts = json.loads(view.stdout)["generation"]["files"]
+    assert facts["openai.json"]["state"] == "unreadable"
+    rows = {row["pool"]: row for row in json.loads(view.stdout)["rows"]}
+    assert rows["OpenAI"]["status"] == "missing"
 
 
 # ── pin 15: no state at all ──────────────────────────────────────────────
@@ -1330,7 +1423,7 @@ def test_openai_write_failure_returns_1_and_keeps_prior(tmp_path: Path):
     assert "Traceback" not in proc.stderr
     assert not GEN_LINE.search(proc.stdout), proc.stdout
     assert _latest_seq(state_root) == 1
-    assert len(_read_log_lines(state_root)) == 1
+    assert _generation_count(state_root) == 1
     view = _generation(state_root, home)
     assert view.returncode == 0, view.stderr
 
@@ -1430,176 +1523,98 @@ def test_unreadable_token_file_fails_push(tmp_path: Path):
     assert _latest_seq(state_root) == 1
 
 
-# ── pin: fsync order recorder + fault injection ─────────────────────────
-
-def _patched_commit_setup(tmp_path, monkeypatch):
-    """Fresh staged state + a recording wrapper around the real helpers."""
-    from swarph_cli.usage import generation as gen
-    from swarph_cli.usage import load_pool_map
-    usage_dir = tmp_path / "usage"
-    usage_dir.mkdir(parents=True, exist_ok=True)
-    pool_map = load_pool_map(None)
-    staged = gen.stage_inputs(usage_dir, pool_map)
-    calls: list = []
-    real = (gen._mkdir_all, gen._fsync_dir, gen._fsync_file,
-            gen._os_replace)
-    def mkdir(path):
-        calls.append(("mkdir", str(path)))
-        return real[0](path)
-    def fsync_dir(path):
-        calls.append(("fsync_dir", str(path)))
-        return real[1](path)
-    def fsync_file(fileno):
-        calls.append(("fsync_file",))
-        return real[2](fileno)
-    def replace(src, dst):
-        calls.append(("replace",))
-        return real[3](src, dst)
-    monkeypatch.setattr(gen, "_mkdir_all", mkdir)
-    monkeypatch.setattr(gen, "_fsync_dir", fsync_dir)
-    monkeypatch.setattr(gen, "_fsync_file", fsync_file)
-    monkeypatch.setattr(gen, "_os_replace", replace)
-    return gen, usage_dir, pool_map, staged, calls
+def test_explicit_missing_token_file_fails_push_without_gateway(
+        tmp_path: Path):
+    # Finding 5: an explicitly named --token-file that cannot be read is
+    # configured-but-unavailable EVEN with no gateway (wholly
+    # unconfigured without the explicit flag still fails open).
+    state_root, home, _usage = _seeded_state(tmp_path)
+    proc = _sync(state_root, home, tmp_path / "nosessions",
+                 token_file=tmp_path / "no-such-token")
+    assert proc.returncode == 1, (proc.stdout, proc.stderr)
+    assert "roster push failed" in proc.stderr
+    assert "named token file" in proc.stderr
+    assert not GEN_LINE.search(proc.stdout), proc.stdout
+    assert _latest_seq(state_root) == 1
 
 
-def test_commit_fsync_order_is_pinned(tmp_path, monkeypatch):
-    # The exact durability order: removing any dir fsync (the mutant this
-    # kills) changes this sequence. Fault tests below reuse the positions.
-    gen, usage_dir, pool_map, staged, calls = _patched_commit_setup(
-        tmp_path, monkeypatch)
-    entry = gen.commit(usage_dir, pool_map, gen.now(), staged)
-    assert entry["seq"] == 1
-    usage = str(usage_dir)
-    generations = str(usage_dir / "generations")
-    assert calls == [
-        ("mkdir", generations),
-        ("fsync_dir", usage),      # after mkdir generations/
-        ("fsync_file",),           # bundle tmp
-        ("replace",),              # bundle rename
-        ("fsync_dir", generations),
-        ("fsync_file",),           # committed.log append
-        ("fsync_dir", generations),  # the log entry is a new dir entry
-        ("fsync_file",),           # manifest tmp
-        ("replace",),              # manifest rename
-        ("fsync_dir", usage),      # final: INDETERMINATE if this fails
-    ]
+def test_explicit_unreadable_token_file_fails_push_without_gateway(
+        tmp_path: Path):
+    state_root, home, _usage = _seeded_state(tmp_path)
+    token_file = tmp_path / "token"
+    token_file.mkdir()  # a directory is not a readable token file
+    proc = _sync(state_root, home, tmp_path / "nosessions",
+                 token_file=token_file)
+    assert proc.returncode == 1, (proc.stdout, proc.stderr)
+    assert "roster push failed" in proc.stderr
+    assert "named token file" in proc.stderr
+    assert not GEN_LINE.search(proc.stdout), proc.stdout
+    assert _latest_seq(state_root) == 1
+    # The --json null tuple still reports the failure exactly once.
+    as_json = _sync(state_root, home, tmp_path / "nosessions",
+                    token_file=token_file, as_json=True)
+    assert as_json.returncode == 1, (as_json.stdout, as_json.stderr)
+    assert json.loads(as_json.stdout.strip().splitlines()[-1]) == {
+        "generation_id": None, "reason": "roster push failed"}
 
 
-def test_fsync_dir_really_fsyncs(tmp_path, monkeypatch):
-    # The order pin above records calls to the wrapper; this pins that the
-    # wrapper itself performs the syscall (gutting _fsync_dir's body —
-    # the remove-the-dir-fsyncs mutant in its other form — fails here).
-    import os as _os
-    from swarph_cli.usage import generation as gen
-    seen = []
-    real_fsync = _os.fsync
-    monkeypatch.setattr(_os, "fsync",
-                        lambda fd: (seen.append(fd), real_fsync(fd))[1])
-    gen._fsync_dir(tmp_path)
-    assert len(seen) == 1
+# ── pin: finding 5 — exactly one generation outcome per sync ─────────────
+
+def _run_sync_in_process(tmp_path: Path, monkeypatch, *extra):
+    """Direct _run_sync with the network/clock-free unit harness."""
+    from swarph_cli.commands.usage import _build_parser, _run_sync
+    from swarph_cli.usage import muse as muse_reader
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+    monkeypatch.delenv("MESH_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("MESH_GATEWAY_TOKEN", raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(muse_reader, "refresh",
+                        lambda directory: "Muse skipped (binary not found)")
+    parser = _build_parser()
+    args = parser.parse_args(
+        ["sync", "--codex-sessions", str(tmp_path / "nosessions"),
+         "--as", "testcell", "--state-root", str(state_root), *extra])
+    return _run_sync(args), state_root, home
 
 
-def test_bundle_fsync_failure_leaves_prior_generation(tmp_path, monkeypatch):
-    gen, usage_dir, pool_map, staged, _calls = _patched_commit_setup(
-        tmp_path, monkeypatch)
-    real = gen._fsync_file
-    seen: list = []
+def test_lock_release_failure_still_single_success_tuple(
+        tmp_path, monkeypatch, capsys):
+    # Finding 5: the commit already returned, so the outcome is SUCCESS
+    # — a fault-injected lock-release error is a stderr warning only:
+    # exactly one tuple on stdout, rc 0, and the generation reads back.
+    rc, state_root, home = _run_sync_in_process(tmp_path, monkeypatch,
+                                                "--json")
+    assert rc == 0, capsys.readouterr()
+    first_out = capsys.readouterr()
+    assert len(GEN_LINE.findall(first_out.out)) == 1, first_out.out
 
-    def fail_first(fileno):
-        seen.append(fileno)
-        if len(seen) == 1:
-            raise OSError("injected bundle fsync failure")
-        return real(fileno)
+    def fail_release(_handle):
+        raise OSError("injected lock release failure")
 
-    monkeypatch.setattr(gen, "_fsync_file", fail_first)
-    try:
-        gen.commit(usage_dir, pool_map, gen.now(), staged)
-    except gen.CommitFailedError:
-        pass
-    else:  # pragma: no cover - the fault must raise
-        raise AssertionError("expected CommitFailedError")
-    assert not (usage_dir / "generation.json").exists()
-    assert [p.name for p in (usage_dir / "generations").iterdir()
-            if p.name.startswith("gen-")] == []
-    assert gen.check_syncable(usage_dir) is None
-
-
-def test_log_fsync_failure_leaves_prior_generation(tmp_path, monkeypatch):
-    gen, usage_dir, pool_map, staged, _calls = _patched_commit_setup(
-        tmp_path, monkeypatch)
-    real = gen._fsync_file
-    seen: list = []
-
-    def fail_second(fileno):
-        seen.append(fileno)
-        if len(seen) == 2:
-            raise OSError("injected log fsync failure")
-        return real(fileno)
-
-    monkeypatch.setattr(gen, "_fsync_file", fail_second)
-    try:
-        gen.commit(usage_dir, pool_map, gen.now(), staged)
-    except gen.CommitFailedError:
-        pass
-    else:  # pragma: no cover - the fault must raise
-        raise AssertionError("expected CommitFailedError")
-    # The manifest never swapped, but the log line landed: this is the
-    # documented log-ahead stuck state (no code path repairs it
-    # implicitly) — the next sync refuses until an operator resets the
-    # stream (delete the manifest, generations/, and the log together).
-    assert not (usage_dir / "generation.json").exists()
-    assert [line["seq"] for line in gen._read_log(usage_dir)] == [1]
-    try:
-        gen.check_syncable(usage_dir)
-    except gen.CorruptStateError as exc:
-        assert "log-only seqs [1]" in str(exc)
-    else:  # pragma: no cover - the stuck state must refuse
-        raise AssertionError("expected CorruptStateError")
-    import shutil
-    shutil.rmtree(usage_dir / "generations")
-    restaged = gen.stage_inputs(usage_dir, pool_map)
-    entry = gen.commit(usage_dir, pool_map, gen.now(), restaged)
-    assert entry["seq"] == 1
-
-
-def test_final_dir_fsync_failure_is_indeterminate_but_consistent(
-        tmp_path, monkeypatch):
-    gen, usage_dir, pool_map, staged, _calls = _patched_commit_setup(
-        tmp_path, monkeypatch)
-    real = gen._fsync_dir
-    seen: list = []
-
-    def fail_second_usage_fsync(path):
-        if str(path) == str(usage_dir):
-            seen.append(str(path))
-            if len(seen) == 2:
-                raise OSError("injected final dir fsync failure")
-        return real(path)
-
-    monkeypatch.setattr(gen, "_fsync_dir", fail_second_usage_fsync)
-    try:
-        gen.commit(usage_dir, pool_map, gen.now(), staged)
-    except gen.IndeterminateError as exc:
-        assert "INDETERMINATE" in str(exc)
-    else:  # pragma: no cover - the fault must raise
-        raise AssertionError("expected IndeterminateError")
-    # The rename already happened: the state is fully consistent, so a
-    # reader admits exactly it (and the next sync continues at seq 2).
-    manifest = json.loads(
-        (usage_dir / "generation.json").read_text(encoding="utf-8"))
-    assert [e["seq"] for e in manifest["entries"]] == [1]
-    _entry, bundle = gen.load_committed(usage_dir)
-    assert bundle["seq"] == 1
-    payload, has_invalid = gen.list_generations(usage_dir)
-    assert not has_invalid
-    restaged = gen.stage_inputs(usage_dir, pool_map)
-    entry = gen.commit(usage_dir, pool_map, gen.now(), restaged)
-    assert entry["seq"] == 2
+    monkeypatch.setattr(gen, "_flock_release", fail_release)
+    rc, _state, _home = _run_sync_in_process(tmp_path, monkeypatch,
+                                             "--json")
+    captured = capsys.readouterr()
+    assert rc == 0, (captured.out, captured.err)
+    assert len(GEN_LINE.findall(captured.out)) == 1, captured.out
+    tuples = [json.loads(line) for line in captured.out.splitlines()
+              if line.startswith("{")]
+    assert len(tuples) == 1 and tuples[0]["seq"] == 2, captured.out
+    assert tuples[0]["generation_id"].endswith(":2")
+    assert "null" not in captured.out
+    assert "warning" in captured.err.lower(), captured.err
+    view = _generation(state_root, home, "--seq", "2", "--json")
+    assert view.returncode == 0, view.stderr
+    assert json.loads(view.stdout)["generation"]["seq"] == 2
 
 
 def test_sync_maps_commit_errors_to_rc(tmp_path, monkeypatch, capsys):
     from swarph_cli.commands.usage import _build_parser, _run_sync
-    from swarph_cli.usage import generation as gen
     from swarph_cli.usage import muse as muse_reader
     state_root, home = tmp_path / "state", tmp_path / "home"
     home.mkdir()
@@ -1626,6 +1641,8 @@ def test_sync_maps_commit_errors_to_rc(tmp_path, monkeypatch, capsys):
             raise exc
         return raiser
 
+    # The INDETERMINATE outcome is gone with the file store: post-commit
+    # failures are warnings now, so commit only maps to rc 1 / rc 2.
     monkeypatch.setattr(gen, "commit",
                         fail_commit(gen.CommitFailedError("injected")))
     assert run(("--json",)) == 1
@@ -1634,15 +1651,6 @@ def test_sync_maps_commit_errors_to_rc(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(gen, "commit",
                         fail_commit(gen.CorruptStateError("injected")))
     assert run() == 2
-
-    monkeypatch.setattr(gen, "commit",
-                        fail_commit(
-                            gen.IndeterminateError("INDETERMINATE: injected")))
-    assert run() == 3
-    captured = capsys.readouterr()
-    assert "INDETERMINATE" in captured.err
-    assert not GEN_LINE.search(captured.out), captured.out
-    assert not GEN_LINE.search(captured.err), captured.err
 
 
 def test_sync_loads_pool_map_once(tmp_path, monkeypatch, capsys):
@@ -1678,7 +1686,181 @@ def test_sync_loads_pool_map_once(tmp_path, monkeypatch, capsys):
     assert len(calls) == 1, calls
 
 
-# ── pin: lock-as-directory, unknown fields, canonical roots ───────────
+# ── pin: durability order + fault injection (SQLite terms) ──────────────
+
+def _fresh_staged(usage_dir):
+    """Fresh staged inputs over an empty usage dir (unit-level)."""
+    from swarph_cli.usage import load_pool_map
+    pool_map = load_pool_map(None)
+    return pool_map, gen.stage_inputs(usage_dir, pool_map)
+
+
+def test_commit_applies_sqlite_durability_profile(tmp_path, monkeypatch):
+    # The writer profile: WAL, FULL synchronous, foreign keys, one
+    # transaction per generation — pinned on the committed store.
+    usage_dir = tmp_path / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    pool_map, staged = _fresh_staged(usage_dir)
+    entry = gen.commit(usage_dir, pool_map, gen.now(), staged)
+    assert entry["seq"] == 1
+    # Pragma reads (no writes): a plain connection reports the stored
+    # profile. (immutable=1 readers report journal_mode=delete —
+    # they never touch the WAL — so the profile pin cannot use one.)
+    # foreign_keys is per-connection rather than stored, so it is
+    # pinned behaviorally below instead of by pragma readback.
+    with _db_connect(tmp_path) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == (
+            "wal")
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2
+    with _db_connect(tmp_path) as conn:
+        conn.execute("PRAGMA foreign_keys=ON;")
+        try:
+            conn.execute(
+                "INSERT INTO generation_files(seq, name, kind, state)"
+                " VALUES (99999, 'nope.json', 'pool', 'absent')")
+        except sqlite3.IntegrityError:
+            pass
+        else:  # pragma: no cover - FK enforcement must fire
+            raise AssertionError("expected an FK IntegrityError")
+        conn.rollback()
+
+
+def test_commit_fsyncs_usage_dir_and_parent_on_creation(
+        tmp_path, monkeypatch):
+    # On DB creation the parent dir (usage_dir) is fsync'd, and when the
+    # commit itself creates the usage dir its brand-new parent entry is
+    # fsync'd too. Removing either fsync (the mutant) fails this pin.
+    usage_dir = tmp_path / "newroot" / "usage"
+    pool_map, staged = _fresh_staged(usage_dir)
+    calls: list = []
+    real_fsync_dir = gen._fsync_dir
+    real_parent = gen._fsync_parent_entry
+
+    def spy_fsync(path):
+        calls.append(str(path))
+        return real_fsync_dir(path)
+
+    def spy_parent(path):
+        calls.append(f"parent:{path}")
+        return real_parent(path)
+
+    monkeypatch.setattr(gen, "_fsync_dir", spy_fsync)
+    monkeypatch.setattr(gen, "_fsync_parent_entry", spy_parent)
+    entry = gen.commit(usage_dir, pool_map, gen.now(), staged)
+    assert entry["seq"] == 1
+    assert f"parent:{usage_dir}" in calls
+    assert str(usage_dir) in calls
+
+
+def test_fsync_dir_really_fsyncs(tmp_path, monkeypatch):
+    # The wrapper itself performs the syscall (gutting _fsync_dir's body
+    # — the remove-the-dir-fsyncs mutant in its other form — fails here).
+    import os as _os
+    seen = []
+    real_fsync = _os.fsync
+    monkeypatch.setattr(_os, "fsync",
+                        lambda fd: (seen.append(fd), real_fsync(fd))[1])
+    gen._fsync_dir(tmp_path)
+    assert len(seen) == 1
+
+
+def test_mid_transaction_fault_rolls_back_and_next_seq_follows(
+        tmp_path, monkeypatch):
+    # Crash atomicity, unit-level: a fault after the generation INSERT
+    # but before COMMIT leaves the prior generation intact and readable
+    # (rollback), and the next commit takes the very next seq with no
+    # wedge — the transaction burned nothing.
+    state_root, home, usage_dir = _seeded_state(tmp_path)
+    from swarph_cli.usage import load_pool_map
+    pool_map = load_pool_map(None)
+    staged = gen.stage_inputs(usage_dir, pool_map)
+
+    real_insert_files = gen._insert_file_rows
+
+    def fail_mid_transaction(_conn, _seq, _params):
+        raise OSError("injected fault between generation row and COMMIT")
+
+    gen._insert_file_rows = fail_mid_transaction
+    try:
+        gen.commit(usage_dir, pool_map, gen.now(), staged)
+    except gen.CommitFailedError:
+        pass
+    else:  # pragma: no cover - the fault must raise
+        raise AssertionError("expected CommitFailedError")
+    finally:
+        gen._insert_file_rows = real_insert_files
+    assert _latest_seq(state_root) == 1
+    _entry, bundle = gen.load_committed(usage_dir)
+    assert bundle["seq"] == 1
+    assert gen.check_syncable(usage_dir)["latest_seq"] == 1
+
+    restaged = gen.stage_inputs(usage_dir, pool_map)
+    entry = gen.commit(usage_dir, pool_map, gen.now(), restaged)
+    assert entry["seq"] == 2
+    assert entry["generation_id"].endswith(":2")
+    assert gen.check_syncable(usage_dir)["latest_seq"] == 2
+    # No subprocess SIGKILL pin: manufacturing a kill point inside the
+    # single sqlite transaction is not cheap, and the fault-injection
+    # pin above plus WAL semantics cover the same atomicity property.
+
+
+def test_post_commit_checkpoint_failure_warns_and_stays_success(
+        tmp_path, monkeypatch, capsys):
+    # Finding 5: the checkpoint runs AFTER the durable COMMIT, so its
+    # failure is a stderr warning — the entry still returns.
+    usage_dir = tmp_path / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    pool_map, staged = _fresh_staged(usage_dir)
+
+    def fail_checkpoint(_conn):
+        raise sqlite3.OperationalError("injected checkpoint failure")
+
+    monkeypatch.setattr(gen, "_checkpoint_wal", fail_checkpoint)
+    entry = gen.commit(usage_dir, pool_map, gen.now(), staged)
+    assert entry["seq"] == 1
+    assert "post-commit wal checkpoint failed" in capsys.readouterr().err
+    _entry, bundle = gen.load_committed(usage_dir)
+    assert bundle["seq"] == 1
+
+
+def test_post_commit_usage_fsync_failure_warns_and_stays_success(
+        tmp_path, monkeypatch, capsys):
+    # Finding 5: same for the usage-dir fsync after the first commit.
+    usage_dir = tmp_path / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    pool_map, staged = _fresh_staged(usage_dir)
+    real_fsync_dir = gen._fsync_dir
+
+    def fail_usage_fsync(path):
+        if str(path) == str(usage_dir):
+            raise OSError("injected usage-dir fsync failure")
+        return real_fsync_dir(path)
+
+    monkeypatch.setattr(gen, "_fsync_dir", fail_usage_fsync)
+    entry = gen.commit(usage_dir, pool_map, gen.now(), staged)
+    assert entry["seq"] == 1
+    assert "post-commit usage-dir fsync failed" in capsys.readouterr().err
+    _entry, bundle = gen.load_committed(usage_dir)
+    assert bundle["seq"] == 1
+
+
+def test_writer_clock_regression_refuses_commit(tmp_path):
+    # The writer's own clock check (unit-level: the CLI gate's zero-skew
+    # future check fires first with any single clock).
+    usage_dir = tmp_path / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    pool_map, staged = _fresh_staged(usage_dir)
+    from datetime import timezone as _tz
+    future_start = datetime.now(_tz.utc) + timedelta(hours=1)
+    try:
+        gen.commit(usage_dir, pool_map, future_start, staged)
+    except gen.ClockRegressionError as exc:
+        assert "clock regression" in str(exc)
+    else:  # pragma: no cover - the clock check must fire
+        raise AssertionError("expected ClockRegressionError")
+
+
+# ── pin: lock-as-directory, row-shape validators, canonical roots ───────
 
 def test_lock_directory_fails_sync_clean_and_show_readonly(tmp_path: Path):
     state_root, home = tmp_path / "state", tmp_path / "home"
@@ -1715,39 +1897,38 @@ def test_lock_directory_fails_sync_clean_and_show_readonly(tmp_path: Path):
     assert _tree_snapshot(usage_dir) == before
 
 
-def test_unknown_fields_rejected(tmp_path: Path):
-    state_root, home, usage_dir = _seeded_state(tmp_path)
-    bundle_path = (usage_dir / "generations"
-                   / "gen-00000000000000000001.json")
-    bundle_bytes = bundle_path.read_bytes()
-    manifest_path = usage_dir / "generation.json"
-    manifest_bytes = manifest_path.read_bytes()
-
-    bundle = json.loads(bundle_bytes)
-    bundle["zzz"] = 1
-    bundle_path.write_text(json.dumps(bundle, indent=2) + "\n",
-                           encoding="utf-8")
-    view = _generation(state_root, home)
-    assert view.returncode == 2, view.stdout
-    assert "unknown fields" in view.stderr
-    bundle_path.write_bytes(bundle_bytes)
-
-    manifest = json.loads(manifest_bytes)
-    manifest["zzz"] = 1
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n",
-                             encoding="utf-8")
-    view = _generation(state_root, home)
-    assert view.returncode == 2, view.stdout
-    assert "unknown fields" in view.stderr
-    manifest_path.write_bytes(manifest_bytes)
-
-    bundle = json.loads(bundle_bytes)
-    bundle["files"]["openai.json"]["zzz"] = 1
-    bundle_path.write_text(json.dumps(bundle, indent=2) + "\n",
-                           encoding="utf-8")
-    view = _generation(state_root, home)
-    assert view.returncode == 2, view.stdout
-    assert "unknown fields" in view.stderr
+def test_record_shapes_reject_unknown_and_mixed_fields():
+    # F4, DB terms: the file-store envelopes are gone (SQLite CHECKs own
+    # them now), but the staged-record validator still rejects unknown
+    # AND missing fields at every level, never mixing states.
+    with pytest.raises(gen.GenerationError, match="unknown fields"):
+        gen.validate_file_record(
+            "openai.json",
+            {"kind": "pool", "state": "present",
+             "sha256": "0" * 64, "length": 3, "content_b64": "e30=",
+             "zzz": 1})
+    with pytest.raises(gen.GenerationError, match="missing fields"):
+        gen.validate_file_record("openai.json", {"kind": "pool",
+                                                 "state": "present"})
+    with pytest.raises(gen.GenerationError, match="no valid state"):
+        gen.validate_file_record("openai.json", {"kind": "pool",
+                                                 "state": "bogus"})
+    with pytest.raises(gen.GenerationError, match="unknown fields"):
+        gen.validate_file_record(
+            "xai-key-map.json",
+            {"kind": "input", "state": "absent", "zzz": True})
+    # The valid shapes admit.
+    gen.validate_file_record(
+        "openai.json",
+        {"kind": "pool", "state": "present",
+         "sha256": hashlib.sha256(b"{}").hexdigest(), "length": 2,
+         "content_b64": "e30="})
+    gen.validate_file_record("claude.json", {"kind": "pool",
+                                             "state": "absent"})
+    gen.validate_file_record(
+        "xai-key-map.json",
+        {"kind": "input", "state": "unreadable",
+         "unreadable": "cannot read xai-key-map.json: denied"})
 
 
 def test_relative_state_root_resolves_absolute(tmp_path: Path):
@@ -1763,6 +1944,182 @@ def test_relative_state_root_resolves_absolute(tmp_path: Path):
     doc = json.loads(proc.stdout.strip().splitlines()[-1])
     assert doc["state_root"] == str((tmp_path / "state").resolve())
     assert doc["usage_dir"] == str((tmp_path / "state" / "usage").resolve())
+
+
+# ── pin: view JSON carries per-file validity facts ───────────────────────
+
+def test_view_json_carries_files_and_digest_facts(tmp_path: Path):
+    # Finding 6: validity/absence is visible WITHOUT reading code —
+    # every emitted generation document names each pool file's state,
+    # sha256 and reason, plus the pool_map and content digests.
+    state_root, home, _usage = _seeded_state(tmp_path)
+    view = _generation(state_root, home, "--json")
+    assert view.returncode == 0, view.stderr
+    doc = json.loads(view.stdout)
+    info = doc["generation"]
+    bundle = _read_bundle(state_root, 1)
+    assert info["pool_map_digest"] == bundle["pool_map_digest"]
+    assert info["content_digest"] == bundle["content_digest"]
+    facts = info["files"]
+    assert set(facts) == (set(bundle["files"])
+                          | {f"inputs/{name}"
+                             for name in bundle["inputs"]})
+    for name, fact in facts.items():
+        assert set(fact) == {"state", "sha256", "invalid_reason"}, name
+    assert facts["openai.json"]["state"] == "present"
+    assert facts["openai.json"]["sha256"] == (
+        bundle["files"]["openai.json"]["sha256"])
+    assert facts["openai.json"]["invalid_reason"] is None
+    assert facts["claude.json"] == {"state": "absent", "sha256": None,
+                                   "invalid_reason": None}
+    assert facts["inputs/xai-key-map.json"]["state"] == "absent"
+
+
+# ── pin: finding 7 — xAI key-map four-state show/view parity ─────────────
+
+_KEY_UUIDS = ("11111111-1111-1111-1111-111111111111",
+              "22222222-2222-2222-2222-222222222222")
+
+
+def _write_xai(usage_dir: Path, read_at: str) -> None:
+    moment = datetime.fromisoformat(read_at.replace("Z", "+00:00"))
+    cutoff = moment.replace(microsecond=0)
+    month = cutoff.replace(hour=0, minute=0, second=0,
+                           microsecond=0).replace(day=1)
+    next_month = (month + timedelta(days=32)).replace(day=1)
+    resets = _iso(next_month)
+    (usage_dir / "xai.json").write_text(json.dumps({
+        "provider": "xai-api", "source": "xai management api",
+        "read_at": read_at,
+        "balance": {"remaining_usd": 10.0},
+        "windows": {
+            "day": {"spend_usd": 5.0},
+            "month": {"spend_usd": 20.0, "resets_at": resets},
+        },
+        "by_key": {
+            _KEY_UUIDS[0]: {"day_usd": 2.0, "month_usd": 8.0},
+            _KEY_UUIDS[1]: {"day_usd": 1.0, "month_usd": 4.0},
+        },
+    }), encoding="utf-8")
+
+
+def _write_key_map(usage_dir: Path, payload, *, unreadable: bool = False
+                   ) -> Path:
+    path = usage_dir / "xai-key-map.json"
+    if payload is not None:
+        path.write_text(payload, encoding="utf-8")
+        path.chmod(0o600)  # the private reader requires exactly 0600
+    if unreadable:
+        path.chmod(0o000)
+        if os.access(path, os.R_OK):  # pragma: no cover - root schedulers
+            pytest.skip("unreadable fixtures need a non-root reader")
+    return path
+
+
+def _xai_rows(state_root: Path, home: Path, sessions: Path,
+              opencode_file) -> tuple:
+    show = _show(state_root, home, sessions, "--json",
+                 opencode_file=opencode_file)
+    assert show.returncode == 0, show.stderr
+    view = _generation(state_root, home, "--json")
+    assert view.returncode == 0, view.stderr
+    show_xai = [r for r in json.loads(show.stdout)["rows"]
+                if r["pool"] == "xAI API"]
+    view_xai = [r for r in json.loads(view.stdout)["rows"]
+                if r["pool"] == "xAI API"]
+    assert show_xai and view_xai
+    return show_xai, view_xai
+
+
+def test_xai_key_map_four_state_show_view_parity(tmp_path: Path):
+    # Finding 7: the staged key-map input keeps FOUR states, and show
+    # (disk) agrees with the generation view (staged) exactly in all of
+    # them — attribution unavailable in both for invalid and unreadable.
+    from swarph_cli.usage import load_pool_map
+    cells = next(p["cells"] for p in load_pool_map(None)["pools"]
+                 if p["pool"] == "xAI API")
+    assert "gridiron" in cells
+
+    cases = {
+        "valid": json.dumps({_KEY_UUIDS[0]: "gridiron"}),
+        "absent": None,
+        "invalid": "{not json",
+        "unreadable": json.dumps({_KEY_UUIDS[0]: "gridiron"}),
+    }
+    for name, payload in cases.items():
+        state_root, home = tmp_path / name / "state", tmp_path / name / "home"
+        home.mkdir(parents=True)
+        usage_dir = state_root / "usage"
+        read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+        resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+        _write_openai(usage_dir, read_at, resets)
+        _write_xai(usage_dir, read_at)
+        if name == "absent":
+            assert not (usage_dir / "xai-key-map.json").exists()
+        else:
+            _write_key_map(usage_dir, payload,
+                           unreadable=(name == "unreadable"))
+        timer = _write_timer(tmp_path / name / "timer.json", read_at,
+                             resets)
+        proc = _sync(state_root, home, tmp_path / "nosessions",
+                     opencode_file=timer)
+        assert proc.returncode == 0, (name, proc.stdout, proc.stderr)
+
+        bundle = _read_bundle(state_root, 1)
+        key_record = bundle["inputs"]["xai-key-map.json"]
+        expected_state = {"valid": "present", "absent": "absent",
+                          "invalid": "invalid",
+                          "unreadable": "unreadable"}[name]
+        assert key_record["state"] == expected_state, name
+
+        show_xai, view_xai = _xai_rows(state_root, home,
+                                      tmp_path / "nosessions", timer)
+        assert show_xai == view_xai, name
+        day = next(r for r in view_xai if r["window"] == "day")
+        if name == "valid":
+            assert day["key_attribution_available"] is True
+            assert day["attributed_usd"] == 2.0
+        elif name == "absent":
+            assert day["key_attribution_available"] is True
+            assert day["attributed_usd"] == 0.0
+        else:
+            assert day["key_attribution_available"] is False
+            assert day["attributed_usd"] is None
+
+
+# ── pin: unsupported platform keeps legacy behaviour ─────────────────────
+
+def test_unsupported_platform_legacy_sync_and_view_refuse(
+        tmp_path, monkeypatch, capsys):
+    from swarph_cli.commands.usage import _build_parser, _run_generation
+    from swarph_cli.commands.usage import _run_sync
+    from swarph_cli.usage import muse as muse_reader
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+    monkeypatch.delenv("MESH_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("MESH_GATEWAY_TOKEN", raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(muse_reader, "refresh",
+                        lambda directory: "Muse skipped (binary not found)")
+    monkeypatch.setattr(gen, "generations_supported", lambda: False)
+    parser = _build_parser()
+    args = parser.parse_args(
+        ["sync", "--codex-sessions", str(tmp_path / "nosessions"),
+         "--as", "testcell", "--state-root", str(state_root)])
+    assert _run_sync(args) == 0
+    out = capsys.readouterr().out
+    assert "unsupported platform, not committed" in out
+    assert not _db_path(state_root).exists()
+
+    view_args = parser.parse_args(
+        ["generation", "--state-root", str(state_root)])
+    assert _run_generation(view_args) == 2
+    captured = capsys.readouterr()
+    assert "no committed generation" in captured.err
 
 
 # ── pin: in-memory view (no disk reads, no tempdir) ──────────────────────
@@ -1785,7 +2142,6 @@ def test_view_serves_rows_after_pool_files_deleted(tmp_path: Path):
 
 def test_derive_rows_uses_no_tempdir(tmp_path, monkeypatch):
     import tempfile
-    from swarph_cli.usage import generation as gen
     state_root, home, _usage = _seeded_state(tmp_path)
     bundle = _read_bundle(state_root, 1)
 
@@ -1846,49 +2202,13 @@ def test_collect_rows_in_memory_performs_no_usage_file_io(
     assert openai[0]["source"] == "staged"
 
 
-# ── pin: unsupported platform keeps legacy behaviour ─────────────────────
+# ── verifier additions: completed_at is load-bearing; view is pure ──────
 
-def test_unsupported_platform_legacy_sync_and_view_refuse(
-        tmp_path, monkeypatch, capsys):
-    from swarph_cli.commands.usage import _build_parser, _run_generation
-    from swarph_cli.commands.usage import _run_sync
-    from swarph_cli.usage import generation as gen
-    from swarph_cli.usage import muse as muse_reader
-    state_root, home = tmp_path / "state", tmp_path / "home"
-    home.mkdir()
-    usage_dir = state_root / "usage"
-    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
-    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
-    _write_openai(usage_dir, read_at, resets)
-    monkeypatch.delenv("MESH_GATEWAY_URL", raising=False)
-    monkeypatch.delenv("MESH_GATEWAY_TOKEN", raising=False)
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setattr(muse_reader, "refresh",
-                        lambda directory: "Muse skipped (binary not found)")
-    monkeypatch.setattr(gen, "generations_supported", lambda: False)
-    parser = _build_parser()
-    args = parser.parse_args(
-        ["sync", "--codex-sessions", str(tmp_path / "nosessions"),
-         "--as", "testcell", "--state-root", str(state_root)])
-    assert _run_sync(args) == 0
-    out = capsys.readouterr().out
-    assert "unsupported platform, not committed" in out
-    assert not (usage_dir / "generations").exists()
-    assert not (usage_dir / "generation.json").exists()
-
-    view_args = parser.parse_args(
-        ["generation", "--state-root", str(state_root)])
-    assert _run_generation(view_args) == 2
-    captured = capsys.readouterr()
-    assert "no committed generation" in captured.err
-
-
-# ── verifier additions: digest recompute + completed_at are load-bearing ──
-
-def test_swapped_file_contents_fail_only_on_bundle_digest(tmp_path: Path):
-    # Swap two present files' (content, sha256, length) inside the bundle:
-    # every per-file check and the pointer comparison still pass, so only
-    # the name-bound bundle digest recompute can catch this.
+def test_swapped_file_contents_fail_only_on_content_digest(
+        tmp_path: Path):
+    # Swap two present files' (content, sha256, length) inside the
+    # store: every per-file check still passes, so only the name-bound
+    # content digest recompute can catch this.
     state_root, home = tmp_path / "state", tmp_path / "home"
     home.mkdir()
     usage_dir = state_root / "usage"
@@ -1900,14 +2220,20 @@ def test_swapped_file_contents_fail_only_on_bundle_digest(tmp_path: Path):
     proc = _sync(state_root, home, tmp_path / "nosessions",
                  opencode_file=timer)
     assert proc.returncode == 0, proc.stderr
-
-    bundle_path = usage_dir / "generations" / "gen-00000000000000000001.json"
-    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
-    a, b = bundle["files"]["openai.json"], bundle["files"]["opencode.json"]
-    assert "content_b64" in a and "content_b64" in b
-    bundle["files"]["openai.json"], bundle["files"]["opencode.json"] = b, a
-    bundle_path.write_text(json.dumps(bundle, indent=2) + "\n",
-                           encoding="utf-8")
+    with _db_connect(state_root) as conn:
+        first = conn.execute(
+            "SELECT content, sha256, length FROM generation_files"
+            " WHERE seq=1 AND kind='pool' AND name='openai.json'").fetchone()
+        second = conn.execute(
+            "SELECT content, sha256, length FROM generation_files"
+            " WHERE seq=1 AND kind='pool' AND name='opencode.json'").fetchone()
+        conn.execute(
+            "UPDATE generation_files SET content=?, sha256=?, length=?"
+            " WHERE seq=1 AND kind='pool' AND name='openai.json'", second)
+        conn.execute(
+            "UPDATE generation_files SET content=?, sha256=?, length=?"
+            " WHERE seq=1 AND kind='pool' AND name='opencode.json'", first)
+        conn.commit()
 
     view = _generation(state_root, home)
     assert view.returncode == 2, view.stdout

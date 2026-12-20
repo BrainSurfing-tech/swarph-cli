@@ -100,7 +100,7 @@ def test_failed_read_keeps_prior_bytes(command, case, reason, monkeypatch, capsy
     assert reason in capsys.readouterr().out
     assert out.read_bytes() == b"untouched\n"
     if case != "absent":
-        assert not (tmp_path / "usage" / "generation.json").exists()
+        assert not (tmp_path / "usage" / "generations.db").exists()
 
 
 def test_root_notes_are_quoted_and_dry_run_never_executes(command, tmp_path):
@@ -154,8 +154,6 @@ def test_first_idle_logs_only_and_single_line(command, capsys):
 def test_malformed_idle_keeps_good_bytes(command, change, tmp_path):
     # Card #2126: malformed idle payloads are failed acquisitions (rc 1,
     # no new generation); the prior good bytes are untouched.
-    import json as _json
-
     sample, stub, sync, out = command
     stub(f"print({json.dumps(sample)!r})")
     assert sync() == 0
@@ -166,9 +164,12 @@ def test_malformed_idle_keeps_good_bytes(command, change, tmp_path):
     stub(f"print({json.dumps(idle)!r})")
     assert sync() == 1
     assert out.read_bytes() == prior
-    manifest = _json.loads((tmp_path / "usage" / "generation.json"
-                            ).read_text())
-    assert [e["seq"] for e in manifest["entries"]] == [1]
+    import sqlite3 as _sqlite3
+    with _sqlite3.connect("file:" + str(tmp_path / "usage"
+                                        / "generations.db")
+                          + "?mode=ro&immutable=1", uri=True) as _conn:
+        assert [r[0] for r in _conn.execute(
+            "SELECT seq FROM generations ORDER BY seq")] == [1]
 
 
 @pytest.mark.parametrize("bad_prior", [b"not JSON", b"[]", b'{"windows": {}, "read_at":"bad"}'])
@@ -181,4 +182,4 @@ def test_idle_keeps_unusable_prior_bytes(command, bad_prior, tmp_path):
     stub('print(\'{"schemaVersion":1,"allowance":null,"reason":"idle","hint":null}\')')
     assert sync() == 1
     assert out.read_bytes() == bad_prior
-    assert not (tmp_path / "usage" / "generation.json").exists()
+    assert not (tmp_path / "usage" / "generations.db").exists()
