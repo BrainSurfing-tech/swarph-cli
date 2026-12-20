@@ -74,6 +74,7 @@ from swarph_cli.usage import (
     SYNC_CRON_LINE,
     SYNC_TIMER_EXECSTART,
     collect_rows,
+    default_state_root,
     default_usage_dir,
     load_pool_map,
     load_snapshot,
@@ -81,6 +82,7 @@ from swarph_cli.usage import (
     rows_to_json,
     save_snapshot,
 )
+from swarph_cli.usage import generation as _generation
 from swarph_cli.usage import timeline as _timeline
 from swarph_cli.usage.codex import codex_sessions_dir, write_openai_json
 from swarph_cli.usage.opencode import opencode_usage_path, write_opencode_json
@@ -134,12 +136,21 @@ def _build_parser() -> argparse.ArgumentParser:
                     "crash.",
     )
     parser.add_argument("action", nargs="?", default="show",
-                        choices=("show", "sync", "timeline", "read-grok", "read-xai", "report-run", "record", "capacity"),
+                        choices=("show", "sync", "timeline", "read-grok", "read-xai", "report-run", "record", "capacity", "generation"),
                         help="'show' prints the table (default); 'sync' runs "
                              "the Codex rollout reader into openai.json and "
                              "the opencode Go reader into opencode.json, then "
                              "pushes fresh pool headlines to the roster as the "
-                             "quota-writer service identity; "
+                             "quota-writer service identity, then commits one "
+                             "atomic usage generation (bundle + pointer under "
+                             "the usage dir; a final 'generation ...' line; "
+                             "with --json the last line is the generation "
+                             "object, or a null-generation object when "
+                             "nothing commits); "
+                             "'generation' reads the committed generation "
+                             "back (strictly read-only; --seq N or --id GENID "
+                             "reads one bundle, --list lists commits, --json "
+                             "emits rows); "
                              "'timeline' reads board-obligation history "
                              "(--card N, or --peer P --day YYYY-MM-DD); "
                              "'read-grok' ingests a local credential-free billing export; "
@@ -183,6 +194,17 @@ def _build_parser() -> argparse.ArgumentParser:
                              "real run first refreshes the openai/opencode "
                              "readings, so its writes may differ from this "
                              "preview.")
+    parser.add_argument("--seq", type=int, default=None, metavar="N",
+                        help="generation: read bundle N "
+                             "(default: the committed pointer).")
+    parser.add_argument("--id", dest="generation_id", default=None,
+                        metavar="GENID",
+                        help="generation: read the bundle with this "
+                             "generation_id (default: the committed "
+                             "pointer). Mutually exclusive with --seq.")
+    parser.add_argument("--list", action="store_true",
+                        help="generation: list committed generations "
+                             "(JSON; takes no --seq/--id).")
     parser.add_argument("--team-id", help="read-xai: xAI API team UUID.")
     parser.add_argument("--export-file", help="read-grok: local billing export (default: <state-root>/usage-export/grok-billing.json).")
     parser.add_argument("--key-file", type=Path,
@@ -211,20 +233,24 @@ def _run_show(args) -> int:
         return 2
     # Commander 2026-12-14: read opencode's hourly timer file at display time, so the
     # row is never older than that file. A missing or unmappable file writes nothing.
-    try:
-        timer = opencode_usage_path(args.opencode_file)
-        st = os.stat(timer)
-        # #9259 N1: only a regular file of sane size; a FIFO or /dev/zero would block or never end.
-        # shortcut: stat then open is not atomic; only cell-opencode or root can swap the default path.
-        if stat.S_ISREG(st.st_mode) and st.st_size <= _OPENCODE_TIMER_MAX_BYTES:
-            write_opencode_json(usage_file=timer, usage_dir=usage_dir)
-    except Exception:  # noqa: BLE001 - a bad timer file (OverflowError, RecursionError, ...) must never break show (#9254)
-        pass  # the table still renders from the last opencode.json
-    now = datetime.now(timezone.utc)
-    snapshot = load_snapshot(usage_dir)
-    rows = collect_rows(usage_dir=usage_dir, pool_map=pool_map,
-                        now=now, snapshot=snapshot)
-    save_snapshot(usage_dir, rows, snapshot)
+    # Card #2126: the two mutations below run under the same .sync.lock flock
+    # (blocking, brief) so a concurrent show cannot interleave with sync
+    # staging. Behaviour is otherwise identical.
+    with _generation.maybe_locked(usage_dir):
+        try:
+            timer = opencode_usage_path(args.opencode_file)
+            st = os.stat(timer)
+            # #9259 N1: only a regular file of sane size; a FIFO or /dev/zero would block or never end.
+            # shortcut: stat then open is not atomic; only cell-opencode or root can swap the default path.
+            if stat.S_ISREG(st.st_mode) and st.st_size <= _OPENCODE_TIMER_MAX_BYTES:
+                write_opencode_json(usage_file=timer, usage_dir=usage_dir)
+        except Exception:  # noqa: BLE001 - a bad timer file (OverflowError, RecursionError, ...) must never break show (#9254)
+            pass  # the table still renders from the last opencode.json
+        now = datetime.now(timezone.utc)
+        snapshot = load_snapshot(usage_dir)
+        rows = collect_rows(usage_dir=usage_dir, pool_map=pool_map,
+                            now=now, snapshot=snapshot)
+        save_snapshot(usage_dir, rows, snapshot)
     if args.json:
         print(json.dumps(rows_to_json(rows), indent=2))
     else:
@@ -232,38 +258,126 @@ def _run_show(args) -> int:
     return 0
 
 
+def _null_generation_json(reason: str) -> str:
+    """The trailing --json line when a sync commits no generation."""
+    return json.dumps({"generation_id": None, "reason": reason})
+
+
 def _run_sync(args) -> int:
+    """Card #2126: refresh, push-classify, then commit one generation.
+
+    The whole non-dry-run sync runs under the ``.sync.lock`` flock so
+    refresh+push+commit serialize. A dry-run takes NO lock: it must
+    perform zero writes of any kind, and creating a lock file would be
+    one. A corrupt generation pointer (or orphan bundles with no
+    pointer) refuses fast (rc 2) before any refresh or push work.
+    """
     from swarph_cli.usage import muse
     usage_dir = _usage_dir(args.state_root)
+    started_at = _generation.now()
     if args.dry_run:
         print("swarph usage sync: dry-run: previewing the EXISTING usage "
               "files (a real run first refreshes the openai/opencode and Muse "
               "readings, so its writes may differ); zero writes of any "
               "kind.")
-    else:
-        sessions = codex_sessions_dir(args.codex_sessions)
-        result = write_openai_json(sessions_dir=sessions, usage_dir=usage_dir)
-        if result is None:
-            print("swarph usage sync: no rate_limits event in any "
-                  f"rollout under {sessions}; wrote nothing.")
-        else:
-            windows = ", ".join(
-                f"{name} {entry['used_percentage']:.1f}%"
-                for name, entry in sorted(result["windows"].items()))
-            print(f"swarph usage sync: wrote {result['path']} ({windows}).")
-        opencode_path = opencode_usage_path(args.opencode_file)
-        opencode = write_opencode_json(usage_file=opencode_path,
-                                       usage_dir=usage_dir)
-        if opencode is None:
-            print("swarph usage sync: no mappable opencode usage in "
-                  f"{opencode_path}; wrote nothing for opencode.")
-        else:
-            windows = ", ".join(
-                f"{name} {entry['used_percentage']:.1f}%"
-                for name, entry in sorted(opencode["windows"].items()))
-            print(f"swarph usage sync: wrote {opencode['path']} ({windows}).")
-        print("swarph usage sync:", muse.refresh(usage_dir))
-    return _run_roster_push(args, usage_dir, dry_run=args.dry_run)
+        status = _roster_push_status(args, usage_dir, dry_run=True)
+        # In dry-run the only PUSH_FAILED source is an unreadable pool
+        # map, which keeps its historic exit code 1 below.
+        if args.json:
+            print(_null_generation_json(
+                "pool map unreadable" if status == _PushStatus.PUSH_FAILED
+                else "dry-run"))
+        return 1 if status == _PushStatus.PUSH_FAILED else 0
+    try:
+        lock = _generation.locked(usage_dir)
+    except OSError as exc:
+        print(f"swarph usage sync: cannot lock {usage_dir}: {exc}",
+              file=sys.stderr)
+        if args.json:
+            print(_null_generation_json("lock failed"))
+        return 1
+    with lock:
+        try:
+            _generation.check_syncable(usage_dir)
+        except _generation.CorruptStateError as exc:
+            print(f"swarph usage sync: {exc}", file=sys.stderr)
+            if args.json:
+                print(_null_generation_json("generation state corrupt"))
+            return 2
+        try:
+            sessions = codex_sessions_dir(args.codex_sessions)
+            result = write_openai_json(sessions_dir=sessions, usage_dir=usage_dir)
+            if result is None:
+                print("swarph usage sync: no rate_limits event in any "
+                      f"rollout under {sessions}; wrote nothing.")
+            else:
+                windows = ", ".join(
+                    f"{name} {entry['used_percentage']:.1f}%"
+                    for name, entry in sorted(result["windows"].items()))
+                print(f"swarph usage sync: wrote {result['path']} ({windows}).")
+            opencode_path = opencode_usage_path(args.opencode_file)
+            opencode = write_opencode_json(usage_file=opencode_path,
+                                           usage_dir=usage_dir)
+            if opencode is None:
+                print("swarph usage sync: no mappable opencode usage in "
+                      f"{opencode_path}; wrote nothing for opencode.")
+            else:
+                windows = ", ".join(
+                    f"{name} {entry['used_percentage']:.1f}%"
+                    for name, entry in sorted(opencode["windows"].items()))
+                print(f"swarph usage sync: wrote {opencode['path']} ({windows}).")
+            print("swarph usage sync:", muse.refresh(usage_dir))
+        except Exception as exc:  # noqa: BLE001 - a raising writer is a failed acquisition, not a traceback
+            print(f"swarph usage sync: refresh failed: {exc}", file=sys.stderr)
+            if args.json:
+                print(_null_generation_json("refresh failed"))
+            return 1
+        status = _roster_push_status(args, usage_dir, dry_run=False)
+        if status == _PushStatus.PUSH_FAILED:
+            if args.json:
+                print(_null_generation_json("roster push failed"))
+            return 1
+        try:
+            pool_map = load_pool_map(usage_dir)
+        except (OSError, ValueError) as exc:
+            print(f"swarph usage sync: pool map unreadable: {exc}", file=sys.stderr)
+            if args.json:
+                print(_null_generation_json("pool map unreadable"))
+            return 1
+        try:
+            pointer = _generation.commit(usage_dir, pool_map, started_at)
+        except _generation.ClockRegressionError as exc:
+            print(f"swarph usage sync: {exc}", file=sys.stderr)
+            if args.json:
+                print(_null_generation_json("clock regression"))
+            return 2
+        except _generation.CorruptStateError as exc:
+            print(f"swarph usage sync: {exc}", file=sys.stderr)
+            if args.json:
+                print(_null_generation_json("generation state corrupt"))
+            return 2
+        except _generation.IndeterminateError as exc:
+            print(f"swarph usage sync: {exc}", file=sys.stderr)
+            return 3
+        except _generation.GenerationError as exc:
+            print(f"swarph usage sync: {exc}", file=sys.stderr)
+            if args.json:
+                print(_null_generation_json("commit failed"))
+            return 1
+        print(f"swarph usage sync: generation {pointer['generation_id']} "
+              f"seq {pointer['seq']} completed_at {pointer['completed_at']} "
+              f"digest {pointer['digest']}")
+        if args.json:
+            if args.state_root:
+                state_root = str(Path(args.state_root).expanduser())
+            else:
+                state_root = str(default_state_root())
+            print(json.dumps({"generation_id": pointer["generation_id"],
+                              "seq": pointer["seq"],
+                              "completed_at": pointer["completed_at"],
+                              "digest": pointer["digest"],
+                              "state_root": state_root}))
+        return 0
 
 
 def _peer_path_segment(peer: str) -> str:
@@ -276,7 +390,22 @@ def _peer_path_segment(peer: str) -> str:
     return urllib.parse.quote(peer, safe="")
 
 
+class _PushStatus:
+    """Card #2126: roster-push classification (prints and rc unchanged)."""
+    PUSH_OK = "PUSH_OK"
+    PUSH_DISABLED = "PUSH_DISABLED"
+    PUSH_FAILED = "PUSH_FAILED"
+    DRY_RUN = "DRY_RUN"
+
+
 def _run_roster_push(args, usage_dir, *, dry_run) -> int:
+    """Card #1955 entry point: push, mapped to the historic exit code."""
+    status = _roster_push_status(args, usage_dir, dry_run=dry_run)
+    return {"PUSH_OK": 0, "PUSH_DISABLED": 0,
+            "PUSH_FAILED": 1, "DRY_RUN": 0}[status]
+
+
+def _roster_push_status(args, usage_dir, *, dry_run):
     """Card #1955: push each fresh pool's headline to its cells' roster rows.
 
     Exactly ONE PUT /roster/{peer} per peer across all pools (a peer in
@@ -288,15 +417,16 @@ def _run_roster_push(args, usage_dir, *, dry_run) -> int:
     only). The peer path segment is URL-quoted. Stale/missing/malformed
     pools get zero writes and one skip line; other pools still sync.
     Fail-open for a box with no push configured (no token or no gateway):
-    one skip line, exit 0, so the 4h file-sync cron never breaks. PUT
-    failures are loud (exit 1). --dry-run plans locally and performs ZERO
-    HTTP writes (no GET, no PUT — and no token needed).
+    one skip line, PUSH_DISABLED, so the 4h file-sync cron never breaks.
+    PUT failures are loud (PUSH_FAILED). --dry-run plans locally and
+    performs ZERO HTTP writes (no GET, no PUT — and no token needed).
+    Prints are byte-identical to the card #1955 behaviour.
     """
     try:
         pool_map = load_pool_map(usage_dir)
     except (OSError, ValueError) as exc:
         print(f"swarph usage sync: pool map unreadable: {exc}", file=sys.stderr)
-        return 1
+        return _PushStatus.PUSH_FAILED
     now = datetime.now(timezone.utc)
     writes, skips = usage_roster.plan_roster_writes(
         usage_dir=usage_dir, pool_map=pool_map, now=now)
@@ -310,7 +440,7 @@ def _run_roster_push(args, usage_dir, *, dry_run) -> int:
                   f"{json.dumps(item['body'], sort_keys=True)}")
         if not writes:
             print("swarph usage sync: dry-run: no writes planned.")
-        return 0
+        return _PushStatus.DRY_RUN
     try:
         self_name = _resolve_self_name(args.self_name)
         token = _resolve_token(self_name, args.token_file)
@@ -318,13 +448,13 @@ def _run_roster_push(args, usage_dir, *, dry_run) -> int:
         print(f"swarph usage sync: roster push skipped: {exc} (the push "
               f"writes as the quota-writer service identity).",
               file=sys.stderr)
-        return 0
+        return _PushStatus.PUSH_DISABLED
     gateway = (args.gateway or "").rstrip("/")
     if not gateway:
         print("swarph usage sync: roster push skipped: no gateway "
               "(set MESH_GATEWAY_URL or pass --gateway). The push writes "
               "as the quota-writer service identity.", file=sys.stderr)
-        return 0
+        return _PushStatus.PUSH_DISABLED
     failed = []
     for item in writes:
         try:
@@ -349,11 +479,54 @@ def _run_roster_push(args, usage_dir, *, dry_run) -> int:
     if failed:
         print("swarph usage sync: roster push failed for: "
               f"{', '.join(failed)}", file=sys.stderr)
-        return 1
+        return _PushStatus.PUSH_FAILED
     if writes:
         print(f"swarph usage sync: roster push: {len(writes)} write(s).")
     else:
         print("swarph usage sync: roster push: nothing fresh to push.")
+    return _PushStatus.PUSH_OK
+
+
+def _run_generation(args) -> int:
+    """Card #2126: strictly read-only view of the committed generation.
+
+    Opens the pointer (or the requested bundle), validates everything,
+    and derives rows as a pure function of the bundle. NEVER writes: no
+    opencode refresh, no snapshot save, no lock acquisition that creates
+    state. Any validation failure returns rc 2 with NOTHING partially
+    emitted.
+    """
+    usage_dir = _usage_dir(args.state_root)
+    if args.list and (args.seq is not None or args.generation_id is not None):
+        print("swarph usage generation: --list takes no --seq/--id",
+              file=sys.stderr)
+        return 2
+    try:
+        if args.list:
+            payload, has_invalid = _generation.list_generations(usage_dir)
+            print(json.dumps(payload, indent=2))
+            return 2 if has_invalid else 0
+        _pointer, bundle = _generation.load_committed(
+            usage_dir, seq=args.seq, generation_id=args.generation_id)
+        rows = _generation.derive_rows(bundle)
+    except _generation.GenerationError as exc:
+        print(f"swarph usage generation: {exc}", file=sys.stderr)
+        return 2
+    info = {"generation_id": bundle["generation_id"],
+            "seq": bundle["seq"],
+            "stream_id": bundle["stream_id"],
+            "started_at": bundle["started_at"],
+            "completed_at": bundle["completed_at"],
+            "digest": bundle["digest"],
+            "schema_version": bundle["schema_version"]}
+    if args.json:
+        print(json.dumps({"generation": info,
+                          "rows": rows_to_json(rows)["rows"]}, indent=2))
+    else:
+        print(f"swarph usage generation {bundle['generation_id']} "
+              f"seq {bundle['seq']} completed_at {bundle['completed_at']} "
+              f"digest {bundle['digest']}")
+        print(render_table(rows), end="")
     return 0
 
 
@@ -526,6 +699,8 @@ def run_usage(argv) -> int:
         return 0
     if args.action == "sync":
         return _run_sync(args)
+    if args.action == "generation":
+        return _run_generation(args)
     if args.action == "timeline":
         return _run_timeline(args)
     if args.action in ("read-xai", "report-run"):
