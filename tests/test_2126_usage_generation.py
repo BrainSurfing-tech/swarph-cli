@@ -1011,6 +1011,41 @@ def test_manifest_rollback_refuses_everywhere(tmp_path: Path):
         "gen-00000000000000000001.json"]
 
 
+def test_unreadable_committed_log_refuses_everywhere(tmp_path: Path):
+    # F3: an unreadable committed.log is corrupt state (rc 2 everywhere),
+    # never an empty history with rc 0.
+    state_root, home, usage_dir = _seeded_state(tmp_path)
+    log_path = usage_dir / "generations" / "committed.log"
+    log_path.unlink()
+    log_path.mkdir()
+    for argv in ((), ("--list",), ("--seq", "1")):
+        proc = _generation(state_root, home, *argv)
+        assert proc.returncode == 2, (argv, proc.stdout)
+        assert "Traceback" not in proc.stderr, proc.stderr
+    blocked = _sync(state_root, home, tmp_path / "nosessions")
+    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
+    assert not GEN_LINE.search(blocked.stdout), blocked.stdout
+
+    # Fresh state (no manifest at all): the same unreadable log must refuse
+    # BEFORE any sync effect — a mutant that reads it as [] sees "fresh
+    # state" and runs the refresh (here: would write opencode.json).
+    state2, home2 = tmp_path / "state2", tmp_path / "home2"
+    home2.mkdir()
+    usage2 = state2 / "usage"
+    (usage2 / "generations" / "committed.log").mkdir(parents=True)
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage2, read_at, resets)
+    timer = tmp_path / "timer2.json"
+    _write_timer(timer, read_at, resets)
+    blocked2 = _sync(state2, home2, tmp_path / "nosessions",
+                     opencode_file=timer)
+    assert blocked2.returncode == 2, (blocked2.stdout, blocked2.stderr)
+    assert "committed.log" in blocked2.stderr, blocked2.stderr
+    assert not (usage2 / "opencode.json").exists(), blocked2.stdout
+    assert not (usage2 / "generation.json").exists(), blocked2.stdout
+
+
 def _resign_state(state_root: Path, transform) -> None:
     """Apply transform(bundle) and re-sign bundle + manifest + log."""
     usage_dir = state_root / "usage"
@@ -1448,6 +1483,20 @@ def test_commit_fsync_order_is_pinned(tmp_path, monkeypatch):
         ("replace",),              # manifest rename
         ("fsync_dir", usage),      # final: INDETERMINATE if this fails
     ]
+
+
+def test_fsync_dir_really_fsyncs(tmp_path, monkeypatch):
+    # The order pin above records calls to the wrapper; this pins that the
+    # wrapper itself performs the syscall (gutting _fsync_dir's body —
+    # the remove-the-dir-fsyncs mutant in its other form — fails here).
+    import os as _os
+    from swarph_cli.usage import generation as gen
+    seen = []
+    real_fsync = _os.fsync
+    monkeypatch.setattr(_os, "fsync",
+                        lambda fd: (seen.append(fd), real_fsync(fd))[1])
+    gen._fsync_dir(tmp_path)
+    assert len(seen) == 1
 
 
 def test_bundle_fsync_failure_leaves_prior_generation(tmp_path, monkeypatch):
