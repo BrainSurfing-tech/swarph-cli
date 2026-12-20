@@ -142,8 +142,8 @@ def _build_parser() -> argparse.ArgumentParser:
                              "the opencode Go reader into opencode.json, then "
                              "pushes fresh pool headlines to the roster as the "
                              "quota-writer service identity, then commits one "
-                             "atomic usage generation (history manifest + "
-                             "hash-chained bundle + committed.log under the "
+                             "atomic usage generation (one SQLite "
+                             "generations.db transaction under the "
                              "usage dir; a final 'generation ...' line; "
                              "with --json the last line is the generation "
                              "object, or a null-generation object when "
@@ -374,6 +374,11 @@ def _run_sync(args) -> int:
     On platforms without flock/dir-fsync primitives, sync keeps LEGACY
     behaviour (refresh+push as before generations existed) and prints
     "generation: unsupported platform, not committed".
+
+    Exactly ONE generation outcome per run: after commit returns the
+    outcome is SUCCESS (one tuple line, rc 0); post-commit cleanup
+    failures are stderr warnings only. Before commit, any failure
+    prints the null tuple (with --json) ONCE.
     """
     from swarph_cli.usage import muse
     from swarph_cli.usage.codex import write_openai_json_strict
@@ -402,6 +407,7 @@ def _run_sync(args) -> int:
         if args.json:
             print(_null_generation_json("lock failed"))
         return 1
+    committed = None
     try:
         with lock:
             try:
@@ -472,6 +478,8 @@ def _run_sync(args) -> int:
                 if args.json:
                     print(_null_generation_json("refresh failed"))
                 return 1
+            for line in staged.warnings:
+                print(f"swarph usage sync: {line}", file=sys.stderr)
             status = _roster_push_status(args, usage_dir, dry_run=False,
                                          pool_map=pool_map, staged=staged)
             if status == _PushStatus.PUSH_FAILED:
@@ -479,8 +487,8 @@ def _run_sync(args) -> int:
                     print(_null_generation_json("roster push failed"))
                 return 1
             try:
-                entry = _generation.commit(usage_dir, pool_map, started_at,
-                                           staged)
+                committed = _generation.commit(usage_dir, pool_map,
+                                              started_at, staged)
             except _generation.ClockRegressionError as exc:
                 print(f"swarph usage sync: {exc}", file=sys.stderr)
                 if args.json:
@@ -491,31 +499,37 @@ def _run_sync(args) -> int:
                 if args.json:
                     print(_null_generation_json("generation state corrupt"))
                 return 2
-            except _generation.IndeterminateError as exc:
-                print(f"swarph usage sync: {exc}", file=sys.stderr)
-                return 3
             except _generation.GenerationError as exc:
                 print(f"swarph usage sync: {exc}", file=sys.stderr)
                 if args.json:
                     print(_null_generation_json("commit failed"))
                 return 1
-            roots = _sync_tuple(args, entry)
-            print(f"swarph usage sync: generation {entry['generation_id']} "
-                  f"seq {entry['seq']} completed_at {entry['completed_at']} "
-                  f"digest {entry['content_digest']} "
-                  f"state_root {roots['state_root']} "
-                  f"usage_dir {roots['usage_dir']}")
-            if args.json:
-                print(json.dumps(roots))
-            return 0
     except _generation.GenerationError as exc:
-        # Only the lock release can raise here (the body maps every
-        # GenerationError to an rc already): report cleanly, rc 1.
-        print(f"swarph usage sync: cannot unlock {usage_dir}: {exc}",
+        # Only the lock acquire or release can raise here (the body
+        # maps every GenerationError to an rc already). A release
+        # failure AFTER a successful commit is a stderr warning only:
+        # the outcome is still SUCCESS, exactly one tuple, rc 0.
+        if committed is None:
+            print(f"swarph usage sync: cannot lock {usage_dir}: {exc}",
+                  file=sys.stderr)
+            if args.json:
+                print(_null_generation_json("lock failed"))
+            return 1
+        print(f"swarph usage sync: warning: {exc} "
+              f"(generation {committed['generation_id']} is committed)",
               file=sys.stderr)
-        if args.json:
-            print(_null_generation_json("lock failed"))
-        return 1
+    # Single emit point: after COMMIT returns the outcome is SUCCESS —
+    # the tuple prints ONCE and rc is 0, whatever post-commit cleanup
+    # (checkpoint, fsync, lock release) reported above as warnings.
+    roots = _sync_tuple(args, committed)
+    print(f"swarph usage sync: generation {committed['generation_id']} "
+          f"seq {committed['seq']} completed_at {committed['completed_at']} "
+          f"digest {committed['content_digest']} "
+          f"state_root {roots['state_root']} "
+          f"usage_dir {roots['usage_dir']}")
+    if args.json:
+        print(json.dumps(roots))
+    return 0
 
 
 def _peer_path_segment(peer: str) -> str:
@@ -552,8 +566,10 @@ def _roster_push_status(args, usage_dir, *, dry_run, pool_map=None,
     flag/env AND no resolvable token): one skip line, PUSH_DISABLED, so
     the 4h file-sync cron never breaks. Configured-but-unavailable (a
     gateway set but the token unresolvable, a token present but no
-    gateway, a token file unreadable) is PUSH_FAILED — rc 1, no
-    generation — and changes sync rc 0->1 for half-configured boxes.
+    gateway, a token file unreadable, or an explicitly named
+    --token-file that cannot be read even with no gateway) is
+    PUSH_FAILED — rc 1, no generation — and changes sync rc 0->1 for
+    half-configured boxes.
     PUT failures are loud (PUSH_FAILED). --dry-run plans locally and
     performs ZERO HTTP writes (no GET, no PUT — and no token needed).
     Prints are byte-identical to the card #1955 behaviour, except the
@@ -617,12 +633,20 @@ def _roster_push_status(args, usage_dir, *, dry_run, pool_map=None,
             token = _resolve_token(self_name, args.token_file)
         except RuntimeError as exc:
             token_error = exc
-        if token_error is not None and not gateway:
+        explicit_token = bool(getattr(args, "token_file", None))
+        if token_error is not None and not gateway and not explicit_token:
             # Wholly unconfigured: historic fail-open for the 4h cron.
             print(f"swarph usage sync: roster push skipped: {token_error} "
                   f"(the push writes as the quota-writer service identity).",
                   file=sys.stderr)
             return _PushStatus.PUSH_DISABLED
+        if token_error is not None and not gateway:
+            # An explicitly named token file that cannot be read is
+            # configured-but-unavailable even with no gateway: PUSH_FAILED.
+            print("swarph usage sync: roster push failed: the named token "
+                  f"file cannot be read: {token_error} "
+                  f"(no generation committed).", file=sys.stderr)
+            return _PushStatus.PUSH_FAILED
         if token_error is not None:
             print("swarph usage sync: roster push failed: a gateway is "
                   f"configured but no token resolves: {token_error} "
@@ -669,11 +693,11 @@ def _roster_push_status(args, usage_dir, *, dry_run, pool_map=None,
 def _run_generation(args) -> int:
     """Card #2126: strictly read-only view of the committed generation.
 
-    Opens the pointer (or the requested bundle), validates everything,
-    and derives rows as a pure function of the bundle. NEVER writes: no
-    opencode refresh, no snapshot save, no lock acquisition that creates
-    state. Any validation failure returns rc 2 with NOTHING partially
-    emitted.
+    Opens the SQLite store ``mode=ro`` (never writes: no opencode
+    refresh, no snapshot save, no lock acquisition that creates
+    state), runs FULL history verification, and derives rows as a pure
+    function of the selected generation. Any validation failure
+    returns rc 2 with NOTHING partially emitted (whole-read --list).
     """
     usage_dir = _usage_dir(args.state_root)
     if args.list and (args.seq is not None or args.generation_id is not None):
@@ -686,9 +710,9 @@ def _run_generation(args) -> int:
         return 2
     try:
         if args.list:
-            payload, has_invalid = _generation.list_generations(usage_dir)
-            print(json.dumps(payload, indent=2))
-            return 2 if has_invalid else 0
+            print(json.dumps(_generation.list_generations(usage_dir),
+                             indent=2))
+            return 0
         _entry, bundle = _generation.load_committed(
             usage_dir, seq=args.seq, generation_id=args.generation_id)
         rows = _generation.derive_rows(bundle)
@@ -701,8 +725,11 @@ def _run_generation(args) -> int:
             "started_at": bundle["started_at"],
             "completed_at": bundle["completed_at"],
             "digest": bundle["content_digest"],
+            "content_digest": bundle["content_digest"],
+            "pool_map_digest": bundle["pool_map_digest"],
             "record_digest": bundle["record_digest"],
-            "schema_version": bundle["schema_version"]}
+            "schema_version": bundle["schema_version"],
+            "files": _generation.file_facts(bundle)}
     if args.json:
         print(json.dumps({"generation": info,
                           "rows": rows_to_json(rows)["rows"]}, indent=2))

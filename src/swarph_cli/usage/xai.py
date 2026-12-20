@@ -354,7 +354,9 @@ def spend_windows(usage_dir, document, cells=(), *, key_map=_READ_KEY_MAP_FROM_D
     ``xai-key-map.json`` from ``usage_dir`` (disk mode). Card #2126 staged
     (in-memory) callers pass ``(state, parsed)`` where state is "absent"
     (map file missing -> unattributed-everything baseline ``{}``),
-    "invalid" (unreadable or shape-violating -> None, unattributed), or
+    "invalid" (shape-violating or oversize -> None, unattributed),
+    "unreadable" (present but unreadable, e.g. mode-000 -> None,
+    unattributed, exactly like the disk mode that cannot read it), or
     "present" (``parsed`` shape-validated against ``cells`` here, so the
     same rules bind both modes).
     """
@@ -385,7 +387,7 @@ def spend_windows(usage_dir, document, cells=(), *, key_map=_READ_KEY_MAP_FROM_D
         state, parsed = key_map
         if state == "absent":
             mapping = {}
-        elif state == "invalid":
+        elif state in ("invalid", "unreadable"):
             mapping = None
         else:
             mapping = _validate_key_mapping(parsed, cells)

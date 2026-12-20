@@ -79,6 +79,23 @@ STATUS_STALE = "stale"
 STATUS_MISSING = "missing"
 
 
+def _finite_number(value):
+    """Finite float or None: absent/non-numeric/non-finite -> None.
+
+    Card #2126 finding 6: a huge int whose ``float()`` overflows, a
+    NaN/Infinity literal, or a non-numeric value never reaches a row —
+    the window is skipped (or the burn withheld), so view JSON never
+    carries Infinity and derivation never crashes.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def default_state_root() -> Path:
     """The codebase's state-root override (cf. wake_watchdog.py)."""
     raw = os.environ.get("SWARPH_STATE_ROOT")
@@ -279,10 +296,14 @@ def _windows_from_document(document: "dict | None", *,
         for name, entry in windows.items():
             if not isinstance(entry, dict):
                 continue
-            used = entry.get("used_percentage")
-            if isinstance(used, bool) or not isinstance(used, (int, float)):
+            raw_used = entry.get("used_percentage")
+            if (isinstance(raw_used, bool)
+                    or not isinstance(raw_used, (int, float))):
                 continue
-            rows.append((str(name), float(used),
+            used = _finite_number(raw_used)
+            if used is None:
+                continue
+            rows.append((str(name), used,
                          _resets_iso(entry.get("resets_at")),
                          read_iso,
                          document.get("provider"), document.get("source")))
@@ -290,11 +311,14 @@ def _windows_from_document(document: "dict | None", *,
         for name, entry in quota.items():
             if not isinstance(entry, dict):
                 continue
-            remaining = entry.get("remaining_fraction")
-            if (isinstance(remaining, bool)
-                    or not isinstance(remaining, (int, float))):
+            raw_remaining = entry.get("remaining_fraction")
+            if (isinstance(raw_remaining, bool)
+                    or not isinstance(raw_remaining, (int, float))):
                 continue
-            rows.append((str(name), 100.0 * (1.0 - float(remaining)),
+            remaining = _finite_number(raw_remaining)
+            if remaining is None:
+                continue
+            rows.append((str(name), 100.0 * (1.0 - remaining),
                          _resets_iso(entry.get("reset_time")),
                          read_iso,
                          document.get("provider"), document.get("source")))
@@ -314,11 +338,17 @@ def _pool_files(usage_dir: Path) -> list:
 
 def _producer_fields(pool: dict, default_stale_h: float) -> dict:
     producer = pool.get("producer")
+    try:
+        stale_h = float(pool.get("stale_after_hours", default_stale_h))
+    except (OverflowError, ValueError, TypeError):
+        stale_h = float(default_stale_h)
+    if not math.isfinite(stale_h):
+        stale_h = float(default_stale_h)
     return {
         "producer": producer,
         "producer_live": pool.get("producer_live", bool(producer)),
         "cadence": pool.get("cadence"),
-        "stale_after_hours": float(pool.get("stale_after_hours", default_stale_h)),
+        "stale_after_hours": stale_h,
     }
 
 
@@ -381,10 +411,18 @@ def collect_rows(*, usage_dir=None, pool_map, now: "datetime | None" = None,
             windows = document.get("windows")
             if not isinstance(windows, dict):
                 continue
-            parsed = [(name, fields.get("used_percentage"), fields.get("resets_at"),
-                       document.get("read_at"), "grok", "billing export")
-                      for name in ("weekly", "additional", "balance")
-                      if isinstance(fields := windows.get(name, {}), dict)]
+            parsed = []
+            for name in ("weekly", "additional", "balance"):
+                fields = windows.get(name, {})
+                if not isinstance(fields, dict):
+                    continue
+                raw_used = fields.get("used_percentage")
+                if (raw_used is not None
+                        and _finite_number(raw_used) is None):
+                    continue
+                parsed.append((name, raw_used, fields.get("resets_at"),
+                               document.get("read_at"), "grok",
+                               "billing export"))
         elif document.get("provider") == "xai-api":
             from swarph_cli.usage.xai import spend_windows
             if in_memory:
@@ -471,7 +509,9 @@ def collect_rows(*, usage_dir=None, pool_map, now: "datetime | None" = None,
                     elif (prev_read is not None and read_at is not None
                             and read_at > prev_read
                             and isinstance(prev_used, (int, float))
-                            and not isinstance(prev_used, bool)):
+                            and not isinstance(prev_used, bool)
+                            and isinstance(used, (int, float))
+                            and not isinstance(used, bool)):
                         delta_h = ((read_at - prev_read).total_seconds()
                                    / 3600.0)
                         if delta_h > 0:
@@ -497,8 +537,13 @@ def collect_rows(*, usage_dir=None, pool_map, now: "datetime | None" = None,
                                 # Usage only falls when the window reset.
                                 row["reset"] = True
                             else:
-                                row["burn_per_h"] = (
-                                    (used - float(prev_used)) / delta_h)
+                                try:
+                                    burn = ((float(used) - float(prev_used))
+                                            / delta_h)
+                                except (OverflowError, ValueError):
+                                    burn = None
+                                if burn is not None and math.isfinite(burn):
+                                    row["burn_per_h"] = burn
             seen[key] = row
     rows = [seen[k] for k in sorted(seen)]
     matched_pools = {pool for pool, _window in seen}
