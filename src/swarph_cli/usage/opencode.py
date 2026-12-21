@@ -48,6 +48,22 @@ def _iso_z(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _iso_precise(moment: datetime) -> str:
+    """UTC ISO Z: microseconds only when the source carries them.
+
+    Card #2126 finding C: whole-second timer bodies render
+    byte-identical to the old seconds format (old snapshot comparisons
+    must not churn); a fractional body keeps ``.ffffff`` so the
+    strictly-newer-read comparison distinguishes same-second updates.
+    """
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    moment = moment.astimezone(timezone.utc)
+    if moment.microsecond:
+        return moment.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def opencode_usage_path(explicit: "str | Path | None" = None) -> Path:
     """Where the timer file lives. Flag, then env, then the #6552 default.
 
@@ -109,7 +125,7 @@ def _resets_to_iso(value):
     parsed = parse_time(value)
     if parsed is None:
         return None
-    return _iso_z(parsed)
+    return _iso_precise(parsed)
 
 
 def windows_from_usage(usage: dict) -> dict:
@@ -144,7 +160,7 @@ def build_document(usage: dict, *, read_at: datetime) -> dict:
         "provider": PROVIDER,
         "source": SOURCE,
         "plan": "Go",
-        "read_at": _iso_z(read_at),
+        "read_at": _iso_precise(read_at),
         "windows": windows_from_usage(usage),
     }
 
@@ -162,17 +178,15 @@ def _body_read_at(document: dict):
     return parse_time(document.get("read_at"))
 
 
-def write_opencode_json(*, usage_file=None, usage_dir=None) -> "dict | None":
-    """Read the timer file and atomically write ``usage/opencode.json``.
+def _read_opencode_document(usage_file=None) -> "tuple | None":
+    """The opencode.json body for the timer file, or None (NO_EVIDENCE).
 
-    Returns {"path", "windows", "usage_file"} on a write, None when
-    nothing was written (missing file, unreadable JSON, no body
-    ``read_at``, or no window with a finite numeric percent). A missing file
-    is not an error: sync still refreshes openai.json. Never raises
-    on I/O. Never copies keys other than percent and resetsAt.
+    Returns ``(document, source_path)``. A missing file, unreadable JSON,
+    a missing body ``read_at``, or no window with a finite numeric
+    percent all mean NO_EVIDENCE (a missing timer file is not an error:
+    sync still refreshes openai.json). Never copies keys other than
+    percent and resetsAt. No usage-dir I/O.
     """
-    from swarph_cli.usage import default_usage_dir
-
     source_path = opencode_usage_path(usage_file)
     try:
         with open(source_path, encoding="utf-8") as handle:
@@ -188,24 +202,74 @@ def write_opencode_json(*, usage_file=None, usage_dir=None) -> "dict | None":
     drafted = build_document(usage, read_at=moment)
     if not drafted["windows"]:
         return None
-    target_dir = Path(usage_dir) if usage_dir is not None else default_usage_dir()
+    return drafted, source_path
+
+
+def _write_document_strict(target_dir: Path, document: dict) -> Path:
+    """Atomically write FILENAME into target_dir. Raises OSError.
+
+    Card #2126: the sync path classifies a target-side write failure as
+    IO_ERROR (sync rc 1, no generation), distinct from NO_EVIDENCE (None,
+    no write attempted). The public wrapper below keeps the historic
+    swallow-into-None for its other callers (notably the show refresh,
+    which already try/excepts broadly).
+    """
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / FILENAME
+    fd, tmp_name = tempfile.mkstemp(dir=str(target_dir),
+                                    prefix=FILENAME + ".", suffix=".tmp")
     try:
-        target_dir.mkdir(parents=True, exist_ok=True)
-        target = target_dir / FILENAME
-        fd, tmp_name = tempfile.mkstemp(dir=str(target_dir),
-                                        prefix=FILENAME + ".", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(drafted, handle, indent=2)
-                handle.write("\n")
-            os.replace(tmp_name, target)
-        except BaseException:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            # allow_nan=False: a non-finite slip refuses (ValueError,
+            # mapped to OSError below) instead of writing an
+            # Infinity/NaN token.
             try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
-    except OSError:
+                json.dump(document, handle, indent=2, allow_nan=False)
+            except ValueError as exc:
+                raise OSError(f"non-finite value in {FILENAME}: "
+                              f"{exc}") from exc
+            handle.write("\n")
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def write_opencode_json_strict(*, usage_file=None,
+                               usage_dir=None) -> "dict | None":
+    """Strict sync-path writer: None on NO_EVIDENCE, raises OSError on IO_ERROR.
+
+    Returns {"path", "windows", "usage_file"} on a write, None when
+    nothing was written (missing file, unreadable JSON, no body
+    ``read_at``, or no window with a finite numeric percent).
+    """
+    from swarph_cli.usage import default_usage_dir
+
+    read = _read_opencode_document(usage_file)
+    if read is None:
         return None
+    drafted, source_path = read
+    target_dir = Path(usage_dir) if usage_dir is not None else default_usage_dir()
+    target = _write_document_strict(target_dir, drafted)
     return {"path": str(target), "windows": drafted["windows"],
             "usage_file": str(source_path)}
+
+
+def write_opencode_json(*, usage_file=None, usage_dir=None) -> "dict | None":
+    """Read the timer file and atomically write ``usage/opencode.json``.
+
+    Returns {"path", "windows", "usage_file"} on a write, None when
+    nothing was written (missing file, unreadable JSON, no body
+    ``read_at``, or no window with a finite numeric percent). A missing file
+    is not an error: sync still refreshes openai.json. Never raises
+    on I/O. Never copies keys other than percent and resetsAt.
+    """
+    try:
+        return write_opencode_json_strict(usage_file=usage_file,
+                                          usage_dir=usage_dir)
+    except OSError:
+        return None

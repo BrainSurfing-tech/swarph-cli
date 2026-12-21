@@ -12,6 +12,8 @@ import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from swarph_cli.commands import usage as usage_cmd
 from swarph_cli.main import registered_verbs
 from swarph_cli.usage import (
@@ -26,6 +28,25 @@ from swarph_cli.usage import (
 from swarph_cli.usage import codex as codex_reader
 
 NOW = datetime(2026, 11, 23, 6, 0, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def _hide_host_muse_binary(tmp_path, monkeypatch):
+    """Mirror test_1984's hermetic PATH/HOME.
+
+    The scheduling host may have a real `muse` binary; card #2126 makes
+    a found-but-failing binary a failed acquisition (sync rc 1). These
+    tests assume the source is genuinely absent (skipped, rc 0), so hide
+    the host binary: an empty PATH dir plus a HOME with no user bin.
+    ``site.getuserbase()`` caches its answer process-wide on first call
+    (and prefers PYTHONUSERBASE over HOME), so scrubbing the environment
+    is not enough in-process: point the lookup itself at the tmp dir.
+    """
+    import site
+    monkeypatch.setenv("PATH", str(tmp_path / "no-bin"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PYTHONUSERBASE", str(tmp_path))
+    monkeypatch.setattr(site, "getuserbase", lambda: str(tmp_path))
 
 
 def _iso(moment: datetime) -> str:

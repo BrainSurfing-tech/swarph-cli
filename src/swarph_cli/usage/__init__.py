@@ -52,6 +52,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -63,6 +64,14 @@ except ImportError:  # pragma: no cover - floor is 3.10
 _PACKAGE = "swarph_cli.usage"
 _POOLS_FILENAME = "pools.json"
 _LOCAL_OVERRIDE = ".pools.local.json"
+#: Pool-file namespace vs input namespace (card #2126 A6): input-kind
+#: names live here and are DISJOINT from pool filenames. The pool-map
+#: validator (input AND stored-history read, same schema function)
+#: rejects pool file names that collide with this set, so a reserved
+#: name is the input, handled once — never a pool file.
+RESERVED_INPUT_NAMES = ("xai-key-map.json",)
+#: Pool filenames: visible, suffixed, no separators (card #2126 A6).
+_POOL_FILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.json")
 SNAPSHOT_NAME = ".usage-last-seen.json"
 
 #: User crontab. Every 4h stays inside the 6h STALE mark (age > 6h).
@@ -77,6 +86,23 @@ SYNC_TIMER_EXECSTART = (
 STATUS_OK = "ok"
 STATUS_STALE = "stale"
 STATUS_MISSING = "missing"
+
+
+def _finite_number(value):
+    """Finite float or None: absent/non-numeric/non-finite -> None.
+
+    Card #2126 finding 6: a huge int whose ``float()`` overflows, a
+    NaN/Infinity literal, or a non-numeric value never reaches a row —
+    the window is skipped (or the burn withheld), so view JSON never
+    carries Infinity and derivation never crashes.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def default_state_root() -> Path:
@@ -110,21 +136,56 @@ def _validate_stale_after_hours(stale, label: str) -> None:
     # NaN and ±inf pass the isinstance check (they are floats) but
     # `age_h > nan` is never true, so a days-old reading stayed status ok.
     # Non-positive thresholds are not a duration.
-    if not math.isfinite(stale):
-        raise ValueError(
-            f"{label}: stale_after_hours must be finite "
-            f"(not NaN or infinite)")
+    # Card #2126 v9 B1: positivity is checked BEFORE any float()
+    # conversion (int comparison is exact at any magnitude), so
+    # -(10**400) refuses exactly like -1 does. NaN compares False to
+    # `<= 0`, so it still reaches the finite check and refuses there.
+    # Card #2126 A6: a huge positive int (10**400) overflows float() —
+    # it is accepted here (never a traceback) and derivation degrades
+    # it to always-STALE (row non-ok).
     if stale <= 0:
         raise ValueError(
             f"{label}: stale_after_hours must be positive")
+    try:
+        finite = math.isfinite(float(stale))
+    except (OverflowError, ValueError, ArithmeticError):
+        return
+    if not finite:
+        raise ValueError(
+            f"{label}: stale_after_hours must be finite "
+            f"(not NaN or infinite)")
+
+
+def _dup_hook(pairs):
+    """Duplicate-key rejection for pool-map JSON (card #2126 finding B)."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _loads_pool_map(text: str) -> dict:
+    """Strict pool-map parse: duplicate keys rejected (finding B)."""
+    return json.loads(text, object_pairs_hook=_dup_hook)
 
 
 def _validate_pool_map(data, *, where: str) -> dict:
-    """Shape-check a pool map; ValueError names the bad entry, never KeyError."""
+    """Shape-check a pool map; ValueError names the bad entry, never KeyError.
+
+    Card #2126 A6: pool file names live in a namespace DISJOINT from
+    input-kind names — hidden dotfiles, names outside
+    ``^[A-Za-z0-9][A-Za-z0-9._-]*\\.json$``, names colliding with the
+    reserved input set, duplicate names across pools, and path
+    separators are all rejected here, for the input map AND the
+    stored-history read (same schema function).
+    """
     if not isinstance(data, dict) or not isinstance(data.get("pools"), list):
         raise ValueError(f"pool map {where} has no pools list")
     _validate_stale_after_hours(data.get("stale_after_hours", 6), f"pool map {where}")
     seen_names = set()
+    seen_files: dict = {}
     for index, entry in enumerate(data["pools"]):
         label = f"pool map {where} entry #{index}"
         if not isinstance(entry, dict):
@@ -152,24 +213,54 @@ def _validate_pool_map(data, *, where: str) -> dict:
                 raise ValueError(
                     f"{label} ({name}): {key!r} is not a list")
             if isinstance(entry.get(key), list):
+                seen_items = set()
                 for item in entry[key]:
                     if not isinstance(item, str):
                         raise ValueError(
                             f"{label} ({name}): {key!r} holds "
                             f"a non-string entry")
+                    if item in seen_items:
+                        raise ValueError(
+                            f"{label} ({name}): {key!r} holds "
+                            f"a duplicate entry {item!r}")
+                    seen_items.add(item)
+                    if key == "files":
+                        _validate_pool_filename(
+                            item, label, name, where, seen_files)
     return data
+
+
+def _validate_pool_filename(item: str, label: str, pool: str, where: str,
+                            seen_files: dict) -> None:
+    """One pool file name: visible, suffixed, unreserved, unshared."""
+    if ("/" in item or "\\" in item or item.startswith(".")
+            or not _POOL_FILE_RE.fullmatch(item)):
+        raise ValueError(
+            f"{label} ({pool}): pool map {where} file {item!r} is not "
+            f"a pool filename (must match "
+            f"{_POOL_FILE_RE.pattern!r}, never a dotfile)")
+    if item in RESERVED_INPUT_NAMES:
+        raise ValueError(
+            f"{label} ({pool}): pool map {where} file {item!r} is "
+            f"a reserved input name, not a pool file")
+    if item in seen_files:
+        raise ValueError(
+            f"{label} ({pool}): pool map {where} file {item!r} is "
+            f"already listed by pool {seen_files[item]!r}")
+    seen_files[item] = pool
 
 
 def load_pool_map(usage_dir: "str | Path | None" = None) -> dict:
     """The cell-to-pool map: packaged default, dotfile override replaces it."""
-    data = _validate_pool_map(json.loads(_packaged_pools_text()),
+    data = _validate_pool_map(_loads_pool_map(_packaged_pools_text()),
                               where="packaged")
     if usage_dir is not None:
         override = Path(usage_dir) / _LOCAL_OVERRIDE
         if override.is_file():
             with open(override, encoding="utf-8") as handle:
-                data = _validate_pool_map(json.load(handle),
-                                          where=str(override))
+                data = _validate_pool_map(
+                    json.load(handle, object_pairs_hook=_dup_hook),
+                    where=str(override))
     return data
 
 
@@ -198,6 +289,11 @@ def parse_time(value) -> "datetime | None":
 
 def _iso_z(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _iso_us(moment: datetime) -> str:
+    """UTC ISO with MICROSECONDS and a Z suffix (in-memory view precision)."""
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def pool_for_file(pool_map: dict, filename: str, provider) -> "dict | None":
@@ -242,12 +338,31 @@ def plan_from_document(document: dict) -> "str | None":
     return None
 
 
-def _windows_from_document(document: "dict | None") -> "tuple | None":
+def _windows_from_document(document: "dict | None", *,
+                           raw_strings: bool = False) -> "tuple | None":
     if document is None:
         return None
     read_at = parse_time(document.get("read_at"))
     if read_at is None:
         return None
+    if raw_strings:
+        # Card #2126 in-memory view: carry the source's own strings
+        # verbatim (microseconds preserved); non-string stamps (epoch
+        # numbers) normalise to microsecond ISO. Disk mode keeps the
+        # historic seconds-truncated _iso_z rendering byte-identically.
+        raw_read = document.get("read_at")
+        read_iso = raw_read if isinstance(raw_read, str) else _iso_us(read_at)
+    else:
+        read_iso = _iso_z(read_at)
+
+    def _resets_iso(raw_value):
+        parsed = parse_time(raw_value)
+        if raw_strings:
+            if isinstance(raw_value, str) and parsed is not None:
+                return raw_value
+            return _iso_us(parsed) if parsed is not None else None
+        return _iso_z(parsed) if parsed is not None else None
+
     windows = document.get("windows")
     quota = document.get("quota")
     rows: list[tuple] = []
@@ -255,26 +370,42 @@ def _windows_from_document(document: "dict | None") -> "tuple | None":
         for name, entry in windows.items():
             if not isinstance(entry, dict):
                 continue
-            used = entry.get("used_percentage")
-            if isinstance(used, bool) or not isinstance(used, (int, float)):
+            raw_used = entry.get("used_percentage")
+            if (isinstance(raw_used, bool)
+                    or not isinstance(raw_used, (int, float))):
                 continue
-            resets = parse_time(entry.get("resets_at"))
-            rows.append((str(name), float(used),
-                         _iso_z(resets) if resets else None,
-                         _iso_z(read_at),
+            used = _finite_number(raw_used)
+            # Card #2126 finding B: a percentage outside 0..100 is not a
+            # usable value — the window is skipped (never ok), exactly
+            # like a missing or non-finite one, in disk and staged mode.
+            if used is None or not 0.0 <= used <= 100.0:
+                continue
+            rows.append((str(name), used,
+                         _resets_iso(entry.get("resets_at")),
+                         read_iso,
                          document.get("provider"), document.get("source")))
     elif isinstance(quota, dict):
         for name, entry in quota.items():
             if not isinstance(entry, dict):
                 continue
-            remaining = entry.get("remaining_fraction")
-            if (isinstance(remaining, bool)
-                    or not isinstance(remaining, (int, float))):
+            raw_remaining = entry.get("remaining_fraction")
+            if (isinstance(raw_remaining, bool)
+                    or not isinstance(raw_remaining, (int, float))):
                 continue
-            resets = parse_time(entry.get("reset_time"))
-            rows.append((str(name), 100.0 * (1.0 - float(remaining)),
-                         _iso_z(resets) if resets else None,
-                         _iso_z(read_at),
+            remaining = _finite_number(raw_remaining)
+            # A fraction outside 0..1 is not a usable value; the derived
+            # used% must also be finite (1e308 derives -Infinity).
+            if remaining is None or not 0.0 <= remaining <= 1.0:
+                continue
+            try:
+                used = 100.0 * (1.0 - remaining)
+            except (OverflowError, ValueError):
+                continue
+            if not math.isfinite(used):
+                continue
+            rows.append((str(name), used,
+                         _resets_iso(entry.get("reset_time")),
+                         read_iso,
                          document.get("provider"), document.get("source")))
     else:
         return None
@@ -290,21 +421,87 @@ def _pool_files(usage_dir: Path) -> list:
     return [p for p in entries if p.name != "grok-billing.json" and not p.name.startswith(".") and p.is_file()]
 
 
+def _safe_stale_hours(raw) -> float:
+    """A floatable map-default staleness threshold.
+
+    Card #2126 A6: a huge int (``10**400``) whose ``float()`` overflows
+    degrades to always-STALE (never a traceback). Only the map-level
+    default flows through here; per-pool thresholds stay exact in the
+    row (see ``_producer_fields``).
+    """
+    try:
+        stale_h = float(raw)
+    except (OverflowError, ValueError, TypeError):
+        return float("-inf")
+    if isinstance(stale_h, float) and not math.isfinite(stale_h):
+        return float("-inf")
+    return stale_h
+
+
+def _threshold_exceeded(age_h: float, shown) -> bool:
+    """True when the reading outlives its threshold — or has none.
+
+    Card #2126 A6: an unrepresentable threshold (None, or a huge int
+    whose ``float()`` overflows) conservatively reads STALE, never a
+    traceback.
+    """
+    if shown is None:
+        return True
+    try:
+        return age_h > float(shown)
+    except (OverflowError, ValueError, TypeError, ArithmeticError):
+        return True
+
+
 def _producer_fields(pool: dict, default_stale_h: float) -> dict:
     producer = pool.get("producer")
+    raw = pool.get("stale_after_hours", default_stale_h)
+    # The row carries the EXACT configured threshold (a huge int is
+    # exact and JSON-safe); an unrepresentable one (NaN/inf, garbage)
+    # carries null and derives STALE via _threshold_exceeded.
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        shown = None
+    else:
+        try:
+            finite = math.isfinite(float(raw))
+        except (OverflowError, ValueError, ArithmeticError):
+            shown = raw if isinstance(raw, int) else None
+        else:
+            shown = raw if finite else None
+    stale_h = shown
     return {
         "producer": producer,
         "producer_live": pool.get("producer_live", bool(producer)),
         "cadence": pool.get("cadence"),
-        "stale_after_hours": float(pool.get("stale_after_hours", default_stale_h)),
+        "stale_after_hours": stale_h,
     }
 
 
-def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
-                 snapshot: "dict | None" = None) -> list:
-    """One row per pool+window in map order; missing pools keep a row."""
+def collect_rows(*, usage_dir=None, pool_map, now: "datetime | None" = None,
+                 snapshot: "dict | None" = None, documents=None,
+                 xai_key_map_info=None) -> list:
+    """One row per pool+window in map order; missing pools keep a row.
+
+    Two modes. Disk mode (``documents`` None, the historic default) reads
+    the usage dir exactly as before — byte-identical behaviour. Staged
+    in-memory mode (card #2126: ``documents`` maps filename to the parsed
+    dict, or None for absent/strict-invalid files) performs ZERO
+    filesystem reads: ``usage_dir`` may be None and is never touched, the
+    xAI attribution map comes from ``xai_key_map_info`` (a
+    ``(state, parsed)`` pair as spend_windows documents; None means the
+    map file was absent), and the generic pool branch carries the source's
+    own read_at/resets_at strings verbatim (microseconds preserved; the
+    grok and xAI branches already did). In-memory rows are otherwise
+    derived by the same code as disk rows.
+    """
+    in_memory = documents is not None
+    if in_memory and xai_key_map_info is None:
+        xai_key_map_info = ("absent", None)
     moment = now or datetime.now(timezone.utc)
-    default_stale_h = float(pool_map.get("stale_after_hours", 6))
+    # Card #2126 A6: an overflowing map default degrades to
+    # always-STALE (never an OverflowError traceback), matching show.
+    default_stale_h = _safe_stale_hours(
+        pool_map.get("stale_after_hours", 6))
     prev_map = (snapshot or {}).get("readings")
     if not isinstance(prev_map, dict):
         prev_map = {}
@@ -318,33 +515,59 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
             name not in newest_by_pool or previous_at > newest_by_pool[name][0]
         ):
             newest_by_pool[name] = previous_at, reading
+    if in_memory:
+        names = sorted(documents)
+    else:
+        names = [p.name for p in _pool_files(Path(usage_dir))]
     seen: dict = {}
-    for path in _pool_files(Path(usage_dir)):
-        document = read_document(path)
+    for name in names:
+        if in_memory:
+            document = documents[name]
+            path = None
+        else:
+            path = Path(usage_dir) / name
+            document = read_document(path)
         if document is None:
             continue
-        pool = pool_for_file(pool_map, path.name, document.get("provider"))
+        pool = pool_for_file(pool_map, name, document.get("provider"))
         if pool is None:
             continue
         producer = _producer_fields(pool, default_stale_h)
         metered = {}
-        grok = path.name == "grok.json" and document.get("provider") == "grok"
+        grok = name == "grok.json" and document.get("provider") == "grok"
         if grok:
             windows = document.get("windows")
             if not isinstance(windows, dict):
                 continue
-            parsed = [(name, fields.get("used_percentage"), fields.get("resets_at"),
-                       document.get("read_at"), "grok", "billing export")
-                      for name in ("weekly", "additional", "balance")
-                      if isinstance(fields := windows.get(name, {}), dict)]
+            parsed = []
+            for name in ("weekly", "additional", "balance"):
+                fields = windows.get(name, {})
+                if not isinstance(fields, dict):
+                    continue
+                raw_used = fields.get("used_percentage")
+                # Finding B: a non-finite or out-of-range percent keeps
+                # the window out, exactly like the generic branch.
+                if raw_used is not None:
+                    checked = _finite_number(raw_used)
+                    if checked is None or not 0.0 <= checked <= 100.0:
+                        continue
+                parsed.append((name, raw_used, fields.get("resets_at"),
+                               document.get("read_at"), "grok",
+                               "billing export"))
         elif document.get("provider") == "xai-api":
             from swarph_cli.usage.xai import spend_windows
-            metered = spend_windows(Path(usage_dir), document, pool.get("cells") or [])
+            if in_memory:
+                metered = spend_windows(None, document,
+                                        pool.get("cells") or [],
+                                        key_map=xai_key_map_info)
+            else:
+                metered = spend_windows(Path(usage_dir), document,
+                                        pool.get("cells") or [])
             parsed = [(window, None, document["windows"][window].get("resets_at"),
                        document["read_at"], document["provider"], document.get("source"))
                       for window in metered]
         else:
-            parsed = _windows_from_document(document)
+            parsed = _windows_from_document(document, raw_strings=in_memory)
         if not parsed:
             continue
         plan = plan_from_document(document)
@@ -363,7 +586,9 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
             age_h = (moment - read_at).total_seconds() / 3600.0 if read_at else None
             # A reading stamped in the future (negative age) is skew, not
             # current data: never fresh, whatever the cadence says.
-            stale = age_h is None or age_h < 0 or age_h > producer["stale_after_hours"]
+            stale = (age_h is None or age_h < 0
+                     or _threshold_exceeded(age_h,
+                                            producer["stale_after_hours"]))
             resets_in_h = ((resets_at - moment).total_seconds() / 3600.0
                            if resets_at else None)
             row = {
@@ -417,7 +642,9 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
                     elif (prev_read is not None and read_at is not None
                             and read_at > prev_read
                             and isinstance(prev_used, (int, float))
-                            and not isinstance(prev_used, bool)):
+                            and not isinstance(prev_used, bool)
+                            and isinstance(used, (int, float))
+                            and not isinstance(used, bool)):
                         delta_h = ((read_at - prev_read).total_seconds()
                                    / 3600.0)
                         if delta_h > 0:
@@ -443,8 +670,13 @@ def collect_rows(*, usage_dir, pool_map, now: "datetime | None" = None,
                                 # Usage only falls when the window reset.
                                 row["reset"] = True
                             else:
-                                row["burn_per_h"] = (
-                                    (used - float(prev_used)) / delta_h)
+                                try:
+                                    burn = ((float(used) - float(prev_used))
+                                            / delta_h)
+                                except (OverflowError, ValueError):
+                                    burn = None
+                                if burn is not None and math.isfinite(burn):
+                                    row["burn_per_h"] = burn
             seen[key] = row
     rows = [seen[k] for k in sorted(seen)]
     matched_pools = {pool for pool, _window in seen}
@@ -660,8 +892,40 @@ def render_table(rows: list) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _assert_json_safe(rows: list) -> None:
+    """Refuse a non-finite derived value before any JSON emission.
+
+    Card #2126 finding B: derivation must never produce NaN/Infinity;
+    if one slips through, the emission refuses (ValueError, mapped to
+    rc 2 on the generation path) instead of writing an Infinity/NaN
+    token or tracing back out of ``json.dumps``.
+    """
+    def _bad(value) -> bool:
+        return (isinstance(value, float) and not math.isfinite(value))
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for key, value in row.items():
+            if _bad(value):
+                raise ValueError(
+                    f"usage row {row.get('pool')!r} window "
+                    f"{row.get('window')!r} field {key!r} is "
+                    f"non-finite; refusing JSON emission")
+            if isinstance(value, list):
+                for item in value:
+                    if isinstance(item, dict) and any(
+                            _bad(item_value)
+                            for item_value in item.values()):
+                        raise ValueError(
+                            f"usage row {row.get('pool')!r} window "
+                            f"{row.get('window')!r} field {key!r} holds "
+                            f"a non-finite value; refusing JSON emission")
+
+
 def rows_to_json(rows: list) -> dict:
     """The same rows as JSON: rounded floats, no formatting loss of meaning."""
+    _assert_json_safe(rows)
     out = []
     for row in rows:
         out.append({

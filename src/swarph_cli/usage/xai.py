@@ -85,7 +85,15 @@ def _billing_request(team_id, route, key, payload=None):
 
 
 def _money(value):
-    if type(value) not in (int, Decimal, float) or not math.isfinite(float(value)) or value < 0:
+    # Card #2126 A6: a huge int (10**400) overflowing float() is an
+    # invalid amount (ValueError), never an unhandled OverflowError.
+    if type(value) not in (int, Decimal, float):
+        raise ValueError("invalid USD amount")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError, ArithmeticError):
+        raise ValueError("invalid USD amount") from None
+    if not math.isfinite(number) or value < 0:
         raise ValueError("invalid USD amount")
     return Decimal(str(value)) if isinstance(value, float) else Decimal(value)
 
@@ -256,28 +264,80 @@ def report_run(usage_dir, provider, cell, model, input_tokens, output_tokens, co
         raise XaiError("cannot append the private xAI run ledger") from None
 
 
-def _key_map(path, cells):
-    """Operator-owned data, not a source of credentials or arbitrary display text."""
+def _dup_key_map_hook(pairs):
+    """Duplicate-key rejection for the key map (card #2126 A7)."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _validate_key_mapping(mapping, cells):
+    """Shape rules for the key->cell attribution map; None when invalid.
+
+    Shared by the disk reader below and the card #2126 staged (in-memory)
+    path: an invalid map means unattributed spend, never an error.
+    """
+    if not isinstance(mapping, dict):
+        return None
+    result = {}
+    for key_id, cell in mapping.items():
+        if (not _TEAM.fullmatch(key_id) or not isinstance(cell, str)
+                or cell not in cells or scrub_text(cell) != cell
+                or key_id.lower() in result):
+            return None
+        result[key_id.lower()] = cell
+    return result
+
+
+def read_key_map(path, cells):
+    """Bounded private key-map read shared by show and staging.
+
+    Card #2126 finding A: the disk/show path (via ``_key_map`` below)
+    and the sync staging path (``generation.stage_inputs``) MUST call
+    this one function, so oversize and wrong-mode (e.g. 0644)
+    key maps classify EXACTLY as show does — attribution unavailable,
+    never absent. Returns ``(state, raw, parsed)`` where state is one
+    of ``"absent"`` (no file: unattributed-everything baseline),
+    ``"present"`` (raw bytes + validated mapping), ``"invalid"``
+    (oversize, unparseable, or shape-violating: attribution
+    unavailable), or ``"unreadable"`` (present but not privately
+    readable, e.g. mode 000: attribution unavailable, never absent).
+    """
     try:
         with os.fdopen(_private_fd(path, os.O_RDONLY), "rb") as handle:
             raw = handle.read(_MAX_BODY + 1)
-        if len(raw) > _MAX_BODY:
-            return None
-        mapping = json.loads(raw)
-        if not isinstance(mapping, dict):
-            return None
-        result = {}
-        for key_id, cell in mapping.items():
-            if (not _TEAM.fullmatch(key_id) or not isinstance(cell, str)
-                    or cell not in cells or scrub_text(cell) != cell
-                    or key_id.lower() in result):
-                return None
-            result[key_id.lower()] = cell
-        return result
     except FileNotFoundError:
+        return ("absent", None, None)
+    except (OSError, XaiError):
+        return ("unreadable", None, None)
+    if len(raw) > _MAX_BODY:
+        # Oversize: no bytes are returned (the verdict alone drives
+        # the unattributed rows; binding megabytes is not evidence).
+        return ("invalid", None, None)
+    try:
+        # Card #2126 A7: duplicate keys are rejected BEFORE
+        # canonicalizing — a duplicate-UUID map is invalid state, never
+        # last-wins present-with-attribution. (The mapping-shape check
+        # below still guards case-variant dupes the parser cannot see.)
+        parsed = json.loads(raw, object_pairs_hook=_dup_key_map_hook)
+    except (ValueError, TypeError, RecursionError):
+        return ("invalid", raw, None)
+    if _validate_key_mapping(parsed, cells) is None:
+        return ("invalid", raw, None)
+    return ("present", raw, parsed)
+
+
+def _key_map(path, cells):
+    """Operator-owned data, not a source of credentials or arbitrary display text."""
+    state, _raw, parsed = read_key_map(path, cells)
+    if state == "absent":
         return {}
-    except (OSError, ValueError, TypeError, RecursionError):
-        return None
+    if state == "present":
+        return parsed
+    return None
 
 
 def _key_rows(document):
@@ -331,11 +391,25 @@ def _charged(document, remaining):
         return Decimal(0)
 
 
-def spend_windows(usage_dir, document, cells=()):
+#: Sentinel for spend_windows: read the key map from disk (historic path).
+_READ_KEY_MAP_FROM_DISK = object()
+
+
+def spend_windows(usage_dir, document, cells=(), *, key_map=_READ_KEY_MAP_FROM_DISK):
     """Usage value from the billing sum, minus keys mapped to cells.
 
     Charged is the balance change between the last two reads, and a top-up hides it.
     The all-zero key is subscription or CLI usage, not an unattributed caller.
+
+    ``key_map`` selects the attribution-map source: the default reads
+    ``xai-key-map.json`` from ``usage_dir`` (disk mode). Card #2126 staged
+    (in-memory) callers pass ``(state, parsed)`` where state is "absent"
+    (map file missing -> unattributed-everything baseline ``{}``),
+    "invalid" (shape-violating or oversize -> None, unattributed),
+    "unreadable" (present but unreadable, e.g. mode-000 -> None,
+    unattributed, exactly like the disk mode that cannot read it), or
+    "present" (``parsed`` shape-validated against ``cells`` here, so the
+    same rules bind both modes).
     """
     cutoff = parse_time(document.get("read_at"))
     if cutoff is None:
@@ -356,7 +430,18 @@ def spend_windows(usage_dir, document, cells=()):
         sum(v[index] for v in by_key.values()) > cost for index, cost in enumerate(truth)
     ):
         by_key = None
-    mapping = _key_map(usage_dir / _KEY_MAP, cells) if by_key is not None else None
+    if by_key is None:
+        mapping = None
+    elif key_map is _READ_KEY_MAP_FROM_DISK:
+        mapping = _key_map(usage_dir / _KEY_MAP, cells)
+    else:
+        state, parsed = key_map
+        if state == "absent":
+            mapping = {}
+        elif state in ("invalid", "unreadable"):
+            mapping = None
+        else:
+            mapping = _validate_key_mapping(parsed, cells)
     rows = {}
     for index, (window, cost) in enumerate(zip(("day", "month"), truth)):
         attributed = (None if by_key is None or mapping is None else

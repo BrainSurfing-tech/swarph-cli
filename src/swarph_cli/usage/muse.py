@@ -107,3 +107,28 @@ def refresh(directory):
     except OSError:
         return "Muse snapshot write failed"
     return "wrote muse.json"
+
+
+#: refresh() outcomes the sync path treats as a successful acquisition.
+#: Everything else (timeout, command failure, unparseable allowance,
+#: missing fields, snapshot write failures, corrupt-prior leftovers)
+#: is a failed acquisition: sync returns rc 1 and commits no generation.
+#: Case enumeration from the code above:
+#: - "wrote muse.json": fresh reading acquired.
+#: - "Muse skipped (binary not found)": genuinely absent source (Muse not
+#:   configured); missing evidence, still a success.
+#: - "Muse idle: <reason>": the CLI ran and reported an idle subscription
+#:   (no current allowance). With no prior reading there is nothing to
+#:   keep; the bundle records muse.json absent — missing evidence, still
+#:   a success. The two suffixed variants below are failures, not idle:
+#:   "; unusable prior snapshot left untouched" (the prior file is corrupt
+#:   and the idle note could not be attached) and "; snapshot write failed"
+#:   (the annotation write itself failed).
+def refresh_failed(result: str) -> bool:
+    """Sync-path classification of a refresh() outcome string."""
+    if result in ("wrote muse.json", "Muse skipped (binary not found)"):
+        return False
+    if result.startswith("Muse idle:"):
+        return result.endswith(("unusable prior snapshot left untouched",
+                                "snapshot write failed"))
+    return True
