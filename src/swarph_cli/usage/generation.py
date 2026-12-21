@@ -101,6 +101,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import sys
 import urllib.parse
@@ -206,6 +207,183 @@ _SCHEMA_TABLE_STMTS = (
 )""",
 )
 _SCHEMA_DDL = ";\n".join(_SCHEMA_TABLE_STMTS) + ";\n"
+
+#: The without-AUTOINCREMENT twin of the generations DDL: the
+#: supported EMPTY-REBUILD foreign shapes are our own column sets
+#: minus AUTOINCREMENT (documented string transform of the shipped
+#: constant).
+_REFERENCE_GENERATIONS_NO_AI = _SCHEMA_TABLE_STMTS[1].replace(
+    " AUTOINCREMENT", "")
+
+#: The generation_files twin: the historical handled EMPTY-REBUILD
+#: fixtures spell this table without the kind/state CHECK clauses
+#: (never shipped that way — only constructible by hand — but the
+#: gate has always normalized that spelling on the proven-empty
+#: path, and the writer recreates our DDL before any INSERT, so both
+#: spellings stay handled there and only there).
+_REFERENCE_GENERATION_FILES_NO_CHECK = """CREATE TABLE IF NOT EXISTS generation_files(
+  seq INTEGER NOT NULL REFERENCES generations(seq),
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  state TEXT NOT NULL,
+  sha256 TEXT,
+  length INTEGER,
+  content BLOB,
+  invalid_reason TEXT,
+  PRIMARY KEY(seq, kind, name)
+)"""
+
+#: Closed reference-shape set (card #2126 v14/v15): the finite explicit
+#: tuple of supported schemas. "current" is the full shipped schema
+#: (the only shape an established store may carry); the two
+#: "empty-rebuild" shapes are the same column sets without
+#: AUTOINCREMENT on generations — with and without the files-table
+#: CHECKs — the only foreign shapes the writer may normalize, and
+#: only proven-empty; PARTIAL shapes (crash-interrupted bootstraps)
+#: are not listed here — any subset of kept tables each matching
+#: "current" is admitted as an unborn part (see _admit_store_shape).
+_REFERENCE_SHAPES = (
+    ("current", (_SCHEMA_TABLE_STMTS[0], _SCHEMA_TABLE_STMTS[1],
+                 _SCHEMA_TABLE_STMTS[2])),
+    ("empty-rebuild", (_SCHEMA_TABLE_STMTS[0],
+                       _REFERENCE_GENERATIONS_NO_AI,
+                       _REFERENCE_GENERATION_FILES_NO_CHECK)),
+    ("empty-rebuild-strict", (_SCHEMA_TABLE_STMTS[0],
+                              _REFERENCE_GENERATIONS_NO_AI,
+                              _SCHEMA_TABLE_STMTS[2])),
+)
+
+#: Kept tables in canonical order (reference fingerprints key on these).
+_KEPT_TABLES = ("meta", "generations", "generation_files")
+
+_WS_RE = re.compile(r"\s+")
+_IF_NOT_EXISTS_RE = re.compile(r"\bIF\s+NOT\s+EXISTS\b",
+                               re.IGNORECASE)
+_PUNCT_WS_RE = re.compile(r"\s*([(),])\s*")
+
+
+def _normalize_ddl(text: str) -> str:
+    """Canonical DDL text: one spelling for insignificant differences.
+
+    The same table is spelled with and without the idempotence-only
+    ``IF NOT EXISTS`` guard and with different line breaks and gaps
+    around parentheses and commas (the writer's multi-line constants
+    versus single-line hand-built bootstrap shapes); all three are
+    semantically null, so the guard is removed, whitespace runs are
+    collapsed, and gaps around ``(``, ``)`` and ``,`` are dropped.
+    Case is otherwise significant: our constants are the source of
+    truth, and every CHECK body and literal survives verbatim apart
+    from those gaps (an IN-list spelled with or without inner gaps
+    is the same constraint).
+    """
+    no_guard = _IF_NOT_EXISTS_RE.sub(" ", text)
+    collapsed = _WS_RE.sub(" ", no_guard).strip()
+    return _PUNCT_WS_RE.sub(r"\1", collapsed)
+
+
+def _affinity(declared_type: str) -> str:
+    """The SQLite column affinity for a declared type name.
+
+    Pure function of the declared type (same rules SQLite applies),
+    so comparing declared types already pins affinities — this is
+    stored explicitly in the fingerprint to name the dimension.
+    """
+    text = (declared_type or "").upper()
+    if "INT" in text:
+        return "INTEGER"
+    if "CHAR" in text or "CLOB" in text or "TEXT" in text:
+        return "TEXT"
+    if "BLOB" in text or not text.strip():
+        return "BLOB"
+    if "REAL" in text or "FLOA" in text or "DOUB" in text:
+        return "REAL"
+    return "NUMERIC"
+
+
+def _fingerprint_table(conn, table: str) -> dict:
+    """The closed-set schema fingerprint of one kept table.
+
+    Covers the PRAGMA table_xinfo rows (name, declared type,
+    affinity, NOT NULL, default, PK order, hidden flag — hidden != 0
+    marks generated columns), the normalized sqlite_master CREATE
+    text (the only place CHECK clauses live), every index on the
+    table (name, normalized sql or None for sqlite-internal
+    autoindexes, uniqueness, origin, indexed columns), and every
+    trigger on the table (name, normalized sql). sqlite_sequence is
+    never fingerprinted (its content mark is checked separately).
+    """
+    if table not in _KEPT_TABLES:
+        raise ValueError(f"unexpected admission table {table!r}")
+    try:
+        xinfo = conn.execute(
+            f"PRAGMA table_xinfo({table})").fetchall()
+    except sqlite3.DatabaseError:
+        raise
+    columns = tuple(
+        (row[1], row[2], _affinity(row[2]), row[3], row[4], row[5],
+         row[6])
+        for row in xinfo
+    )
+    try:
+        sql_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table'"
+            " AND name=?", (table,)).fetchone()
+    except sqlite3.DatabaseError:
+        raise
+    sql = (_normalize_ddl(sql_row[0])
+           if sql_row and sql_row[0] else None)
+    index_rows = conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='index'"
+        " AND tbl_name=? ORDER BY name", (table,)).fetchall()
+    indexes = []
+    for index_name, index_sql in index_rows:
+        quoted = '"' + index_name.replace('"', '""') + '"'
+        detail = conn.execute(
+            f"PRAGMA index_list({table})").fetchall()
+        unique = origin = None
+        for (_seq, name, is_unique, idx_origin, _partial) in detail:
+            if name == index_name:
+                unique, origin = is_unique, idx_origin
+                break
+        info = conn.execute(
+            f"PRAGMA index_info({quoted})").fetchall()
+        indexed = tuple(
+            sorted(entry[2] for entry in info if entry[2] is not None))
+        indexes.append((index_name,
+                        _normalize_ddl(index_sql)
+                        if index_sql else None,
+                        unique, origin, indexed))
+    trigger_rows = conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='trigger'"
+        " AND tbl_name=? ORDER BY name", (table,)).fetchall()
+    triggers = tuple(sorted(
+        (name, _normalize_ddl(sql_text) if sql_text else None)
+        for name, sql_text in trigger_rows))
+    return {"columns": columns, "sql": sql,
+            "indexes": tuple(indexes), "triggers": triggers}
+
+
+def _build_reference_fingerprint(stmts) -> dict:
+    """Fingerprint the shipped DDL by building it in an empty memory DB.
+
+    The same sqlite3 library parses both sides, so stored-text and
+    autoindex conventions cannot drift between reference and disk.
+    """
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.executescript(";\n".join(stmts) + ";\n")
+        return {table: _fingerprint_table(conn, table)
+                for table in _KEPT_TABLES}
+    finally:
+        conn.close()
+
+
+#: Reference fingerprints, one per supported shape (built once: the
+#: shipped DDL rendered into memory, never a pattern family).
+_REFERENCE_FINGERPRINTS = {
+    name: _build_reference_fingerprint(stmts)
+    for name, stmts in _REFERENCE_SHAPES
+}
 
 
 class GenerationError(Exception):
@@ -1124,24 +1302,6 @@ def _is_unborn(meta: dict, gen_rows: list, mark: list) -> bool:
     return True
 
 
-def _generations_ddl(conn) -> "str | None":
-    """The stored CREATE TABLE for generations (None when absent)."""
-    try:
-        row = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type='table'"
-            " AND name='generations'").fetchone()
-    except sqlite3.DatabaseError:
-        raise
-    return row[0] if row else None
-
-
-#: Sentinel marking a hidden/generated column in an admission column
-#: read (card #2126 v13: PRAGMA table_info HIDES generated columns, so
-#: admission reads table_xinfo and any hidden != 0 row is a foreign
-#: shape). It is a non-string so it can never equal a real column name.
-_HIDDEN_COLUMN_SENTINEL: object = object()
-
-
 def _table_columns_xinfo(conn, table: str) -> "list | None":
     """Full PRAGMA table_xinfo rows for one admission table.
 
@@ -1152,7 +1312,7 @@ def _table_columns_xinfo(conn, table: str) -> "list | None":
     which hides generated columns) for meta, generations, and
     generation_files. ``table`` is one of those three constants.
     """
-    if table not in ("meta", "generations", "generation_files"):
+    if table not in _KEPT_TABLES:
         raise ValueError(f"unexpected admission table {table!r}")
     try:
         rows = conn.execute(f"PRAGMA table_xinfo({table})").fetchall()
@@ -1163,128 +1323,105 @@ def _table_columns_xinfo(conn, table: str) -> "list | None":
     return list(rows)
 
 
-def _generations_columns(conn) -> "set | None":
-    """The stored generations column set (None when the table is absent).
+def _accepted_fingerprints(table: str) -> list:
+    """Every fingerprint one kept table may carry on an admitting path.
 
-    Read via table_xinfo: any hidden/generated column (hidden != 0)
-    marks the shape foreign so the exact-set comparison refuses.
+    meta admits only the current reference; generations admits the
+    current reference or the no-AUTOINCREMENT twin; generation_files
+    admits the current reference or the historical no-CHECK twin
+    spelling. Anything else on that table refuses.
     """
-    rows = _table_columns_xinfo(conn, "generations")
-    if rows is None:
-        return None
-    names = {row[1] for row in rows}
-    if any(row[6] != 0 for row in rows):
-        return names | {_HIDDEN_COLUMN_SENTINEL}
-    return names
+    current = _REFERENCE_FINGERPRINTS["current"][table]
+    if table == "generations":
+        return [current,
+                _REFERENCE_FINGERPRINTS["empty-rebuild"]["generations"]]
+    if table == "generation_files":
+        return [current,
+                _REFERENCE_FINGERPRINTS["empty-rebuild"][
+                    "generation_files"]]
+    return [current]
 
 
-def _generation_files_columns(conn) -> "set | None":
-    """The stored generation_files column set (None when absent).
+def _schema_refusal_detail(meta: dict, fingerprints: dict) -> str:
+    """The gate refusal for a schema outside the reference set.
 
-    Read via table_xinfo: any hidden/generated column (hidden != 0)
-    marks the shape foreign so the exact-set comparison refuses.
+    Names the first kept table whose fingerprint (columns with
+    declared types/affinities/constraints, normalized CREATE text,
+    indexes, triggers) matches no accepted reference — including
+    unexpected indexes or triggers — before falling back to an
+    unsupported schema_version, so a retyped or CHECK-constrained
+    table names its table (a retype can convert the stored version
+    value itself, which must not mask the shape cause) and every
+    closed-set refusal lands with zero effects instead of failing
+    later at INSERT.
     """
-    rows = _table_columns_xinfo(conn, "generation_files")
-    if rows is None:
-        return None
-    names = {row[1] for row in rows}
-    if any(row[6] != 0 for row in rows):
-        return names | {_HIDDEN_COLUMN_SENTINEL}
-    return names
-
-
-def _meta_columns(conn) -> "list | None":
-    """The stored meta column names in order (None when absent).
-
-    Read via table_xinfo: any hidden/generated column (hidden != 0)
-    marks the shape foreign so the exact-order comparison refuses.
-    """
-    rows = _table_columns_xinfo(conn, "meta")
-    if rows is None:
-        return None
-    names = [row[1] for row in rows]
-    if any(row[6] != 0 for row in rows):
-        return names + [_HIDDEN_COLUMN_SENTINEL]
-    return names
-
-
-def _rebuild_shape_admits(meta: dict, columns: "set | None",
-                          files_columns: "set | None",
-                          meta_columns: "list | None") -> bool:
-    """Whether a proven-empty foreign shape may enter the rebuild path.
-
-    The gate's rebuild exemption accepts iff the writer's
-    normalization would produce exactly our DDL from that shape with
-    zero rows: the handled set is exactly one foreign shape — our own
-    column sets without AUTOINCREMENT on the generations table, our
-    exact meta columns in order — with bootstrap-only meta
-    (schema_version ABSENT or exactly the supported version). A
-    retired per-row stream column on either table, any extra meta
-    column (NOT NULL or nullable), or any other schema_version, is
-    NOT normalized: it refuses at the gate.
-    """
-    if ("schema_version" in meta
-            and meta["schema_version"] != str(SCHEMA_VERSION)):
-        return False
-    if columns != GENERATION_COLUMNS:
-        return False
-    if (files_columns is not None
-            and files_columns != GENERATION_FILE_COLUMNS):
-        return False
-    if (meta_columns is not None
-            and list(meta_columns) != list(META_COLUMNS)):
-        return False
-    return True
-
-
-def _foreign_shape_refusal(meta: dict, columns: "set | None",
-                           files_columns: "set | None",
-                           meta_columns: "list | None") -> str:
-    """The gate refusal for a foreign DDL that may not rebuild.
-
-    Names the first concrete cause: an unsupported schema_version
-    before the table shape, so a bad version refuses with zero
-    effects instead of entering the exemption.
-    """
+    current = _REFERENCE_FINGERPRINTS["current"]
+    for table in _KEPT_TABLES:
+        if table not in fingerprints:
+            continue
+        if any(fingerprints[table] == candidate
+               for candidate in _accepted_fingerprints(table)):
+            continue
+        disk = fingerprints[table]
+        ref = current[table]
+        if disk["columns"] != ref["columns"]:
+            cause = "columns"
+        elif disk["sql"] != ref["sql"]:
+            cause = "definition"
+        elif disk["indexes"] != ref["indexes"]:
+            cause = "indexes"
+        elif disk["triggers"] != ref["triggers"]:
+            cause = "triggers"
+        else:  # pragma: no cover - equality already ruled out
+            cause = "shape"
+        extra = ""
+        if disk["triggers"] != ref["triggers"]:
+            names = sorted(name for name, _sql in disk["triggers"]
+                           if name not in {n for n, _s in ref["triggers"]})
+            if names:
+                extra = f": unexpected trigger(s) {names}"
+        elif disk["indexes"] != ref["indexes"]:
+            names = sorted(name for name, *_rest in disk["indexes"]
+                           if name not in {n for n, *_r in ref["indexes"]})
+            if names:
+                extra = f": unexpected index(es) {names}"
+        return (f"unsupported store DDL ({table} has an "
+                f"unsupported shape: {cause}{extra})")
     if ("schema_version" in meta
             and meta["schema_version"] != str(SCHEMA_VERSION)):
         return ("unsupported store schema_version "
                 f"{meta['schema_version']!r}")
-    if columns is not None and columns != GENERATION_COLUMNS:
-        return ("unsupported store DDL (generations has an "
-                "unsupported shape)")
-    if (files_columns is not None
-            and files_columns != GENERATION_FILE_COLUMNS):
-        return ("unsupported store DDL (generation_files has an "
-                "unsupported shape)")
-    if (meta_columns is not None
-            and list(meta_columns) != list(META_COLUMNS)):
-        return ("unsupported store DDL (meta has an "
-                "unsupported shape)")
     return "unsupported store DDL (generations is not AUTOINCREMENT)"
 
 
 def _admit_store_shape(conn, tables: set, meta: dict, gen_rows: list,
                        file_rows: list, mark: "list | None",
                        *, allow_empty_rebuild: bool = False) -> "str | None":
-    """DDL/name admission for every surface (card #2126 v6 Fix 3 + A2).
+    """Reference-DB schema admission for every surface (card #2126
+    v6 Fix 3 + A2, v14/v15 closed set).
 
-    Returns None when the shape admits, else the refusal detail.
-    "empty-rebuild" is the writer-only escape: a proven-empty schema
-    carrying exactly the one handled foreign shape (our own column
-    sets without AUTOINCREMENT on the generations table, our exact
-    meta columns in order, bootstrap meta) normalizes (the caller
-    drops + recreates our DDL in its writer transaction) instead of
-    refusing; every other surface — including view/list — refuses.
-    The exemption is validated BEFORE it is entered: a bad
-    schema_version, a retired per-row stream column on either table,
-    or any extra meta column refuses at the gate with zero effects.
+    Every kept table present on disk is fingerprinted (columns with
+    declared types/affinities/constraints, normalized CREATE text,
+    indexes, triggers) and compared against reference databases built
+    in memory from the shipped DDL: "current" (the full shipped
+    schema — the only shape an established store may carry),
+    the two "empty-rebuild" twins (our column sets without
+    AUTOINCREMENT — the only foreign shapes the writer may
+    normalize, proven-empty only),
+    and PARTIAL bootstrap shapes (any subset of kept tables each
+    matching "current" — a crash-interrupted bootstrap, unborn parts
+    only). Anything else — a CHECK on meta, a retyped column, an
+    extra index or trigger — refuses here, BEFORE any refresh, push,
+    or commit effect. Returns None when the shape admits, else the
+    refusal detail. "EMPTY-REBUILD" is the writer-only escape (the
+    caller drops + recreates our DDL in its writer transaction);
+    every other surface — including view/list — refuses.
 
     Proven-empty means: no generation rows, no file rows, no stream
     key of any kind, no high-water mark, meta keys within
     {schema_version}, and no foreign tables. ANY content (rows,
-    stream, mark, unknown meta, extra tables) with a foreign-shape
-    generations table refuses, as does any foreign shape outside the
+    stream, mark, unknown meta, extra tables) outside the current
+    full shape refuses, as does any foreign shape outside the
     handled set even when proven empty.
     """
     if set(tables) - KNOWN_TABLES:
@@ -1295,27 +1432,54 @@ def _admit_store_shape(conn, tables: set, meta: dict, gen_rows: list,
         and "stream_id" not in meta
         and set(meta) <= {"schema_version"}
         and not (set(tables) - KNOWN_TABLES))
-    ddl = _generations_ddl(conn)
-    columns = (_generations_columns(conn) if "generations" in tables
-               else None)
-    files_columns = (_generation_files_columns(conn)
-                     if "generation_files" in tables else None)
-    meta_columns = (_meta_columns(conn) if "meta" in tables else None)
-    foreign_shape = (
-        (ddl is not None and "AUTOINCREMENT" not in ddl.upper())
-        or (columns is not None and columns != GENERATION_COLUMNS)
-        or (files_columns is not None
-            and files_columns != GENERATION_FILE_COLUMNS)
-        or (meta_columns is not None
-            and list(meta_columns) != list(META_COLUMNS)))
-    if foreign_shape:
-        if (allow_empty_rebuild and proven_empty
-                and _rebuild_shape_admits(meta, columns,
-                                          files_columns,
-                                          meta_columns)):
+    try:
+        fingerprints = {
+            table: _fingerprint_table(conn, table)
+            for table in _KEPT_TABLES if table in tables
+        }
+    except sqlite3.DatabaseError:
+        raise
+    current = _REFERENCE_FINGERPRINTS["current"]
+    full = set(fingerprints) == set(_KEPT_TABLES)
+    matches_current = all(fingerprints[table] == current[table]
+                          for table in fingerprints)
+    matches_twin = (
+        full
+        and all(any(fingerprints[table] == candidate
+                    for candidate in _accepted_fingerprints(table))
+                for table in fingerprints)
+        and fingerprints["generations"] != current["generations"])
+    if full and matches_current:
+        foreign_shape = False
+    elif proven_empty and matches_twin:
+        if ("schema_version" in meta
+                and meta["schema_version"] != str(SCHEMA_VERSION)):
+            return _schema_refusal_detail(meta, fingerprints)
+        if allow_empty_rebuild:
             return "EMPTY-REBUILD"
-        return _foreign_shape_refusal(meta, columns, files_columns,
-                                      meta_columns)
+        return _schema_refusal_detail(meta, fingerprints)
+    elif proven_empty and matches_current:
+        # A crash-interrupted bootstrap: the present tables are
+        # exactly ours, so the historical empty-store checks below
+        # decide (unborn recovers, established-lost refuses).
+        foreign_shape = False
+    else:
+        if full or not proven_empty:
+            present_mismatch = any(
+                table in fingerprints
+                and fingerprints[table] != current[table]
+                for table in _KEPT_TABLES)
+            if present_mismatch or full:
+                return _schema_refusal_detail(meta, fingerprints)
+            # An established store with missing kept tables: the
+            # historical checks below refuse (orphaned file rows,
+            # established-lost), exactly as before.
+            foreign_shape = False
+        else:
+            # A proven-empty partial subset with a foreign table
+            # (a CHECK, a retype, an extra index/trigger on the one
+            # table a crash left behind) refuses here.
+            return _schema_refusal_detail(meta, fingerprints)
     if "generations" in tables and "sqlite_sequence" not in tables:
         return "unsupported store DDL (generations without sqlite_sequence)"
     if not gen_rows:
@@ -1963,26 +2127,27 @@ def commit(usage_dir, pool_map: dict, started_at: datetime,
             raise CommitFailedError(
                 f"generation commit failed: cannot begin on {DB_NAME}: "
                 f"{exc}") from exc
-        ddl = _generations_ddl(conn)
-        if ddl is not None and "AUTOINCREMENT" not in ddl.upper():
-            # Writer-only normalize-or-refuse (card #2126 A2):
-            # readers refused this shape in admission. A proven-empty
-            # HANDLED foreign shape normalizes to ours in this
-            # transaction; ANY content — or any shape outside the
-            # handled set — refuses.
-            tables = _table_names(conn)
-            try:
-                meta_rows, gen_probe, file_probe, mark_probe = _read_all(
-                    conn)
-            except sqlite3.DatabaseError as exc:
-                raise _refuse(f"{DB_NAME} is not a readable store: "
-                              f"{exc}") from exc
-            shape = _admit_store_shape(
-                conn, tables, meta_rows, gen_probe, file_probe,
-                mark_probe, allow_empty_rebuild=True)
-            if shape != "EMPTY-REBUILD":
-                raise _refuse(shape or "unsupported store DDL")
+        # Writer keep-path (card #2126 v14/v15): the SAME reference
+        # comparison the sync gate ran, re-checked here inside the
+        # writer transaction so the gate and the commit path cannot
+        # disagree. A proven-empty handled twin shape normalizes to
+        # ours in this transaction (a ROLLBACK would restore it, so
+        # a failed mint loses nothing); ANY other foreign shape —
+        # a CHECK, a retype, an extra index/trigger — refuses.
+        tables = _table_names(conn)
+        try:
+            meta_rows, gen_probe, file_probe, mark_probe = _read_all(
+                conn)
+        except sqlite3.DatabaseError as exc:
+            raise _refuse(f"{DB_NAME} is not a readable store: "
+                          f"{exc}") from exc
+        shape = _admit_store_shape(
+            conn, tables, meta_rows, gen_probe, file_probe,
+            mark_probe, allow_empty_rebuild=True)
+        if shape == "EMPTY-REBUILD":
             _drop_and_recreate_ours(conn)
+        elif shape is not None:
+            raise _refuse(shape)
         summary, _loaded = _load_and_verify(conn, moment=moment)
         if summary is None:
             # UNBORN recovery: a crashed first sync may have left a

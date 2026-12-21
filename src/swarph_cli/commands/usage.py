@@ -576,6 +576,11 @@ def _run_sync(args) -> int:
             print(_null_generation_json("lock failed"))
         return 1
     # Single emit point: buffered lines, then exactly one outcome line.
+    # Invariant (card #2126 v15 G2): rc 0 implies the just-committed
+    # generation verifies — a sync that returns success must read back
+    # cleanly through the view (a column retype that stored a wrongly
+    # typed value used to succeed here and fail only at view time, so
+    # the gate now refuses such schemas before any effect).
     for line in outcome.out:
         print(line)
     for line in outcome.err:

@@ -3302,10 +3302,14 @@ def _gate_snapshot(state_root: Path) -> dict:
     A gate refusal performs ZERO effects (pool input files
     byte-identical, no refresh output written, no roster PUT, DB
     bytes identical) — but acquiring .sync.lock is not an effect of
-    the gate, so the lock file itself is excluded.
+    the gate, so the lock file itself is excluded, as is the
+    SQLite-managed -shm (engine bookkeeping the read-only view
+    explicitly exempts; the main DB file stays byte-identical and
+    is compared separately below).
     """
     return {key: value for key, value in _tree_snapshot(
-        state_root).items() if Path(key).name != gen.LOCK_NAME}
+        state_root).items() if Path(key).name != gen.LOCK_NAME
+        and not key.endswith("-shm")}
 
 
 def _assert_gate_refusal_zero_effects(state_root: Path, home: Path,
@@ -4630,3 +4634,233 @@ def test_empty_rebuild_exact_shape_control_still_normalizes(tmp_path: Path):
         match = GEN_LINE.search(proc.stdout)
         assert match and int(match.group(2)) == 1, (name, proc.stdout)
         assert _generation(state_root, home).returncode == 0
+
+
+# ── pins v14/v15: closed-set exact schema admission (D1-D6, G1-G2) ───
+# The reference-DB gate compares the on-disk schema against in-memory
+# references built from the shipped DDL (current, the two
+# without-AUTOINCREMENT twins, and partial bootstrap subsets) BEFORE
+# any refresh, push, or commit effect. A retyped column, a CHECK
+# clause, or an unknown extra index/trigger is invisible to the old
+# column-name read but refuses here with zero effects.
+
+def _write_meta_variant_schema(state_root: Path, meta_ddl: str, *,
+                               generations_autoincrement: bool = True,
+                               schema_version: "str | None" = "4"
+                               ) -> Path:
+    """An otherwise-exact store with a foreign meta table.
+
+    Stock generations (with or without AUTOINCREMENT) and stock
+    generation_files (with CHECKs), bootstrap-only meta, zero rows:
+    only the meta DDL differs, so a refusal names meta.
+    ``schema_version=None`` leaves meta empty (an INTEGER PRIMARY
+    KEY cannot hold the text bootstrap key at all).
+    """
+    usage_dir = state_root / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(usage_dir / "generations.db"))
+    try:
+        conn.execute(meta_ddl)
+        if schema_version is not None:
+            conn.execute("INSERT INTO meta(key, value) VALUES "
+                         "('schema_version', ?)", (schema_version,))
+        if generations_autoincrement:
+            conn.executescript(gen._SCHEMA_TABLE_STMTS[1] + ";")
+        else:
+            conn.execute(gen._REFERENCE_GENERATIONS_NO_AI)
+        conn.executescript(gen._SCHEMA_TABLE_STMTS[2] + ";")
+        conn.commit()
+    finally:
+        conn.close()
+    return usage_dir
+
+
+def _assert_sync_tuple_reads_back(state_root: Path, home: Path,
+                                  sessions: Path):
+    """One rc0 sync reads back cleanly (v15 G2 global invariant).
+
+    The emitted sync tuple and the view tuple agree on
+    generation_id, seq, completed_at, and digest, and --list serves
+    the same generation: rc 0 implies the just-committed generation
+    verifies.
+    """
+    proc = _sync(state_root, home, sessions)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    match = GEN_LINE.search(proc.stdout)
+    assert match, proc.stdout
+    view = _generation(state_root, home)
+    assert view.returncode == 0, view.stderr
+    seen = GEN_VIEW.search(view.stdout)
+    assert seen, view.stdout
+    assert (seen.group(1), seen.group(2), seen.group(3),
+            seen.group(4)) == (match.group(1), match.group(2),
+                               match.group(3), match.group(4)), (
+        proc.stdout, view.stdout)
+    listing = _generation(state_root, home, "--list")
+    assert listing.returncode == 0, listing.stderr
+    assert match.group(1) in listing.stdout, listing.stdout
+    return proc
+
+
+@pytest.mark.parametrize("autoincrement", [True, False])
+def test_meta_integer_primary_key_refuses_gate(tmp_path: Path,
+                                              autoincrement: bool):
+    # D1 (with AUTOINCREMENT) / D2 (without): meta(key INTEGER PRIMARY
+    # KEY, value TEXT) — the names match but the declared type does
+    # not. The without-AUTOINCREMENT half must NOT enter the
+    # EMPTY-REBUILD exemption: the twin admits only our exact meta.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    usage_dir = _write_meta_variant_schema(
+        state_root,
+        "CREATE TABLE meta(key INTEGER PRIMARY KEY, value TEXT NOT NULL)",
+        generations_autoincrement=autoincrement,
+        schema_version=None)
+    _write_openai(usage_dir, read_at, resets)
+    _assert_gate_refusal_zero_effects(
+        state_root, home, tmp_path / "nosessions",
+        sync_message="meta")
+
+
+@pytest.mark.parametrize("autoincrement", [True, False])
+def test_meta_check_constraint_refuses_gate(tmp_path: Path,
+                                            autoincrement: bool):
+    # D3 (with AUTOINCREMENT) / D4 (without): meta with a CHECK
+    # clause — invisible to a column-name read, caught by the
+    # normalized CREATE-text dimension of the reference comparison.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    usage_dir = _write_meta_variant_schema(
+        state_root,
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT, "
+        "CHECK(value <> ''))",
+        generations_autoincrement=autoincrement)
+    _write_openai(usage_dir, read_at, resets)
+    _assert_gate_refusal_zero_effects(
+        state_root, home, tmp_path / "nosessions",
+        sync_message="meta")
+
+
+@pytest.mark.parametrize("autoincrement", [True, False])
+def test_extra_trigger_refuses_gate(tmp_path: Path, autoincrement: bool):
+    # D5: exact DDL everywhere PLUS one extra trigger on meta. A
+    # trigger can fail an INSERT after effects exactly like a CHECK,
+    # so the gate refuses it with zero effects. With AUTOINCREMENT
+    # the store is established (a seeded seq 1); without, it is the
+    # proven-empty handled twin carrying the trigger.
+    if autoincrement:
+        state_root, home, _usage = _seeded_state(tmp_path)
+    else:
+        state_root, home = tmp_path / "state", tmp_path / "home"
+        home.mkdir()
+        read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+        resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+        usage_dir = _write_handled_empty_schema(state_root)
+        _write_openai(usage_dir, read_at, resets)
+    _db_exec(state_root,
+             "CREATE TRIGGER meta_no_insert BEFORE INSERT ON meta "
+             "BEGIN SELECT RAISE(ABORT, 'frozen'); END")
+    _assert_gate_refusal_zero_effects(
+        state_root, home, tmp_path / "nosessions",
+        sync_message="meta")
+
+
+@pytest.mark.parametrize("autoincrement", [True, False])
+def test_extra_index_refuses_gate(tmp_path: Path, autoincrement: bool):
+    # D6: exact DDL everywhere PLUS one extra non-autoindex index on
+    # generations (established with AUTOINCREMENT, proven-empty twin
+    # without). Unknown indexes refuse at the gate with zero effects.
+    if autoincrement:
+        state_root, home, _usage = _seeded_state(tmp_path)
+    else:
+        state_root, home = tmp_path / "state", tmp_path / "home"
+        home.mkdir()
+        read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+        resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+        usage_dir = _write_handled_empty_schema(state_root)
+        _write_openai(usage_dir, read_at, resets)
+    _db_exec(state_root,
+             "CREATE INDEX generations_extra_gid ON "
+             "generations(generation_id)")
+    _assert_gate_refusal_zero_effects(
+        state_root, home, tmp_path / "nosessions",
+        sync_message="generations")
+
+
+@pytest.mark.parametrize("autoincrement", [True, False])
+def test_meta_length_check_refuses_gate(tmp_path: Path,
+                                        autoincrement: bool):
+    # G1: meta.value with CHECK(length(value) <= 8) — previously wrote
+    # opencode.json, made 2 PUTs, then failed rc 1 at INSERT. Now the
+    # gate refuses rc 2 with zero effects.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    usage_dir = _write_meta_variant_schema(
+        state_root,
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL "
+        "CHECK(length(value) <= 8))",
+        generations_autoincrement=autoincrement)
+    _write_openai(usage_dir, read_at, resets)
+    _assert_gate_refusal_zero_effects(
+        state_root, home, tmp_path / "nosessions",
+        sync_message="meta")
+
+
+def test_meta_integer_value_false_success_now_refuses_gate(
+        tmp_path: Path):
+    # G2: meta.value INTEGER NOT NULL — previously a FALSE SUCCESS
+    # (sync rc 0 storing schema_version as integer 4, then view rc 2).
+    # Now the gate refuses rc 2 with zero effects, with and without
+    # AUTOINCREMENT. The control first pins the global invariant
+    # behind the case: every rc 0 sync in this test reads back cleanly
+    # through the view with the exact generation tuple.
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    control_root = tmp_path / "control" / "state"
+    control_home = tmp_path / "control" / "home"
+    control_home.mkdir(parents=True)
+    control_usage = _write_current_empty_schema(control_root)
+    _write_openai(control_usage, read_at, resets)
+    proc = _assert_sync_tuple_reads_back(
+        control_root, control_home, tmp_path / "nosessions")
+    match = GEN_LINE.search(proc.stdout)
+    assert match and int(match.group(2)) == 1, proc.stdout
+    for name, autoincrement in (("with-ai", True),
+                                ("without-ai", False)):
+        state_root = tmp_path / name / "state"
+        home = tmp_path / name / "home"
+        home.mkdir(parents=True)
+        usage_dir = _write_meta_variant_schema(
+            state_root,
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, "
+            "value INTEGER NOT NULL)",
+            generations_autoincrement=autoincrement)
+        _write_openai(usage_dir, read_at, resets)
+        _assert_gate_refusal_zero_effects(
+            state_root, home, tmp_path / "nosessions",
+            sync_message="meta")
+
+
+def test_closed_set_controls_commit_and_read_back(tmp_path: Path):
+    # Controls: the exact current DDL store commits seq 1 and the
+    # handled EMPTY-REBUILD shape still normalizes to seq 1 — and both
+    # read back cleanly through the view with the exact tuple.
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    for name, writer in (("current", _write_current_empty_schema),
+                         ("handled", _write_handled_empty_schema)):
+        state_root = tmp_path / name / "state"
+        home = tmp_path / name / "home"
+        home.mkdir(parents=True)
+        usage_dir = writer(state_root)
+        _write_openai(usage_dir, read_at, resets)
+        proc = _assert_sync_tuple_reads_back(
+            state_root, home, tmp_path / "nosessions")
+        match = GEN_LINE.search(proc.stdout)
+        assert match and int(match.group(2)) == 1, (name, proc.stdout)
