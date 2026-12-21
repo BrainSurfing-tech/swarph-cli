@@ -245,9 +245,9 @@ def _db_connect(state_root: Path):
 
 
 def _db_connect_ro(state_root: Path):
-    """Read-only open: never creates -wal/-shm sidecars (read-only pins)."""
+    """Read-only open (plain mode=ro, never immutable): test readback."""
     uri = ("file:" + str(_db_path(state_root)).replace("?", "%3F")
-           + "?mode=ro&immutable=1")
+           + "?mode=ro")
     return sqlite3.connect(uri, uri=True)
 
 
@@ -321,7 +321,9 @@ def _db_resign(state_root: Path, seq: int, transform) -> dict:
     for name, record in list(bundle["files"].items()
                              ) + list(bundle["inputs"].items()):
         entries[name] = (record["kind"], record["state"],
-                         record.get("sha256"), record.get("length"))
+                         record.get("sha256"), record.get("length"),
+                         record.get("invalid")
+                         if record.get("state") == "invalid" else None)
     body = gen._record_body(
         stream_id=bundle["stream_id"],
         generation_id=bundle["generation_id"],
@@ -329,13 +331,17 @@ def _db_resign(state_root: Path, seq: int, transform) -> dict:
         completed_at=bundle["completed_at"],
         prev_record_digest=bundle["prev_record_digest"],
         pool_map_digest=bundle["pool_map_digest"],
-        pool_map=bundle["pool_map"], file_entries=entries)
+        pool_map=bundle["pool_map"], file_entries=entries,
+        content_digest=content)
     record_digest = gen.record_digest_of(body)
     _db_exec(state_root,
              "UPDATE generations SET started_at=?, completed_at=?,"
-             " content_digest=?, record_digest=? WHERE seq=?",
+             " content_digest=?, record_digest=?, pool_map_digest=?,"
+             " pool_map_json=? WHERE seq=?",
              (bundle["started_at"], bundle["completed_at"], content,
-              record_digest, seq))
+              record_digest, bundle["pool_map_digest"],
+              json.dumps(bundle["pool_map"], sort_keys=True,
+                         separators=(",", ":")), seq))
     return bundle
 
 
@@ -381,7 +387,7 @@ def test_success_commits_bundle_and_view_matches_show(
     assert _latest_seq(state_root) == 1
     assert _generation_count(state_root) == 1
     bundle = _read_bundle(state_root, 1)
-    assert bundle["schema_version"] == 1
+    assert bundle["schema_version"] == 2
     assert bundle["generation_id"] == generation_id
     assert bundle["seq"] == seq == 1
     assert bundle["completed_at"] == completed_at
@@ -790,8 +796,19 @@ def test_updated_blob_refuses_everywhere(tmp_path: Path):
 
 def test_swapped_blobs_refuses_everywhere(tmp_path: Path):
     # Swap two present files' (content, sha256, length): the name-bound
-    # content digest recompute catches this.
-    state_root, home, usage_dir = _seeded_state(tmp_path)
+    # content digest recompute catches this. The opencode side needs an
+    # EXPLICIT fake timer: the seeded state alone carries no timer, so
+    # without one a clean environment has no opencode.json at all.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+    timer = _write_timer(tmp_path / "timer.json", read_at, resets)
+    seed = _sync(state_root, home, tmp_path / "nosessions",
+                 opencode_file=timer)
+    assert seed.returncode == 0, (seed.stdout, seed.stderr)
     assert (usage_dir / "opencode.json").is_file()
     with _db_connect(state_root) as conn:
         first = conn.execute(
@@ -1021,7 +1038,13 @@ def test_generation_reads_identical_across_fake_clocks(tmp_path: Path):
 
 # ── pin 11: read-only — tree bytes unchanged; no opencode refresh ────────
 
-def test_generation_reads_change_no_state_bytes(tmp_path: Path):
+def test_generation_reads_are_logically_read_only(tmp_path: Path):
+    # Policy 3: readers take plain mode=ro + query_only in ONE read
+    # transaction and make NO DB/WAL content change: the DB bytes and
+    # any pre-existing -wal bytes are identical after view+list, -shm
+    # may appear or change (SQLite-managed bookkeeping), a NEW -wal
+    # may appear only at 0 bytes, and no other new files appear. The
+    # opencode refresh the show path would perform never happens here.
     state_root, home = tmp_path / "state", tmp_path / "home"
     home.mkdir()
     usage_dir = state_root / "usage"
@@ -1043,18 +1066,27 @@ def test_generation_reads_change_no_state_bytes(tmp_path: Path):
     before_opencode = (usage_dir / "opencode.json").read_bytes()
     before_mtime = (usage_dir / "opencode.json").stat().st_mtime_ns
     before_db = _db_path(state_root).read_bytes()
-    # The committed store checkpoints on write and closes cleanly, so
-    # no -wal sidecar exists: readers take the immutable=1 branch and
-    # cannot create -shm either.
-    assert gen._reader_uses_immutable(_db_path(state_root)) is True
+    wal_path = usage_dir / "generations.db-wal"
+    before_wal = wal_path.read_bytes() if wal_path.exists() else None
     for argv in ((), ("--list",), ("--json",), ("--seq", "1")):
         proc = _generation(state_root, home, *argv)
         assert proc.returncode == 0, (argv, proc.stderr)
-    assert _tree_snapshot(usage_dir) == before_files
+    assert _db_path(state_root).read_bytes() == before_db
+    if before_wal is None:
+        if wal_path.exists():
+            assert wal_path.read_bytes() == b"", wal_path.stat()
+    else:
+        assert wal_path.read_bytes() == before_wal
+    after_files = _tree_snapshot(usage_dir)
+    new_files = set(after_files) - set(before_files)
+    assert new_files <= {"generations.db-wal", "generations.db-shm"}, (
+        new_files)
+    changed = {name for name in after_files
+               if name in before_files
+               and after_files[name] != before_files[name]}
+    assert changed <= {"generations.db-shm"}, changed
     assert (usage_dir / "opencode.json").read_bytes() == before_opencode
     assert (usage_dir / "opencode.json").stat().st_mtime_ns == before_mtime
-    assert _db_path(state_root).read_bytes() == before_db
-    assert not (usage_dir / "generations.db-shm").exists()
 
     # The setup really is one where show would refresh opencode ...
     show = _show(state_root, home, tmp_path / "nosessions",
@@ -1704,8 +1736,9 @@ def test_commit_applies_sqlite_durability_profile(tmp_path, monkeypatch):
     entry = gen.commit(usage_dir, pool_map, gen.now(), staged)
     assert entry["seq"] == 1
     # Pragma reads (no writes): a plain connection reports the stored
-    # profile. (immutable=1 readers report journal_mode=delete —
-    # they never touch the WAL — so the profile pin cannot use one.)
+    # profile. Readers take plain mode=ro (never immutable=1 on this
+    # mutable WAL store), so the profile pin cannot use a reader: a
+    # read-only open reports its own journal mode, not the stored one.
     # foreign_keys is per-connection rather than stored, so it is
     # pinned behaviorally below instead of by pragma readback.
     with _db_connect(tmp_path) as conn:
@@ -1771,8 +1804,9 @@ def test_view_succeeds_on_readonly_db_file(tmp_path: Path):
 
 def test_reader_opens_mode_ro_uri(tmp_path: Path, monkeypatch):
     # The bar names the mechanism itself: readers open mode=ro (never
-    # rwc). A well-behaved rwc reader writes nothing either, so only the
-    # open URI distinguishes them — pin it at the connect call.
+    # rwc, never immutable=1 on this mutable WAL store). A well-behaved
+    # rwc reader writes nothing either, so only the open URI
+    # distinguishes them — pin it at the connect call.
     state_root, home, usage_dir = _seeded_state(tmp_path)
     uris = []
     real_connect = sqlite3.connect
@@ -1786,33 +1820,43 @@ def test_reader_opens_mode_ro_uri(tmp_path: Path, monkeypatch):
     assert uris, "reader never connected"
     assert all("mode=ro" in u for u in uris), uris
     assert not any("mode=rwc" in u for u in uris), uris
+    assert not any("immutable" in u for u in uris), uris
 
 
 def test_commit_fsyncs_usage_dir_and_parent_on_creation(
         tmp_path, monkeypatch):
-    # On DB creation the parent dir (usage_dir) is fsync'd, and when the
-    # commit itself creates the usage dir its brand-new parent entry is
-    # fsync'd too. Removing either fsync (the mutant) fails this pin.
+    # Finding 4 ordering on a fresh root, traced through the real
+    # commit: fsync(state_root.parent) and fsync(state_root) BEFORE the
+    # generation INSERT when both dirs were created this run, and the
+    # schema DDL commits before fsync(usage_dir) before the generation
+    # transaction. Removing any barrier (the mutant) fails this pin.
     usage_dir = tmp_path / "newroot" / "usage"
+    state_root = tmp_path / "newroot"
     pool_map, staged = _fresh_staged(usage_dir)
     calls: list = []
     real_fsync_dir = gen._fsync_dir
-    real_parent = gen._fsync_parent_entry
+    real_insert = gen._insert_generation_row
 
     def spy_fsync(path):
         calls.append(str(path))
         return real_fsync_dir(path)
 
-    def spy_parent(path):
-        calls.append(f"parent:{path}")
-        return real_parent(path)
+    def spy_insert(conn, **kwargs):
+        calls.append("INSERT generation")
+        return real_insert(conn, **kwargs)
 
     monkeypatch.setattr(gen, "_fsync_dir", spy_fsync)
-    monkeypatch.setattr(gen, "_fsync_parent_entry", spy_parent)
+    monkeypatch.setattr(gen, "_insert_generation_row", spy_insert)
     entry = gen.commit(usage_dir, pool_map, gen.now(), staged)
     assert entry["seq"] == 1
-    assert f"parent:{usage_dir}" in calls
-    assert str(usage_dir) in calls
+    assert calls.index(str(state_root.parent)) < calls.index(
+        "INSERT generation"), calls
+    assert calls.index(str(state_root)) < calls.index(
+        "INSERT generation"), calls
+    assert calls.index(str(usage_dir)) < calls.index(
+        "INSERT generation"), calls
+    assert calls.index(str(state_root.parent)) < calls.index(
+        str(state_root)) < calls.index(str(usage_dir)), calls
 
 
 def test_fsync_dir_really_fsyncs(tmp_path, monkeypatch):
@@ -1888,18 +1932,23 @@ def test_post_commit_checkpoint_failure_warns_and_stays_success(
 
 def test_post_commit_usage_fsync_failure_warns_and_stays_success(
         tmp_path, monkeypatch, capsys):
-    # Finding 5: same for the usage-dir fsync after the first commit.
+    # Finding 5: the usage-dir fsync AFTER the durable COMMIT (the
+    # pre-commit barrier on a new DB is a hard rc 1 instead) stays a
+    # stderr warning — the entry still returns.
     usage_dir = tmp_path / "usage"
     usage_dir.mkdir(parents=True, exist_ok=True)
     pool_map, staged = _fresh_staged(usage_dir)
     real_fsync_dir = gen._fsync_dir
+    calls: list = []
 
-    def fail_usage_fsync(path):
-        if str(path) == str(usage_dir):
-            raise OSError("injected usage-dir fsync failure")
+    def fail_second_usage_fsync(path):
+        calls.append(str(path))
+        if str(path) == str(usage_dir) and calls.count(
+                str(usage_dir)) > 1:
+            raise OSError("injected post-commit usage-dir fsync failure")
         return real_fsync_dir(path)
 
-    monkeypatch.setattr(gen, "_fsync_dir", fail_usage_fsync)
+    monkeypatch.setattr(gen, "_fsync_dir", fail_second_usage_fsync)
     entry = gen.commit(usage_dir, pool_map, gen.now(), staged)
     assert entry["seq"] == 1
     assert "post-commit usage-dir fsync failed" in capsys.readouterr().err
@@ -1949,7 +1998,10 @@ def test_lock_directory_fails_sync_clean_and_show_readonly(tmp_path: Path):
     assert "Traceback" not in sync.stderr
     assert json.loads(sync.stdout.strip().splitlines()[-1]) == {
         "generation_id": None, "reason": "lock failed"}
-    assert _latest_seq(state_root) == 1
+    # NOTE: no _latest_seq readback here: even a plain mode=ro open
+    # creates -shm/-wal bookkeeping files, which would dirty the
+    # byte-identical tree pin below. rc 1 with no generation line
+    # already proves nothing committed.
 
     show = _show(state_root, home, tmp_path / "nosessions", "--json",
                  opencode_file=timer)
@@ -2066,12 +2118,12 @@ def _write_xai(usage_dir: Path, read_at: str) -> None:
     }), encoding="utf-8")
 
 
-def _write_key_map(usage_dir: Path, payload, *, unreadable: bool = False
-                   ) -> Path:
+def _write_key_map(usage_dir: Path, payload, *, unreadable: bool = False,
+                   mode: int = 0o600) -> Path:
     path = usage_dir / "xai-key-map.json"
     if payload is not None:
         path.write_text(payload, encoding="utf-8")
-        path.chmod(0o600)  # the private reader requires exactly 0600
+        path.chmod(mode)  # the private reader requires exactly 0600
     if unreadable:
         path.chmod(0o000)
         if os.access(path, os.R_OK):  # pragma: no cover - root schedulers
@@ -2095,21 +2147,29 @@ def _xai_rows(state_root: Path, home: Path, sessions: Path,
 
 
 def test_xai_key_map_four_state_show_view_parity(tmp_path: Path):
-    # Finding 7: the staged key-map input keeps FOUR states, and show
+    # Finding A: the staged key-map input keeps SIX states, and show
     # (disk) agrees with the generation view (staged) exactly in all of
-    # them — attribution unavailable in both for invalid and unreadable.
+    # them — attribution unavailable in both for invalid, unreadable,
+    # oversize and wrong-mode, and never-absent for the last three.
+    # Staging calls the SAME bounded private reader the disk path uses.
     from swarph_cli.usage import load_pool_map
+    from swarph_cli.usage import xai as _xai
     cells = next(p["cells"] for p in load_pool_map(None)["pools"]
                  if p["pool"] == "xAI API")
     assert "gridiron" in cells
 
+    valid_payload = json.dumps({_KEY_UUIDS[0]: "gridiron"})
+    oversize_payload = (json.dumps({_KEY_UUIDS[0]: "gridiron"})
+                        + " " * (_xai._MAX_BODY + 100))
     cases = {
-        "valid": json.dumps({_KEY_UUIDS[0]: "gridiron"}),
-        "absent": None,
-        "invalid": "{not json",
-        "unreadable": json.dumps({_KEY_UUIDS[0]: "gridiron"}),
+        "valid": (valid_payload, {}),
+        "absent": (None, {}),
+        "invalid": ("{not json", {}),
+        "unreadable": (valid_payload, {"unreadable": True}),
+        "oversize": (oversize_payload, {}),
+        "wrong-mode": (valid_payload, {"mode": 0o644}),
     }
-    for name, payload in cases.items():
+    for name, (payload, options) in cases.items():
         state_root, home = tmp_path / name / "state", tmp_path / name / "home"
         home.mkdir(parents=True)
         usage_dir = state_root / "usage"
@@ -2120,8 +2180,7 @@ def test_xai_key_map_four_state_show_view_parity(tmp_path: Path):
         if name == "absent":
             assert not (usage_dir / "xai-key-map.json").exists()
         else:
-            _write_key_map(usage_dir, payload,
-                           unreadable=(name == "unreadable"))
+            _write_key_map(usage_dir, payload, **options)
         timer = _write_timer(tmp_path / name / "timer.json", read_at,
                              resets)
         proc = _sync(state_root, home, tmp_path / "nosessions",
@@ -2130,9 +2189,14 @@ def test_xai_key_map_four_state_show_view_parity(tmp_path: Path):
 
         bundle = _read_bundle(state_root, 1)
         key_record = bundle["inputs"]["xai-key-map.json"]
+        # Oversize binds empty content with an explicit reason: the
+        # record is invalid — attribution unavailable, never the absent
+        # baseline — exactly like show classifies it.
         expected_state = {"valid": "present", "absent": "absent",
                           "invalid": "invalid",
-                          "unreadable": "unreadable"}[name]
+                          "unreadable": "unreadable",
+                          "oversize": "invalid",
+                          "wrong-mode": "unreadable"}[name]
         assert key_record["state"] == expected_state, name
 
         show_xai, view_xai = _xai_rows(state_root, home,
@@ -2323,4 +2387,647 @@ def test_view_derives_rows_at_completed_at_not_wall_clock(tmp_path: Path):
     rows = [r for r in doc["rows"] if r.get("pool") == "OpenAI"]
     assert rows, doc
     assert all(r["stale"] is False for r in rows), rows
-    assert all(abs(r["age_h"] - 0.5) < 0.05 for r in rows), rows
+    assert all(abs(r["age_h"] - 0.5) < 0.05 for r in rows)
+
+
+# ── pin: finding 1 — bootstrap recovery vs established-lost ──────────────
+
+def _crash_first_sync_db(state_root: Path, kind: str) -> None:
+    """Simulated kill points: partial first-sync states (finding 1).
+
+    Every state holds NO committed history evidence: the next sync
+    must recover and commit seq 1, and the view must serve it.
+    """
+    usage_dir = state_root / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    db = usage_dir / "generations.db"
+    if db.exists():
+        db.unlink()
+    if kind == "zero-byte":
+        db.write_bytes(b"")
+        return
+    conn = sqlite3.connect(str(db))
+    try:
+        if kind == "meta-only":
+            conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, "
+                         "value TEXT NOT NULL)")
+        elif kind == "schema-version-only":
+            conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, "
+                         "value TEXT NOT NULL)")
+            conn.execute("INSERT INTO meta(key, value) VALUES "
+                         "('schema_version', '2')")
+        elif kind == "all-tables-no-rows":
+            conn.executescript(gen._SCHEMA_DDL)
+        elif kind == "no-sqlite-sequence":
+            # Full schema without AUTOINCREMENT tracking (only
+            # constructible by hand): no high-water mark to read.
+            conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, "
+                         "value TEXT NOT NULL)")
+            conn.execute(
+                "CREATE TABLE generations(seq INTEGER PRIMARY KEY, "
+                "generation_id TEXT NOT NULL UNIQUE, stream_id TEXT, "
+                "started_at TEXT NOT NULL, completed_at TEXT NOT NULL, "
+                "content_digest TEXT NOT NULL, "
+                "record_digest TEXT NOT NULL UNIQUE, "
+                "prev_record_digest TEXT, pool_map_digest TEXT NOT NULL, "
+                "pool_map_json TEXT NOT NULL)")
+            conn.execute(
+                "CREATE TABLE generation_files(seq INTEGER NOT NULL "
+                "REFERENCES generations(seq), name TEXT NOT NULL, "
+                "kind TEXT NOT NULL, state TEXT NOT NULL, sha256 TEXT, "
+                "length INTEGER, content BLOB, invalid_reason TEXT, "
+                "PRIMARY KEY(seq, kind, name))")
+        else:  # pragma: no cover - unknown kill point
+            raise AssertionError(kind)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("kind", ["zero-byte", "meta-only",
+                                 "schema-version-only",
+                                 "all-tables-no-rows",
+                                 "no-sqlite-sequence"])
+def test_bootstrap_crashed_first_sync_recovers(tmp_path: Path, kind: str):
+    # UNBORN (no history evidence at all): the next sync recovers and
+    # commits seq 1, and the view serves it.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+    _crash_first_sync_db(state_root, kind)
+    proc = _sync(state_root, home, tmp_path / "nosessions")
+    assert proc.returncode == 0, (kind, proc.stdout, proc.stderr)
+    match = GEN_LINE.search(proc.stdout)
+    assert match and int(match.group(2)) == 1, (kind, proc.stdout)
+    assert _latest_seq(state_root) == 1
+    view = _generation(state_root, home)
+    assert view.returncode == 0, (kind, view.stderr)
+    assert GEN_VIEW.search(view.stdout), (kind, view.stdout)
+
+
+def test_bootstrap_junk_bytes_stay_corrupt(tmp_path: Path):
+    # Junk non-SQLite bytes are never UNBORN: rc 2 everywhere, forever.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    (usage_dir / "generations.db").write_bytes(b"\x00\x01not a database")
+    _assert_refuses_everywhere(state_root, home,
+                               sync_message="not a readable store")
+    view = _generation(state_root, home)
+    assert view.returncode == 2, view.stdout
+
+
+def test_bootstrap_established_lost_never_resets(tmp_path: Path):
+    # ESTABLISHED-LOST: history evidence with anything else missing
+    # refuses rc 2 on every surface, and a retry refuses again —
+    # the store is never reinitialized.
+    state_root, home, _usage = _seeded_state(tmp_path)
+    with _db_connect(state_root) as conn:
+        conn.execute("DROP TABLE generations")
+        conn.commit()
+    _assert_refuses_everywhere(state_root, home)
+    _assert_refuses_everywhere(state_root, home)
+
+    state_root, home = tmp_path / "lost" / "state", tmp_path / "lost" / "home"
+    home.mkdir(parents=True)
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+    first = _sync(state_root, home, tmp_path / "nosessions")
+    assert first.returncode == 0, (first.stdout, first.stderr)
+    _db_exec(state_root, "DELETE FROM meta WHERE key='stream_id'")
+    _assert_refuses_everywhere(state_root, home)
+    _assert_refuses_everywhere(state_root, home)
+
+
+def test_reader_snapshot_survives_writer_commit_and_checkpoint(
+        tmp_path: Path):
+    # Finding 2: the reader holds ONE read transaction across a writer
+    # commit+checkpoint (TRUNCATE): paused after the generations SELECT,
+    # it still verifies and serves ONLY the seq 1 snapshot, rc 0 — no
+    # CorruptStateError. A fresh reader afterwards sees seq 2.
+    from swarph_cli.usage import load_pool_map
+    state_root, home, usage_dir = _seeded_state(tmp_path)
+    reader = gen._connect_reader(_db_path(state_root))
+    try:
+        meta, gen_rows, file_rows, mark = gen._read_all(reader)
+        assert [row[0] for row in gen_rows] == [1]
+        pool_map = load_pool_map(None)
+        staged = gen.stage_inputs(usage_dir, pool_map)
+        entry = gen.commit(usage_dir, pool_map, gen.now(), staged)
+        assert entry["seq"] == 2
+        summary = gen._verify_loaded(meta, gen_rows, file_rows, mark,
+                                     moment=gen.now())
+        assert summary["latest_seq"] == 1
+        files_by_seq: dict = {}
+        for file_row in file_rows:
+            files_by_seq.setdefault(file_row[0], []).append(file_row)
+        wanted, wanted_files = gen._select_target(
+            gen_rows, files_by_seq)
+        _entry, bundle = gen._assemble_bundle(summary["stream_id"],
+                                              wanted, wanted_files)
+        assert bundle["seq"] == 1
+        reader.execute("COMMIT;")
+    finally:
+        try:
+            reader.close()
+        except sqlite3.Error:
+            pass
+    fresh_entry, fresh_bundle = gen.load_committed(usage_dir)
+    assert fresh_bundle["seq"] == 2
+
+
+def test_precommit_ancestor_fsync_eio_fails_rc1_no_generation(
+        tmp_path: Path, monkeypatch, capsys):
+    # Finding 4: an EIO on the pre-commit ancestor barrier during a
+    # CLI-path sync on a fresh root is rc 1 with no generation — the
+    # sync prints its single null outcome and commits nothing. The
+    # fault injection needs the in-process CLI path (a subprocess
+    # cannot see the patched barrier).
+    from swarph_cli.commands.usage import _build_parser, _run_sync
+    from swarph_cli.usage import muse as muse_reader
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    monkeypatch.delenv("MESH_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("MESH_GATEWAY_TOKEN", raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(muse_reader, "refresh",
+                        lambda directory: "Muse skipped (binary not found)")
+
+    def fail_barrier(path):
+        raise OSError("injected ancestor EIO")
+
+    monkeypatch.setattr(gen, "_fsync_dir", fail_barrier)
+    parser = _build_parser()
+    args = parser.parse_args(
+        ["sync", "--codex-sessions", str(tmp_path / "nosessions"),
+         "--as", "testcell", "--state-root", str(state_root), "--json"])
+    rc = _run_sync(args)
+    captured = capsys.readouterr()
+    assert rc == 1, (captured.out, captured.err)
+    assert not GEN_LINE.search(captured.out), captured.out
+    null_doc = json.loads(captured.out.strip().splitlines()[-1])
+    assert null_doc == {"generation_id": None,
+                        "reason": "commit failed"}, captured.out
+    assert not (state_root / "usage" / "generations.db").exists()
+    view = _generation(state_root, home)
+    assert view.returncode == 2, view.stdout
+    assert "no committed generation" in view.stderr
+
+
+def test_orphan_file_row_refuses_everywhere(tmp_path: Path):
+    # Finding 5: a generation_files row with no generation row (FK
+    # check) refuses rc 2 on every surface.
+    state_root, home, _usage = _seeded_state(tmp_path)
+    _db_exec(state_root,
+             "INSERT INTO generation_files(seq, name, kind, state)"
+             " VALUES (99, 'evil.json', 'pool', 'absent')")
+    _assert_refuses_everywhere(state_root, home,
+                               sync_message="foreign_key_check")
+
+
+def test_invalid_reason_update_breaks_digest_and_hides_reason(
+        tmp_path: Path):
+    # Finding 5: invalid_reason is digest-bound — an UPDATE that edits
+    # it breaks record_digest (rc 2), and the tampered reason is never
+    # emitted.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    (usage_dir).mkdir(parents=True, exist_ok=True)
+    (usage_dir / "openai.json").write_text("{not json", encoding="utf-8")
+    seed = _sync(state_root, home, tmp_path / "nosessions")
+    assert seed.returncode == 0, (seed.stdout, seed.stderr)
+    record = _read_bundle(state_root, 1)["files"]["openai.json"]
+    assert record["state"] == "invalid"
+    _db_exec(state_root,
+             "UPDATE generation_files SET invalid_reason='DIFFERENT' "
+             "WHERE seq=1 AND kind='pool' AND name='openai.json'")
+    view = _generation(state_root, home, "--json")
+    assert view.returncode == 2, view.stdout
+    assert "digest" in view.stderr.lower(), view.stderr
+    assert "DIFFERENT" not in view.stdout + view.stderr
+    listing = _generation(state_root, home, "--list")
+    assert listing.returncode == 2, listing.stdout
+    assert "DIFFERENT" not in listing.stdout + listing.stderr
+    blocked = _sync(state_root, home, tmp_path / "nosessions")
+    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
+    assert "DIFFERENT" not in blocked.stdout + blocked.stderr
+
+
+def test_reader_sees_live_wal_consistently(tmp_path: Path, monkeypatch):
+    # Policy 3: a committed-but-uncheckpointed generation stays
+    # visible: a reader in its own transaction serves the WAL
+    # generation consistently, and the -wal bytes are unchanged after.
+    # (The checkpoint-overlap snapshot pin is
+    # test_reader_snapshot_survives_writer_commit_and_checkpoint.)
+    state_root, home, usage_dir = _seeded_state(tmp_path)
+    holder = sqlite3.connect(str(_db_path(state_root)))
+    try:
+        holder.execute("BEGIN;")
+        holder.execute("SELECT count(*) FROM generations").fetchone()
+        monkeypatch.setattr(gen, "_checkpoint_wal", lambda conn: None)
+        second = _sync(state_root, home, tmp_path / "nosessions")
+        assert second.returncode == 0, (second.stdout, second.stderr)
+        assert GEN_LINE.search(second.stdout), second.stdout
+        wal_path = usage_dir / "generations.db-wal"
+        assert wal_path.exists(), "the uncheckpointed commit keeps a -wal"
+        wal_bytes = wal_path.read_bytes()
+        assert len(wal_bytes) > 0
+        entry, bundle = gen.load_committed(usage_dir)
+        assert bundle["seq"] == 2
+        assert entry["generation_id"].endswith(":2")
+        assert wal_path.read_bytes() == wal_bytes
+        holder.execute("COMMIT;")
+    finally:
+        holder.close()
+
+
+def _restore_mark(state_root: Path, home: Path):
+    return _cli("generation", "--restore-mark",
+                state_root=state_root, home=home)
+
+
+def _restore_rotate(state_root: Path, home: Path):
+    return _cli("generation", "--restore-rotate",
+                state_root=state_root, home=home)
+
+
+def _assert_restore_pending_everywhere(state_root: Path, home: Path,
+                                      sessions: Path) -> None:
+    view = _generation(state_root, home)
+    assert view.returncode == 2, view.stdout
+    assert "restore pending" in view.stderr, view.stderr
+    listing = _generation(state_root, home, "--list")
+    assert listing.returncode == 2, listing.stdout
+    assert "restore pending" in listing.stderr, listing.stderr
+    by_seq = _generation(state_root, home, "--seq", "1")
+    assert by_seq.returncode == 2, by_seq.stdout
+    assert "restore pending" in by_seq.stderr, by_seq.stderr
+    blocked = _sync(state_root, home, sessions, as_json=True)
+    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
+    assert not GEN_LINE.search(blocked.stdout), blocked.stdout
+    null_doc = json.loads(blocked.stdout.strip().splitlines()[-1])
+    assert null_doc == {"generation_id": None,
+                        "reason": "generation state corrupt"}, blocked.stdout
+    assert "restore pending" in blocked.stderr, blocked.stderr
+
+
+def test_restore_mark_blocks_everything_until_rotate(tmp_path: Path):
+    # Policy 6: --restore-mark refuses sync/view/list/--seq (rc 2
+    # "restore pending", one null JSON outcome on sync); a second mark
+    # refuses; the rotate admits the installed DB (here the live one)
+    # and the next sync commits max+1 under a fresh stream.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+    first = _sync(state_root, home, tmp_path / "nosessions")
+    assert first.returncode == 0, (first.stdout, first.stderr)
+    old_id = GEN_LINE.search(first.stdout).group(1)
+
+    marked = _restore_mark(state_root, home)
+    assert marked.returncode == 0, (marked.stdout, marked.stderr)
+    assert (usage_dir / "generations.restore-pending").is_file()
+    _assert_restore_pending_everywhere(state_root, home,
+                                       tmp_path / "nosessions")
+
+    again = _restore_mark(state_root, home)
+    assert again.returncode == 2, (again.stdout, again.stderr)
+    assert "already pending" in again.stderr, again.stderr
+
+    rotated = _restore_rotate(state_root, home)
+    assert rotated.returncode == 0, (rotated.stdout, rotated.stderr)
+    view = _generation(state_root, home, "--seq", "1")
+    assert view.returncode == 0, view.stderr
+    assert old_id in view.stdout, (old_id, view.stdout)
+
+    second = _sync(state_root, home, tmp_path / "nosessions")
+    assert second.returncode == 0, (second.stdout, second.stderr)
+    match = GEN_LINE.search(second.stdout)
+    assert match and int(match.group(2)) == 2, second.stdout
+    new_id = match.group(1)
+    assert new_id.partition(":")[0] != old_id.partition(":")[0]
+    assert new_id.endswith(":2")
+    listing = _generation(state_root, home, "--list")
+    assert listing.returncode == 0, listing.stderr
+    ids = [row["generation_id"]
+           for row in json.loads(listing.stdout)["generations"]]
+    assert ids == [old_id, new_id], ids
+
+
+def test_restore_marker_plus_earlier_backup_refuses_until_rotate(
+        tmp_path: Path):
+    # Policy 6: mark, then install a consistent backup of an EARLIER
+    # state out of band: everything stays rc 2 until the rotate, which
+    # admits it; restored rows keep their ORIGINAL ids and the next
+    # sync commits max+1 under the NEW stream.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+    first = _sync(state_root, home, tmp_path / "nosessions")
+    assert first.returncode == 0, (first.stdout, first.stderr)
+    first_id = GEN_LINE.search(first.stdout).group(1)
+    import shutil as _shutil
+    backup = tmp_path / "backup.db"
+    _shutil.copyfile(_db_path(state_root), backup)
+    second = _sync(state_root, home, tmp_path / "nosessions")
+    assert second.returncode == 0, (second.stdout, second.stderr)
+    assert _latest_seq(state_root) == 2
+
+    marked = _restore_mark(state_root, home)
+    assert marked.returncode == 0, (marked.stdout, marked.stderr)
+    # Out-of-band install of the earlier backup.
+    _shutil.copyfile(backup, _db_path(state_root))
+    _assert_restore_pending_everywhere(state_root, home,
+                                       tmp_path / "nosessions")
+
+    rotated = _restore_rotate(state_root, home)
+    assert rotated.returncode == 0, (rotated.stdout, rotated.stderr)
+    assert not (usage_dir / "generations.restore-pending").exists()
+    view = _generation(state_root, home, "--seq", "1")
+    assert view.returncode == 0, view.stderr
+    assert first_id in view.stdout, (first_id, view.stdout)
+
+    third = _sync(state_root, home, tmp_path / "nosessions")
+    assert third.returncode == 0, (third.stdout, third.stderr)
+    match = GEN_LINE.search(third.stdout)
+    assert match and int(match.group(2)) == 2, third.stdout
+    new_id = match.group(1)
+    assert new_id.partition(":")[0] != first_id.partition(":")[0]
+    listing = _generation(state_root, home, "--list")
+    assert listing.returncode == 0, listing.stderr
+    ids = [row["generation_id"]
+           for row in json.loads(listing.stdout)["generations"]]
+    assert ids == [first_id, new_id], ids
+
+
+def test_restore_rotate_on_corrupt_install_keeps_marker(tmp_path: Path):
+    # Policy 6: rotate on a corrupt installed DB refuses rc 2 and the
+    # marker STAYS (a retry refuses again); sync also stays refused.
+    state_root, home, _usage = _seeded_state(tmp_path)
+    marked = _restore_mark(state_root, home)
+    assert marked.returncode == 0, (marked.stdout, marked.stderr)
+    with open(_db_path(state_root), "r+b") as handle:
+        handle.truncate(64)
+    rotated = _restore_rotate(state_root, home)
+    assert rotated.returncode == 2, (rotated.stdout, rotated.stderr)
+    assert (state_root / "usage" / "generations.restore-pending").is_file()
+    again = _restore_rotate(state_root, home)
+    assert again.returncode == 2, (again.stdout, again.stderr)
+    blocked = _sync(state_root, home, tmp_path / "nosessions")
+    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
+
+
+def test_restore_rotate_without_installed_backup_refuses(tmp_path: Path):
+    # Policy 6: rotate with a pending mark but no installed backup
+    # refuses rc 2, and the marker STAYS.
+    state_root, home, _usage = _seeded_state(tmp_path)
+    marked = _restore_mark(state_root, home)
+    assert marked.returncode == 0, (marked.stdout, marked.stderr)
+    _db_path(state_root).unlink()
+    rotated = _restore_rotate(state_root, home)
+    assert rotated.returncode == 2, (rotated.stdout, rotated.stderr)
+    assert "no installed" in rotated.stderr, rotated.stderr
+    assert (state_root / "usage" / "generations.restore-pending").is_file()
+    view = _generation(state_root, home)
+    assert view.returncode == 2, view.stdout
+    assert "restore pending" in view.stderr, view.stderr
+
+
+def test_restore_rotate_without_marker_refuses(tmp_path: Path):
+    # Policy 6: rotate with no pending mark refuses rc 2.
+    state_root, home, _usage = _seeded_state(tmp_path)
+    rotated = _restore_rotate(state_root, home)
+    assert rotated.returncode == 2, (rotated.stdout, rotated.stderr)
+    assert "no generation restore is pending" in rotated.stderr
+    view = _generation(state_root, home)
+    assert view.returncode == 0, view.stderr
+
+
+# ── pin: finding B — strict derived values + map duplicates ──────────────
+
+def test_out_of_range_pool_values_quarantined_never_ok(tmp_path: Path):
+    # Finding B: percentage/fraction inputs out of range (or deriving
+    # a non-finite value) are NOT ok rows — derivation skips the
+    # window exactly like a missing one, in show and view alike. The
+    # evidence still commits (sync rc 0) and no Infinity/NaN token is
+    # ever emitted.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    (usage_dir / "openai.json").write_text(json.dumps({
+        "provider": "openai", "source": "test", "read_at": read_at,
+        "windows": {"week": {"used_percentage": 150.0,
+                             "resets_at": resets}}}), encoding="utf-8")
+    (usage_dir / "google.json").write_text(json.dumps({
+        "provider": "google-antigravity", "source": "test",
+        "read_at": read_at,
+        "quota": {"session": {"remaining_fraction": 1e308,
+                              "reset_time": resets}}}), encoding="utf-8")
+    proc = _sync(state_root, home, tmp_path / "nosessions")
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    assert "Infinity" not in proc.stdout and "-Infinity" not in proc.stdout
+    assert _latest_seq(state_root) == 1
+
+    view = _generation(state_root, home, "--json")
+    assert view.returncode == 0, view.stderr
+    assert "Infinity" not in view.stdout
+    assert "-Infinity" not in view.stdout
+    doc = json.loads(view.stdout)
+    by_pool = {row["pool"]: row for row in doc["rows"]}
+    assert by_pool["OpenAI"]["status"] == "missing", by_pool["OpenAI"]
+    assert by_pool["OpenAI"]["used_pct"] is None
+    assert by_pool["Antigravity"]["status"] == "missing"
+    assert by_pool["Antigravity"]["used_pct"] is None
+    show = _show(state_root, home, tmp_path / "nosessions", "--json")
+    assert show.returncode == 0, show.stderr
+    show_doc = json.loads(show.stdout)
+    assert [r for r in show_doc["rows"]
+            if r["pool"] in ("OpenAI", "Antigravity")] == [
+        r for r in doc["rows"] if r["pool"] in ("OpenAI", "Antigravity")]
+
+
+def test_dup_key_local_pool_map_fails_sync(tmp_path: Path):
+    # Finding B: a dup-key .pools.local.json fails the sync as
+    # pool-map-unreadable (rc 1) with no generation committed.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+    (usage_dir / ".pools.local.json").write_text(
+        '{"stale_after_hours": 6, "stale_after_hours": 6, "pools": []}',
+        encoding="utf-8")
+    proc = _sync(state_root, home, tmp_path / "nosessions", as_json=True)
+    assert proc.returncode == 1, (proc.stdout, proc.stderr)
+    assert "pool map unreadable" in proc.stderr
+    assert "duplicate key" in proc.stderr, proc.stderr
+    assert not _db_path(state_root).exists()
+    null_doc = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert null_doc == {"generation_id": None,
+                        "reason": "pool map unreadable"}
+
+
+def test_stored_map_dup_member_refuses_view(tmp_path: Path):
+    # Finding B: a duplicate pools member in a STORED pool map refuses
+    # rc 2 — history parses the stored bytes with the same rejection.
+    state_root, home, _usage = _seeded_state(tmp_path)
+
+    def duplicate_pool(bundle):
+        pool_map = dict(bundle["pool_map"])
+        pools = list(pool_map["pools"])
+        pools.append(dict(pools[0]))
+        pool_map["pools"] = pools
+        bundle["pool_map"] = pool_map
+        bundle["pool_map_digest"] = gen.pool_map_digest(pool_map)
+        return bundle
+
+    _db_resign(state_root, 1, duplicate_pool)
+    view = _generation(state_root, home)
+    assert view.returncode == 2, view.stdout
+    assert "duplicates pool" in view.stderr, view.stderr
+    listing = _generation(state_root, home, "--list")
+    assert listing.returncode == 2, listing.stdout
+    blocked = _sync(state_root, home, tmp_path / "nosessions")
+    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
+
+
+# ── pin: finding C — producer microsecond precision ─────────────────────
+
+def test_codex_rollout_microsecond_pins(tmp_path: Path):
+    # Finding C: genuine rollout inputs keep microseconds through the
+    # real sync path — the committed view rows carry the exact read
+    # and reset strings.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    sessions = tmp_path / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    base = datetime.now(timezone.utc).replace(microsecond=0)
+    read_stamp = base.strftime("%Y-%m-%dT%H:%M:%S") + ".123456Z"
+    reset_stamp = (base + timedelta(days=30)).strftime(
+        "%Y-%m-%dT%H:%M:%S") + ".654321Z"
+    target = sessions / "rollout-2026-01-01T00-00-00-gen.jsonl"
+    target.write_text(json.dumps({
+        "timestamp": read_stamp, "type": "token_count",
+        "payload": {"rate_limits": {
+            "primary": {"used_percent": 42.0, "window_minutes": 10080,
+                        "resets_at": reset_stamp}}},
+    }) + "\n", encoding="utf-8")
+    moment = datetime.now(timezone.utc).timestamp()
+    os.utime(target, (moment, moment))
+    proc = _sync(state_root, home, sessions)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    assert _db_path(state_root).is_file()
+    view = _generation(state_root, home, "--json")
+    assert view.returncode == 0, view.stderr
+    rows = [r for r in json.loads(view.stdout)["rows"]
+            if r.get("pool") == "OpenAI" and r["status"] == "ok"]
+    assert rows, view.stdout
+    assert all(r["read_at"] == read_stamp for r in rows), rows
+    assert all(r["resets_at"] == reset_stamp for r in rows), rows
+    raw = json.loads(
+        (state_root / "usage" / "openai.json").read_text(encoding="utf-8"))
+    assert raw["read_at"] == read_stamp, raw
+    assert raw["windows"]["week"]["resets_at"] == reset_stamp, raw
+
+
+def test_opencode_timer_microsecond_pins(tmp_path: Path):
+    # Finding C: genuine opencode timer inputs keep microseconds —
+    # whole-second timer bodies still render byte-identically (see the
+    # unchanged whole-second pins elsewhere in this file).
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    base = datetime.now(timezone.utc).replace(microsecond=0)
+    read_stamp = base.strftime("%Y-%m-%dT%H:%M:%S") + ".123456Z"
+    reset_stamp = (base + timedelta(days=30)).strftime(
+        "%Y-%m-%dT%H:%M:%S") + ".654321Z"
+    timer = _write_timer(tmp_path / "timer.json", read_stamp, reset_stamp)
+    proc = _sync(state_root, home, tmp_path / "nosessions",
+                 opencode_file=timer)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    view = _generation(state_root, home, "--json")
+    assert view.returncode == 0, view.stderr
+    rows = [r for r in json.loads(view.stdout)["rows"]
+            if r.get("pool") == "opencode" and r["status"] == "ok"]
+    assert rows, view.stdout
+    assert all(r["read_at"] == read_stamp for r in rows), rows
+    assert all(r["resets_at"] == reset_stamp for r in rows), rows
+
+
+def test_same_second_microsecond_reads_both_advance(tmp_path: Path):
+    # Finding C: two rollout readings in the same second differing
+    # only in microseconds both advance — the second sync's view shows
+    # the newer pct with the newer microsecond read_at.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    sessions = tmp_path / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    base = datetime.now(timezone.utc).replace(microsecond=0)
+    stamp = base.strftime("%Y-%m-%dT%H:%M:%S")
+    resets_epoch = int((base + timedelta(days=30)).timestamp())
+    target = sessions / "rollout-2026-01-01T00-00-00-gen.jsonl"
+    target.write_text(_rate_limits_event(
+        used_weekly=10.0, resets_epoch=resets_epoch,
+        timestamp=stamp + ".111111Z") + "\n", encoding="utf-8")
+    first = _sync(state_root, home, sessions)
+    assert first.returncode == 0, (first.stdout, first.stderr)
+    target.write_text(_rate_limits_event(
+        used_weekly=20.0, resets_epoch=resets_epoch,
+        timestamp=stamp + ".222222Z") + "\n", encoding="utf-8")
+    moment = datetime.now(timezone.utc).timestamp()
+    os.utime(target, (moment, moment))
+    second = _sync(state_root, home, sessions)
+    assert second.returncode == 0, (second.stdout, second.stderr)
+    view = _generation(state_root, home, "--json")
+    assert view.returncode == 0, view.stderr
+    rows = [r for r in json.loads(view.stdout)["rows"]
+            if r.get("pool") == "OpenAI" and r["window"] == "week"]
+    assert rows, view.stdout
+    assert rows[0]["used_pct"] == 20.0, rows
+    assert rows[0]["read_at"] == stamp + ".222222Z", rows
+
+
+# ── pin: finding D — one outcome after the lock, primary rc kept ─────────
+
+def test_corrupt_plus_release_failure_single_null_rc2(
+        tmp_path, monkeypatch, capsys):
+    # Finding D: a corrupt-state refusal (rc 2) plus an injected
+    # lock-release OSError keeps rc EXACTLY 2 with exactly ONE null
+    # JSON outcome — the release failure is a stderr cleanup note only.
+    rc, state_root, home = _run_sync_in_process(tmp_path, monkeypatch)
+    assert rc == 0
+    capsys.readouterr()
+    with open(_db_path(state_root), "wb") as handle:
+        handle.write(b"\x00\x01not a database")
+
+    def fail_release(_handle):
+        raise OSError("injected lock release failure")
+
+    monkeypatch.setattr(gen, "_flock_release", fail_release)
+    parser_rc = _run_sync_in_process(tmp_path, monkeypatch, "--json")
+    rc, _state, _home = parser_rc
+    captured = capsys.readouterr()
+    assert rc == 2, (captured.out, captured.err)
+    assert not GEN_LINE.search(captured.out), captured.out
+    tuples = [json.loads(line) for line in captured.out.splitlines()
+              if line.startswith("{")]
+    assert len(tuples) == 1, captured.out
+    assert tuples[0] == {"generation_id": None,
+                         "reason": "generation state corrupt"}, captured.out
+    assert "cannot release lock" in captured.err, captured.err
