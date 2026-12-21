@@ -52,6 +52,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -63,6 +64,14 @@ except ImportError:  # pragma: no cover - floor is 3.10
 _PACKAGE = "swarph_cli.usage"
 _POOLS_FILENAME = "pools.json"
 _LOCAL_OVERRIDE = ".pools.local.json"
+#: Pool-file namespace vs input namespace (card #2126 A6): input-kind
+#: names live here and are DISJOINT from pool filenames. The pool-map
+#: validator (input AND stored-history read, same schema function)
+#: rejects pool file names that collide with this set, so a reserved
+#: name is the input, handled once — never a pool file.
+RESERVED_INPUT_NAMES = ("xai-key-map.json",)
+#: Pool filenames: visible, suffixed, no separators (card #2126 A6).
+_POOL_FILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.json")
 SNAPSHOT_NAME = ".usage-last-seen.json"
 
 #: User crontab. Every 4h stays inside the 6h STALE mark (age > 6h).
@@ -127,7 +136,14 @@ def _validate_stale_after_hours(stale, label: str) -> None:
     # NaN and ±inf pass the isinstance check (they are floats) but
     # `age_h > nan` is never true, so a days-old reading stayed status ok.
     # Non-positive thresholds are not a duration.
-    if not math.isfinite(stale):
+    # Card #2126 A6: a huge int (10**400) overflows float() — it is
+    # accepted here (never a traceback) and derivation degrades it to
+    # always-STALE (row non-ok).
+    try:
+        finite = math.isfinite(float(stale))
+    except (OverflowError, ValueError, ArithmeticError):
+        return
+    if not finite:
         raise ValueError(
             f"{label}: stale_after_hours must be finite "
             f"(not NaN or infinite)")
@@ -152,11 +168,20 @@ def _loads_pool_map(text: str) -> dict:
 
 
 def _validate_pool_map(data, *, where: str) -> dict:
-    """Shape-check a pool map; ValueError names the bad entry, never KeyError."""
+    """Shape-check a pool map; ValueError names the bad entry, never KeyError.
+
+    Card #2126 A6: pool file names live in a namespace DISJOINT from
+    input-kind names — hidden dotfiles, names outside
+    ``^[A-Za-z0-9][A-Za-z0-9._-]*\\.json$``, names colliding with the
+    reserved input set, duplicate names across pools, and path
+    separators are all rejected here, for the input map AND the
+    stored-history read (same schema function).
+    """
     if not isinstance(data, dict) or not isinstance(data.get("pools"), list):
         raise ValueError(f"pool map {where} has no pools list")
     _validate_stale_after_hours(data.get("stale_after_hours", 6), f"pool map {where}")
     seen_names = set()
+    seen_files: dict = {}
     for index, entry in enumerate(data["pools"]):
         label = f"pool map {where} entry #{index}"
         if not isinstance(entry, dict):
@@ -195,7 +220,30 @@ def _validate_pool_map(data, *, where: str) -> dict:
                             f"{label} ({name}): {key!r} holds "
                             f"a duplicate entry {item!r}")
                     seen_items.add(item)
+                    if key == "files":
+                        _validate_pool_filename(
+                            item, label, name, where, seen_files)
     return data
+
+
+def _validate_pool_filename(item: str, label: str, pool: str, where: str,
+                            seen_files: dict) -> None:
+    """One pool file name: visible, suffixed, unreserved, unshared."""
+    if ("/" in item or "\\" in item or item.startswith(".")
+            or not _POOL_FILE_RE.fullmatch(item)):
+        raise ValueError(
+            f"{label} ({pool}): pool map {where} file {item!r} is not "
+            f"a pool filename (must match "
+            f"{_POOL_FILE_RE.pattern!r}, never a dotfile)")
+    if item in RESERVED_INPUT_NAMES:
+        raise ValueError(
+            f"{label} ({pool}): pool map {where} file {item!r} is "
+            f"a reserved input name, not a pool file")
+    if item in seen_files:
+        raise ValueError(
+            f"{label} ({pool}): pool map {where} file {item!r} is "
+            f"already listed by pool {seen_files[item]!r}")
+    seen_files[item] = pool
 
 
 def load_pool_map(usage_dir: "str | Path | None" = None) -> dict:
@@ -369,14 +417,54 @@ def _pool_files(usage_dir: Path) -> list:
     return [p for p in entries if p.name != "grok-billing.json" and not p.name.startswith(".") and p.is_file()]
 
 
+def _safe_stale_hours(raw) -> float:
+    """A floatable map-default staleness threshold.
+
+    Card #2126 A6: a huge int (``10**400``) whose ``float()`` overflows
+    degrades to always-STALE (never a traceback). Only the map-level
+    default flows through here; per-pool thresholds stay exact in the
+    row (see ``_producer_fields``).
+    """
+    try:
+        stale_h = float(raw)
+    except (OverflowError, ValueError, TypeError):
+        return float("-inf")
+    if isinstance(stale_h, float) and not math.isfinite(stale_h):
+        return float("-inf")
+    return stale_h
+
+
+def _threshold_exceeded(age_h: float, shown) -> bool:
+    """True when the reading outlives its threshold — or has none.
+
+    Card #2126 A6: an unrepresentable threshold (None, or a huge int
+    whose ``float()`` overflows) conservatively reads STALE, never a
+    traceback.
+    """
+    if shown is None:
+        return True
+    try:
+        return age_h > float(shown)
+    except (OverflowError, ValueError, TypeError, ArithmeticError):
+        return True
+
+
 def _producer_fields(pool: dict, default_stale_h: float) -> dict:
     producer = pool.get("producer")
-    try:
-        stale_h = float(pool.get("stale_after_hours", default_stale_h))
-    except (OverflowError, ValueError, TypeError):
-        stale_h = float(default_stale_h)
-    if not math.isfinite(stale_h):
-        stale_h = float(default_stale_h)
+    raw = pool.get("stale_after_hours", default_stale_h)
+    # The row carries the EXACT configured threshold (a huge int is
+    # exact and JSON-safe); an unrepresentable one (NaN/inf, garbage)
+    # carries null and derives STALE via _threshold_exceeded.
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        shown = None
+    else:
+        try:
+            finite = math.isfinite(float(raw))
+        except (OverflowError, ValueError, ArithmeticError):
+            shown = raw if isinstance(raw, int) else None
+        else:
+            shown = raw if finite else None
+    stale_h = shown
     return {
         "producer": producer,
         "producer_live": pool.get("producer_live", bool(producer)),
@@ -406,7 +494,10 @@ def collect_rows(*, usage_dir=None, pool_map, now: "datetime | None" = None,
     if in_memory and xai_key_map_info is None:
         xai_key_map_info = ("absent", None)
     moment = now or datetime.now(timezone.utc)
-    default_stale_h = float(pool_map.get("stale_after_hours", 6))
+    # Card #2126 A6: an overflowing map default degrades to
+    # always-STALE (never an OverflowError traceback), matching show.
+    default_stale_h = _safe_stale_hours(
+        pool_map.get("stale_after_hours", 6))
     prev_map = (snapshot or {}).get("readings")
     if not isinstance(prev_map, dict):
         prev_map = {}
@@ -491,7 +582,9 @@ def collect_rows(*, usage_dir=None, pool_map, now: "datetime | None" = None,
             age_h = (moment - read_at).total_seconds() / 3600.0 if read_at else None
             # A reading stamped in the future (negative age) is skew, not
             # current data: never fresh, whatever the cadence says.
-            stale = age_h is None or age_h < 0 or age_h > producer["stale_after_hours"]
+            stale = (age_h is None or age_h < 0
+                     or _threshold_exceeded(age_h,
+                                            producer["stale_after_hours"]))
             resets_in_h = ((resets_at - moment).total_seconds() / 3600.0
                            if resets_at else None)
             row = {

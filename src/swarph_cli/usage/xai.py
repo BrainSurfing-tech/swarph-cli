@@ -85,7 +85,15 @@ def _billing_request(team_id, route, key, payload=None):
 
 
 def _money(value):
-    if type(value) not in (int, Decimal, float) or not math.isfinite(float(value)) or value < 0:
+    # Card #2126 A6: a huge int (10**400) overflowing float() is an
+    # invalid amount (ValueError), never an unhandled OverflowError.
+    if type(value) not in (int, Decimal, float):
+        raise ValueError("invalid USD amount")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError, ArithmeticError):
+        raise ValueError("invalid USD amount") from None
+    if not math.isfinite(number) or value < 0:
         raise ValueError("invalid USD amount")
     return Decimal(str(value)) if isinstance(value, float) else Decimal(value)
 
@@ -256,6 +264,16 @@ def report_run(usage_dir, provider, cell, model, input_tokens, output_tokens, co
         raise XaiError("cannot append the private xAI run ledger") from None
 
 
+def _dup_key_map_hook(pairs):
+    """Duplicate-key rejection for the key map (card #2126 A7)."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate key {key!r}")
+        obj[key] = value
+    return obj
+
+
 def _validate_key_mapping(mapping, cells):
     """Shape rules for the key->cell attribution map; None when invalid.
 
@@ -300,7 +318,11 @@ def read_key_map(path, cells):
         # the unattributed rows; binding megabytes is not evidence).
         return ("invalid", None, None)
     try:
-        parsed = json.loads(raw)
+        # Card #2126 A7: duplicate keys are rejected BEFORE
+        # canonicalizing — a duplicate-UUID map is invalid state, never
+        # last-wins present-with-attribution. (The mapping-shape check
+        # below still guards case-variant dupes the parser cannot see.)
+        parsed = json.loads(raw, object_pairs_hook=_dup_key_map_hook)
     except (ValueError, TypeError, RecursionError):
         return ("invalid", raw, None)
     if _validate_key_mapping(parsed, cells) is None:

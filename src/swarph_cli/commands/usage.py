@@ -216,11 +216,26 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--restore-mark", action="store_true",
                         help="generation: mark a supported restore "
                              "(refuses sync/view/list until --restore-rotate "
-                             "admits the installed backup).")
+                             "admits the installed backup). Supported "
+                             "procedure: (1) stop producers AND consumers "
+                             "first; (2) --restore-mark on the SAME "
+                             "--state-root; (3) install a CONSISTENT "
+                             "backup generations.db out of band (a DB "
+                             "taken with WAL handled: a checkpointed "
+                             "copy, or the db+-wal+-shm set together, "
+                             "never a torn set); (4) --restore-rotate on "
+                             "the same root; (5) consumers reconcile + "
+                             "rebind to the new current stream before "
+                             "resuming. Raw out-of-band replacement is "
+                             "unsupported, no rollback detection promised.")
     parser.add_argument("--restore-rotate", action="store_true",
                         help="generation: admit the installed backup "
                              "generations.db under a fresh stream "
-                             "(requires --restore-mark).")
+                             "(requires --restore-mark; same 5-step "
+                             "procedure, step 4: verifies the install, "
+                             "refuses future-dated evidence, mints a "
+                             "fresh current stream id, keeps restored "
+                             "rows under their original ids).")
     parser.add_argument("--team-id", help="read-xai: xAI API team UUID.")
     parser.add_argument("--export-file", help="read-grok: local billing export (default: <state-root>/usage-export/grok-billing.json).")
     parser.add_argument("--key-file", type=Path,
@@ -383,7 +398,8 @@ class _SyncOutcome:
 
 
 def _run_sync_body(args, usage_dir, *, usage_dir_preexists: bool,
-                   state_root_preexists: bool) -> _SyncOutcome:
+                   state_root_preexists: bool,
+                   created_chain=()) -> _SyncOutcome:
     """The sync work inside the flock: computes an outcome, prints nothing.
 
     Every return path builds an ``_SyncOutcome``; the SINGLE emit point
@@ -487,7 +503,8 @@ def _run_sync_body(args, usage_dir, *, usage_dir_preexists: bool,
         committed = _generation.commit(
             usage_dir, pool_map, started_at, staged,
             usage_dir_created=not usage_dir_preexists,
-            state_root_created=not state_root_preexists)
+            state_root_created=not state_root_preexists,
+            created_chain=created_chain)
     except _generation.ClockRegressionError as exc:
         outcome.rc = 2
         outcome.null_reason = "clock regression"
@@ -562,7 +579,8 @@ def _run_sync(args) -> int:
             outcome = _run_sync_body(
                 args, usage_dir,
                 usage_dir_preexists=usage_dir_preexists,
-                state_root_preexists=state_root_preexists)
+                state_root_preexists=state_root_preexists,
+                created_chain=tuple(lock.created_dirs))
     except _generation.GenerationError as exc:
         # Only the lock ACQUIRE can raise here (release errors are
         # recorded on the lock, never raised through the outcome path).
@@ -765,13 +783,19 @@ def _roster_push_status(args, usage_dir, *, dry_run, pool_map=None,
 def _run_generation_restore(args, usage_dir) -> int:
     """The SUPPORTED restore procedure (policy 6): mark, then rotate.
 
-    Both steps run under the sync flock. ``--restore-mark`` creates
-    the marker (rc 0; sync/view/list refuse rc 2 "restore pending"
-    until the rotate). ``--restore-rotate`` fully verifies the
-    operator-installed backup and admits it under a FRESH
-    ``current_stream_id`` (rc 0); a corrupt install refuses rc 2 and
-    the marker STAYS. Restored rows keep their ORIGINAL ids; the next
-    sync commits max+1 under the new stream.
+    (1) stop producers AND consumers first; (2) ``--restore-mark`` on
+    the SAME ``--state-root`` creates the marker (rc 0; sync/view/list
+    refuse rc 2 "restore pending" until the rotate); (3) install a
+    CONSISTENT backup generations.db out of band (WAL handled:
+    checkpointed copy or db+-wal+-shm together, never a torn set);
+    (4) ``--restore-rotate`` on the same root fully verifies the
+    install (future-dated evidence refuses rc 2, marker stays) and
+    admits it under a FRESH ``current_stream_id`` (rc 0; a corrupt
+    install refuses rc 2 and the marker STAYS; an already-applied
+    rotation verifies and only clears the marker); (5) consumers
+    reconcile + rebind to the new current stream before resuming.
+    Both steps run under the sync flock. Restored rows keep their
+    ORIGINAL ids; the next sync commits max+1 under the new stream.
     """
     try:
         with _generation.locked(usage_dir):
@@ -795,6 +819,13 @@ def _run_generation_restore(args, usage_dir) -> int:
         print("swarph usage generation: next: stop everything, install "
               "the consistent backup generations.db out of band, then run: "
               "swarph usage generation --restore-rotate")
+        return 0
+    if result.get("already_rotated"):
+        print(f"swarph usage generation: restore rotated: "
+              f"already rotated (stream {result['stream_id']} -> "
+              f"{result['current_stream_id']}, "
+              f"latest seq {result['latest_seq']} "
+              f"unchanged)")
         return 0
     print(f"swarph usage generation: restore rotated: "
           f"stream {result['stream_id']} -> "
@@ -850,9 +881,13 @@ def _run_generation(args) -> int:
         # controlled rc 2, never an Infinity/NaN token or a traceback.
         print(f"swarph usage generation: {exc}", file=sys.stderr)
         return 2
+    # Card #2126 A3: the view header names BOTH the origin stream
+    # (first era — "stream_id" stays the origin for compat) and the
+    # active stream new generations will carry.
     info = {"generation_id": bundle["generation_id"],
             "seq": bundle["seq"],
-            "stream_id": bundle["stream_id"],
+            "stream_id": bundle["origin_stream_id"],
+            "current_stream_id": bundle["current_stream_id"],
             "started_at": bundle["started_at"],
             "completed_at": bundle["completed_at"],
             "digest": bundle["content_digest"],
@@ -872,7 +907,9 @@ def _run_generation(args) -> int:
     else:
         print(f"swarph usage generation {bundle['generation_id']} "
               f"seq {bundle['seq']} completed_at {bundle['completed_at']} "
-              f"digest {bundle['content_digest']}")
+              f"digest {bundle['content_digest']} "
+              f"origin {bundle['origin_stream_id']} "
+              f"current {bundle['current_stream_id']}")
         print(render_table(rows), end="")
     return 0
 
