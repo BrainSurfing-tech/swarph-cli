@@ -151,6 +151,12 @@ GENERATION_COLUMNS = frozenset({
 GENERATION_FILE_COLUMNS = frozenset({
     "seq", "name", "kind", "state", "sha256", "length", "content",
     "invalid_reason"})
+#: Exact column order of the meta table (card #2126 round 7: the
+#: writer keeps the existing meta table via CREATE TABLE IF NOT
+#: EXISTS, so the rebuild exemption only admits an existing meta
+#: table with exactly these columns — any extra column, NOT NULL or
+#: nullable, is a foreign shape and refuses at the gate).
+META_COLUMNS = ("key", "value")
 #: Markers of the retired file store: never migrated, always refused.
 LEGACY_MANIFEST_NAME = "generation.json"
 LEGACY_DIRNAME = "generations"
@@ -1152,18 +1158,31 @@ def _generation_files_columns(conn) -> "set | None":
     return {row[1] for row in rows}
 
 
+def _meta_columns(conn) -> "list | None":
+    """The stored meta column names in order (None when absent)."""
+    try:
+        rows = conn.execute("PRAGMA table_info(meta)").fetchall()
+    except sqlite3.DatabaseError:
+        raise
+    if not rows:
+        return None
+    return [row[1] for row in rows]
+
+
 def _rebuild_shape_admits(meta: dict, columns: "set | None",
-                          files_columns: "set | None") -> bool:
+                          files_columns: "set | None",
+                          meta_columns: "list | None") -> bool:
     """Whether a proven-empty foreign shape may enter the rebuild path.
 
     The gate's rebuild exemption accepts iff the writer's
     normalization would produce exactly our DDL from that shape with
     zero rows: the handled set is exactly one foreign shape — our own
-    column sets without AUTOINCREMENT on the generations table — with
-    bootstrap-only meta (schema_version ABSENT or exactly the
-    supported version). A retired per-row stream column on either
-    table, or any other schema_version, is NOT normalized: it refuses
-    at the gate.
+    column sets without AUTOINCREMENT on the generations table, our
+    exact meta columns in order — with bootstrap-only meta
+    (schema_version ABSENT or exactly the supported version). A
+    retired per-row stream column on either table, any extra meta
+    column (NOT NULL or nullable), or any other schema_version, is
+    NOT normalized: it refuses at the gate.
     """
     if ("schema_version" in meta
             and meta["schema_version"] != str(SCHEMA_VERSION)):
@@ -1173,11 +1192,15 @@ def _rebuild_shape_admits(meta: dict, columns: "set | None",
     if (files_columns is not None
             and files_columns != GENERATION_FILE_COLUMNS):
         return False
+    if (meta_columns is not None
+            and list(meta_columns) != list(META_COLUMNS)):
+        return False
     return True
 
 
 def _foreign_shape_refusal(meta: dict, columns: "set | None",
-                           files_columns: "set | None") -> str:
+                           files_columns: "set | None",
+                           meta_columns: "list | None") -> str:
     """The gate refusal for a foreign DDL that may not rebuild.
 
     Names the first concrete cause: an unsupported schema_version
@@ -1195,6 +1218,10 @@ def _foreign_shape_refusal(meta: dict, columns: "set | None",
             and files_columns != GENERATION_FILE_COLUMNS):
         return ("unsupported store DDL (generation_files has an "
                 "unsupported shape)")
+    if (meta_columns is not None
+            and list(meta_columns) != list(META_COLUMNS)):
+        return ("unsupported store DDL (meta has an "
+                "unsupported shape)")
     return "unsupported store DDL (generations is not AUTOINCREMENT)"
 
 
@@ -1206,12 +1233,13 @@ def _admit_store_shape(conn, tables: set, meta: dict, gen_rows: list,
     Returns None when the shape admits, else the refusal detail.
     "empty-rebuild" is the writer-only escape: a proven-empty schema
     carrying exactly the one handled foreign shape (our own column
-    sets without AUTOINCREMENT on the generations table, bootstrap
-    meta) normalizes (the caller drops + recreates our DDL in its
-    writer transaction) instead of refusing; every other surface —
-    including view/list — refuses. The exemption is validated BEFORE
-    it is entered: a bad schema_version or a retired per-row stream
-    column on either table refuses at the gate with zero effects.
+    sets without AUTOINCREMENT on the generations table, our exact
+    meta columns in order, bootstrap meta) normalizes (the caller
+    drops + recreates our DDL in its writer transaction) instead of
+    refusing; every other surface — including view/list — refuses.
+    The exemption is validated BEFORE it is entered: a bad
+    schema_version, a retired per-row stream column on either table,
+    or any extra meta column refuses at the gate with zero effects.
 
     Proven-empty means: no generation rows, no file rows, no stream
     key of any kind, no high-water mark, meta keys within
@@ -1233,17 +1261,22 @@ def _admit_store_shape(conn, tables: set, meta: dict, gen_rows: list,
                else None)
     files_columns = (_generation_files_columns(conn)
                      if "generation_files" in tables else None)
+    meta_columns = (_meta_columns(conn) if "meta" in tables else None)
     foreign_shape = (
         (ddl is not None and "AUTOINCREMENT" not in ddl.upper())
         or (columns is not None and columns != GENERATION_COLUMNS)
         or (files_columns is not None
-            and files_columns != GENERATION_FILE_COLUMNS))
+            and files_columns != GENERATION_FILE_COLUMNS)
+        or (meta_columns is not None
+            and list(meta_columns) != list(META_COLUMNS)))
     if foreign_shape:
         if (allow_empty_rebuild and proven_empty
                 and _rebuild_shape_admits(meta, columns,
-                                          files_columns)):
+                                          files_columns,
+                                          meta_columns)):
             return "EMPTY-REBUILD"
-        return _foreign_shape_refusal(meta, columns, files_columns)
+        return _foreign_shape_refusal(meta, columns, files_columns,
+                                      meta_columns)
     if "generations" in tables and "sqlite_sequence" not in tables:
         return "unsupported store DDL (generations without sqlite_sequence)"
     if not gen_rows:

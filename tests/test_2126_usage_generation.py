@@ -3205,6 +3205,95 @@ def test_empty_non_autoincrement_schema_normalizes_to_seq1(tmp_path: Path):
     assert view.returncode == 0, view.stderr
 
 
+def _write_handled_empty_schema_extra_meta(state_root: Path, *,
+                                           not_null: bool) -> Path:
+    """The handled foreign shape plus one extra meta column, proven empty.
+
+    Stock-minus-AUTOINCREMENT generations, stock generation_files, no
+    schema_version row, zero rows, no mark — but meta carries
+    ``(extra, key, value)``: NOT NULL (the old rc 1 crash variant) or
+    nullable (the old silent-admit variant). Both are foreign shapes
+    and must refuse at the gate with zero effects.
+    """
+    usage_dir = state_root / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    extra_def = "extra TEXT NOT NULL" if not_null else "extra TEXT"
+    conn = sqlite3.connect(str(usage_dir / "generations.db"))
+    try:
+        conn.execute(f"CREATE TABLE meta({extra_def}, "
+                     "key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute(
+            "CREATE TABLE generations(seq INTEGER PRIMARY KEY, "
+            "generation_id TEXT NOT NULL UNIQUE, "
+            "started_at TEXT NOT NULL, completed_at TEXT NOT NULL, "
+            "content_digest TEXT NOT NULL, "
+            "record_digest TEXT NOT NULL UNIQUE, "
+            "prev_record_digest TEXT, pool_map_digest TEXT NOT NULL, "
+            "pool_map_json TEXT NOT NULL)")
+        conn.execute(
+            "CREATE TABLE generation_files(seq INTEGER NOT NULL "
+            "REFERENCES generations(seq), name TEXT NOT NULL, "
+            "kind TEXT NOT NULL, state TEXT NOT NULL, sha256 TEXT, "
+            "length INTEGER, content BLOB, invalid_reason TEXT, "
+            "PRIMARY KEY(seq, kind, name))")
+        conn.commit()
+    finally:
+        conn.close()
+    return usage_dir
+
+
+def test_empty_rebuild_extra_meta_not_null_refuses_gate(tmp_path: Path):
+    # Round 7(a): empty store, no schema_version, stock-minus-
+    # AUTOINCREMENT generations, meta(extra TEXT NOT NULL, key,
+    # value): the writer keeps meta via CREATE TABLE IF NOT EXISTS,
+    # so this shape must refuse rc 2 at the gate with zero effects —
+    # never the old rc 1 (NOT NULL constraint failed: meta.extra)
+    # after pool writes and roster PUTs. View/list refuse too.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    usage_dir = _write_handled_empty_schema_extra_meta(
+        state_root, not_null=True)
+    _write_openai(usage_dir, read_at, resets)
+    _assert_gate_refusal_zero_effects(
+        state_root, home, tmp_path / "nosessions",
+        sync_message="meta")
+
+
+def test_empty_rebuild_extra_meta_nullable_refuses_gate(tmp_path: Path):
+    # Round 7(b): same shape with a NULLABLE extra meta column: sync
+    # refuses rc 2 with zero effects — the foreign column is never
+    # silently admitted (no rc 0). View/list refuse too.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    usage_dir = _write_handled_empty_schema_extra_meta(
+        state_root, not_null=False)
+    _write_openai(usage_dir, read_at, resets)
+    _assert_gate_refusal_zero_effects(
+        state_root, home, tmp_path / "nosessions",
+        sync_message="meta")
+
+
+def test_empty_rebuild_exact_meta_still_normalizes_to_seq1(tmp_path: Path):
+    # Round 7(c) control: the legitimate EMPTY-REBUILD fixture (exact
+    # meta key/value, stock-minus-AUTOINCREMENT) still normalizes and
+    # mints seq 1.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    usage_dir = _write_handled_empty_schema(state_root)
+    _write_openai(usage_dir, read_at, resets)
+    proc = _sync(state_root, home, tmp_path / "nosessions")
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    match = GEN_LINE.search(proc.stdout)
+    assert match and int(match.group(2)) == 1, proc.stdout
+    assert _generation(state_root, home).returncode == 0
+
+
 # ── pin: round 6 Fix 1 — rebuild-gate precheck with zero effects ──────
 
 def _gate_snapshot(state_root: Path) -> dict:
