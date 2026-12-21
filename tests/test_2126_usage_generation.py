@@ -4483,3 +4483,150 @@ def test_fresh_root_recovery_mints_new_stream(tmp_path: Path):
     assert listing.returncode == 0, listing.stderr
     assert [row["generation_id"]
             for row in json.loads(listing.stdout)["generations"]] == [new_id]
+
+
+# ── pin: v13 — generated columns are a foreign shape (table_xinfo) ────
+
+def _write_handled_empty_schema_generated_meta(state_root: Path, *,
+                                               extra_def: str) -> Path:
+    """The handled foreign shape plus one extra GENERATED meta column.
+
+    Stock-minus-AUTOINCREMENT generations, stock generation_files,
+    the bootstrap schema_version row, zero rows, no mark — but meta
+    carries ``(key, value, extra GENERATED ...)``. PRAGMA table_info
+    HIDES the generated column
+    (the old read admitted this shape); table_xinfo exposes it with
+    hidden 2 (VIRTUAL) or 3 (STORED) and the gate refuses rc 2 with
+    zero effects.
+    """
+    usage_dir = state_root / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(usage_dir / "generations.db"))
+    try:
+        conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, "
+                     f"value TEXT NOT NULL, {extra_def})")
+        conn.execute("INSERT INTO meta(key, value) VALUES "
+                     "('schema_version', '4')")
+        conn.execute(
+            "CREATE TABLE generations(seq INTEGER PRIMARY KEY, "
+            "generation_id TEXT NOT NULL UNIQUE, "
+            "started_at TEXT NOT NULL, completed_at TEXT NOT NULL, "
+            "content_digest TEXT NOT NULL, "
+            "record_digest TEXT NOT NULL UNIQUE, "
+            "prev_record_digest TEXT, pool_map_digest TEXT NOT NULL, "
+            "pool_map_json TEXT NOT NULL)")
+        conn.execute(
+            "CREATE TABLE generation_files(seq INTEGER NOT NULL "
+            "REFERENCES generations(seq), name TEXT NOT NULL, "
+            "kind TEXT NOT NULL, state TEXT NOT NULL, sha256 TEXT, "
+            "length INTEGER, content BLOB, invalid_reason TEXT, "
+            "PRIMARY KEY(seq, kind, name))")
+        conn.commit()
+    finally:
+        conn.close()
+    return usage_dir
+
+
+def test_empty_rebuild_meta_extra_virtual_generated_refuses_gate(
+        tmp_path: Path):
+    # v13(a): meta(key, value, extra GENERATED ALWAYS AS (...) VIRTUAL)
+    # — table_info hides the extra column (the auditor's seq-1 variant),
+    # so the gate must read table_xinfo and refuse rc 2 with zero
+    # effects. View/list refuse too.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    usage_dir = _write_handled_empty_schema_generated_meta(
+        state_root,
+        extra_def="extra TEXT GENERATED ALWAYS AS ('x') VIRTUAL")
+    _write_openai(usage_dir, read_at, resets)
+    _assert_gate_refusal_zero_effects(
+        state_root, home, tmp_path / "nosessions",
+        sync_message="meta")
+
+
+def test_empty_rebuild_meta_extra_stored_generated_refuses_gate(
+        tmp_path: Path):
+    # v13(b): meta with an extra STORED NOT NULL generated column — the
+    # variant that wrote both pool files and changed DB bytes before
+    # refusing rc 1. The gate refuses rc 2 with zero effects.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    usage_dir = _write_handled_empty_schema_generated_meta(
+        state_root,
+        extra_def="extra TEXT GENERATED ALWAYS AS ('x') STORED NOT NULL")
+    _write_openai(usage_dir, read_at, resets)
+    _assert_gate_refusal_zero_effects(
+        state_root, home, tmp_path / "nosessions",
+        sync_message="meta")
+
+
+def test_empty_rebuild_generations_extra_virtual_generated_refuses_gate(
+        tmp_path: Path):
+    # v13(c): generations with an extra VIRTUAL generated column on an
+    # otherwise handled proven-empty shape — hidden from table_info,
+    # exposed by table_xinfo (hidden 2). The gate refuses rc 2 with
+    # zero effects instead of entering the rebuild exemption.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    usage_dir = _write_handled_empty_schema(state_root)
+    with sqlite3.connect(str(usage_dir / "generations.db")) as conn:
+        conn.execute("ALTER TABLE generations ADD COLUMN extra TEXT "
+                     "GENERATED ALWAYS AS ('x') VIRTUAL")
+        conn.commit()
+    _write_openai(usage_dir, read_at, resets)
+    _assert_gate_refusal_zero_effects(
+        state_root, home, tmp_path / "nosessions",
+        sync_message="generations")
+
+
+def test_empty_rebuild_generation_files_extra_stored_generated_refuses_gate(
+        tmp_path: Path):
+    # v13(d): generation_files with an extra STORED generated column
+    # (NOT NULL, so a naive writer path would crash or write) — the
+    # gate refuses rc 2 with zero effects.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    usage_dir = _write_handled_empty_schema(state_root)
+    with sqlite3.connect(str(usage_dir / "generations.db")) as conn:
+        conn.execute("ALTER TABLE generation_files ADD COLUMN extra TEXT "
+                     "GENERATED ALWAYS AS ('x') STORED NOT NULL")
+        conn.commit()
+    _write_openai(usage_dir, read_at, resets)
+    _assert_gate_refusal_zero_effects(
+        state_root, home, tmp_path / "nosessions",
+        sync_message="generation_files")
+
+
+def test_empty_rebuild_exact_shape_control_still_normalizes(tmp_path: Path):
+    # v13 control: exact-shape stores still admit — the handled
+    # proven-empty shape (table_xinfo rows all hidden=0) normalizes to
+    # seq 1, and a current-DDL empty store mints seq 1 too.
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    with sqlite3.connect(":memory:") as probe:
+        probe.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, "
+                      "value TEXT NOT NULL)")
+        xinfo = probe.execute("PRAGMA table_xinfo(meta)").fetchall()
+        assert xinfo and all(row[6] == 0 for row in xinfo)
+    for name in ("handled", "current"):
+        state_root = tmp_path / name / "state"
+        home = tmp_path / name / "home"
+        home.mkdir(parents=True)
+        if name == "handled":
+            usage_dir = _write_handled_empty_schema(state_root)
+        else:
+            usage_dir = _write_current_empty_schema(state_root)
+        _write_openai(usage_dir, read_at, resets)
+        proc = _sync(state_root, home, tmp_path / "nosessions")
+        assert proc.returncode == 0, (name, proc.stdout, proc.stderr)
+        match = GEN_LINE.search(proc.stdout)
+        assert match and int(match.group(2)) == 1, (name, proc.stdout)
+        assert _generation(state_root, home).returncode == 0

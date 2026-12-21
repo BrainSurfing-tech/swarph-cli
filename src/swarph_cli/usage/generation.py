@@ -1135,38 +1135,77 @@ def _generations_ddl(conn) -> "str | None":
     return row[0] if row else None
 
 
-def _generations_columns(conn) -> "set | None":
-    """The stored generations column set (None when the table is absent)."""
+#: Sentinel marking a hidden/generated column in an admission column
+#: read (card #2126 v13: PRAGMA table_info HIDES generated columns, so
+#: admission reads table_xinfo and any hidden != 0 row is a foreign
+#: shape). It is a non-string so it can never equal a real column name.
+_HIDDEN_COLUMN_SENTINEL: object = object()
+
+
+def _table_columns_xinfo(conn, table: str) -> "list | None":
+    """Full PRAGMA table_xinfo rows for one admission table.
+
+    Returns None when the table is absent. Each row is
+    ``(cid, name, type, notnull, dflt_value, pk, hidden)`` where
+    hidden is 0 = visible, 1 = hidden, 2 = VIRTUAL generated,
+    3 = STORED generated. Admission uses xinfo (never table_info,
+    which hides generated columns) for meta, generations, and
+    generation_files. ``table`` is one of those three constants.
+    """
+    if table not in ("meta", "generations", "generation_files"):
+        raise ValueError(f"unexpected admission table {table!r}")
     try:
-        rows = conn.execute("PRAGMA table_info(generations)").fetchall()
+        rows = conn.execute(f"PRAGMA table_xinfo({table})").fetchall()
     except sqlite3.DatabaseError:
         raise
     if not rows:
         return None
-    return {row[1] for row in rows}
+    return list(rows)
+
+
+def _generations_columns(conn) -> "set | None":
+    """The stored generations column set (None when the table is absent).
+
+    Read via table_xinfo: any hidden/generated column (hidden != 0)
+    marks the shape foreign so the exact-set comparison refuses.
+    """
+    rows = _table_columns_xinfo(conn, "generations")
+    if rows is None:
+        return None
+    names = {row[1] for row in rows}
+    if any(row[6] != 0 for row in rows):
+        return names | {_HIDDEN_COLUMN_SENTINEL}
+    return names
 
 
 def _generation_files_columns(conn) -> "set | None":
-    """The stored generation_files column set (None when absent)."""
-    try:
-        rows = conn.execute(
-            "PRAGMA table_info(generation_files)").fetchall()
-    except sqlite3.DatabaseError:
-        raise
-    if not rows:
+    """The stored generation_files column set (None when absent).
+
+    Read via table_xinfo: any hidden/generated column (hidden != 0)
+    marks the shape foreign so the exact-set comparison refuses.
+    """
+    rows = _table_columns_xinfo(conn, "generation_files")
+    if rows is None:
         return None
-    return {row[1] for row in rows}
+    names = {row[1] for row in rows}
+    if any(row[6] != 0 for row in rows):
+        return names | {_HIDDEN_COLUMN_SENTINEL}
+    return names
 
 
 def _meta_columns(conn) -> "list | None":
-    """The stored meta column names in order (None when absent)."""
-    try:
-        rows = conn.execute("PRAGMA table_info(meta)").fetchall()
-    except sqlite3.DatabaseError:
-        raise
-    if not rows:
+    """The stored meta column names in order (None when absent).
+
+    Read via table_xinfo: any hidden/generated column (hidden != 0)
+    marks the shape foreign so the exact-order comparison refuses.
+    """
+    rows = _table_columns_xinfo(conn, "meta")
+    if rows is None:
         return None
-    return [row[1] for row in rows]
+    names = [row[1] for row in rows]
+    if any(row[6] != 0 for row in rows):
+        return names + [_HIDDEN_COLUMN_SENTINEL]
+    return names
 
 
 def _rebuild_shape_admits(meta: dict, columns: "set | None",
