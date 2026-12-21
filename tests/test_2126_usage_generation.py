@@ -2504,6 +2504,31 @@ def test_bootstrap_established_lost_never_resets(tmp_path: Path):
     _assert_refuses_everywhere(state_root, home)
     _assert_refuses_everywhere(state_root, home)
 
+    # Only the sqlite_sequence high-water mark survives (rows and stream
+    # meta both deleted): that mark alone is committed-history evidence,
+    # so the store is ESTABLISHED-LOST, never unborn — a classifier that
+    # ignored the mark would silently reset and reuse seq 1.
+    state_root, home = tmp_path / "mark" / "state", tmp_path / "mark" / "home"
+    home.mkdir(parents=True)
+    usage_dir = state_root / "usage"
+    _write_openai(usage_dir, read_at, resets)
+    first = _sync(state_root, home, tmp_path / "nosessions")
+    assert first.returncode == 0, (first.stdout, first.stderr)
+    with _db_connect(state_root) as conn:
+        conn.execute("PRAGMA foreign_keys=OFF;")
+        conn.execute("DELETE FROM generation_files")
+        conn.execute("DELETE FROM generations")
+        conn.execute("DELETE FROM meta WHERE key IN"
+                     " ('stream_id', 'current_stream_id',"
+                     " 'previous_stream_id')")
+        conn.commit()
+        mark = conn.execute(
+            "SELECT seq FROM sqlite_sequence"
+            " WHERE name='generations'").fetchone()
+    assert mark and mark[0] >= 1, mark
+    _assert_refuses_everywhere(state_root, home)
+    _assert_refuses_everywhere(state_root, home)
+
 
 def test_reader_snapshot_survives_writer_commit_and_checkpoint(
         tmp_path: Path):
