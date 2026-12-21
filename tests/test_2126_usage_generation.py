@@ -320,10 +320,16 @@ def _db_resign(state_root: Path, seq: int, transform) -> dict:
     entries = {}
     for name, record in list(bundle["files"].items()
                              ) + list(bundle["inputs"].items()):
-        entries[name] = (record["kind"], record["state"],
+        state = record.get("state")
+        if state == "invalid":
+            reason = record.get("invalid")
+        elif state == "unreadable":
+            reason = record.get("unreadable")
+        else:
+            reason = None
+        entries[name] = (record["kind"], state,
                          record.get("sha256"), record.get("length"),
-                         record.get("invalid")
-                         if record.get("state") == "invalid" else None)
+                         reason)
     body = gen._record_body(
         stream_id=bundle["stream_id"],
         generation_id=bundle["generation_id"],
@@ -387,7 +393,7 @@ def test_success_commits_bundle_and_view_matches_show(
     assert _latest_seq(state_root) == 1
     assert _generation_count(state_root) == 1
     bundle = _read_bundle(state_root, 1)
-    assert bundle["schema_version"] == 2
+    assert bundle["schema_version"] == 3
     assert bundle["generation_id"] == generation_id
     assert bundle["seq"] == seq == 1
     assert bundle["completed_at"] == completed_at
@@ -1005,13 +1011,17 @@ def test_list_reports_no_partial_admit(tmp_path: Path):
     listing = _generation(state_root, home, "--list")
     assert listing.returncode == 0, listing.stdout
     doc = json.loads(listing.stdout)
-    assert set(doc) == {"stream_id", "generations", "gaps"}
+    assert set(doc) == {"stream_id", "current_stream_id", "generations",
+                        "gaps"}
     assert [e["seq"] for e in doc["generations"]] == [1, 2]
     assert doc["gaps"] == []
     assert doc["stream_id"] == _stream_id(state_root)
+    # No rotation yet: the active stream is the origin stream.
+    assert doc["current_stream_id"] == _stream_id(state_root)
     for entry in doc["generations"]:
-        assert set(entry) == {"seq", "generation_id", "completed_at",
-                              "content_digest", "record_digest"}
+        assert set(entry) == {"seq", "generation_id", "stream_id",
+                              "completed_at", "content_digest",
+                              "record_digest"}
 
     _db_exec(state_root, "DELETE FROM generation_files WHERE seq=1")
     _db_exec(state_root, "DELETE FROM generations WHERE seq=1")
@@ -3029,6 +3039,1055 @@ def test_same_second_microsecond_reads_both_advance(tmp_path: Path):
 
 
 # ── pin: finding D — one outcome after the lock, primary rc kept ─────────
+
+def _meta_value(state_root: Path, key: str):
+    with _db_connect_ro(state_root) as conn:
+        row = conn.execute("SELECT value FROM meta WHERE key=?",
+                           (key,)).fetchone()
+    return row[0] if row else None
+
+
+def _row_streams(state_root: Path) -> list:
+    with _db_connect_ro(state_root) as conn:
+        return [row[0] for row in conn.execute(
+            "SELECT stream_id FROM generations ORDER BY seq").fetchall()]
+
+
+# ── pin: v6 Fix 1 — rotate persists the ACTUAL head; retry idempotent ────
+
+def test_rotate_kill_then_retry_is_idempotent(tmp_path: Path, monkeypatch):
+    # Fix 1(a): kill after COMMIT before the marker clear, simulated at
+    # the exact seam (unlink fault-injected), then CLI --restore-rotate
+    # => rc 0 "already rotated", marker cleared, stream ids UNCHANGED
+    # (still B, previous A), view+sync work, next sync is B:max+1.
+    state_root, home, usage_dir = _seeded_state(tmp_path)
+    old_id = _latest_generation_id(state_root)
+    assert _restore_mark(state_root, home).returncode == 0
+
+    real_unlink = os.unlink
+
+    def fail_once(path):
+        if str(path).endswith(gen.RESTORE_MARKER):
+            raise OSError("injected kill before marker clear")
+        return real_unlink(path)
+
+    monkeypatch.setattr(os, "unlink", fail_once)
+    with pytest.raises(gen.CommitFailedError):
+        gen.rotate_restored(usage_dir)
+    assert (usage_dir / gen.RESTORE_MARKER).is_file()
+    stream_b = _meta_value(state_root, "current_stream_id")
+    assert stream_b != old_id.partition(":")[0]
+    assert _meta_value(state_root, "previous_stream_id") == (
+        old_id.partition(":")[0])
+
+    monkeypatch.undo()
+    rotated = _restore_rotate(state_root, home)
+    assert rotated.returncode == 0, (rotated.stdout, rotated.stderr)
+    assert "already rotated" in rotated.stdout, rotated.stdout
+    assert not (usage_dir / gen.RESTORE_MARKER).exists()
+    assert _meta_value(state_root, "current_stream_id") == stream_b
+    assert _meta_value(state_root, "previous_stream_id") == (
+        old_id.partition(":")[0])
+    view = _generation(state_root, home, "--seq", "1")
+    assert view.returncode == 0, view.stderr
+    assert old_id in view.stdout
+    second = _sync(state_root, home, tmp_path / "nosessions")
+    assert second.returncode == 0, (second.stdout, second.stderr)
+    match = GEN_LINE.search(second.stdout)
+    assert match and int(match.group(2)) == 2, second.stdout
+    assert match.group(1) == f"{stream_b}:2"
+
+
+def _latest_generation_id(state_root: Path) -> str:
+    with _db_connect_ro(state_root) as conn:
+        return conn.execute(
+            "SELECT generation_id FROM generations ORDER BY seq DESC "
+            "LIMIT 1").fetchone()[0]
+
+
+def test_rotate_mark_rotate_without_sync_is_idempotent(tmp_path: Path):
+    # Fix 1(b): CLI mark->rotate->mark->rotate with NO sync between =>
+    # the second rotate is the idempotent path: still B (never C),
+    # view/list/sync rc 0, next sync is B:max+1.
+    state_root, home, usage_dir = _seeded_state(tmp_path)
+    old_id = _latest_generation_id(state_root)
+    assert _restore_mark(state_root, home).returncode == 0
+    first = _restore_rotate(state_root, home)
+    assert first.returncode == 0, (first.stdout, first.stderr)
+    assert "already rotated" not in first.stdout
+    stream_b = _meta_value(state_root, "current_stream_id")
+    assert stream_b != old_id.partition(":")[0]
+
+    assert _restore_mark(state_root, home).returncode == 0
+    second = _restore_rotate(state_root, home)
+    assert second.returncode == 0, (second.stdout, second.stderr)
+    assert "already rotated" in second.stdout, second.stdout
+    assert _meta_value(state_root, "current_stream_id") == stream_b
+    assert _meta_value(state_root, "previous_stream_id") == (
+        old_id.partition(":")[0])
+
+    assert _generation(state_root, home).returncode == 0
+    assert _generation(state_root, home, "--list").returncode == 0
+    third = _sync(state_root, home, tmp_path / "nosessions")
+    assert third.returncode == 0, (third.stdout, third.stderr)
+    match = GEN_LINE.search(third.stdout)
+    assert match and match.group(1) == f"{stream_b}:2", third.stdout
+
+
+def test_list_exposes_origin_and_active_after_earlier_restore(
+        tmp_path: Path):
+    # V6 caveat + Fix 1(c) + A3 #2124 rebind: earlier-backup restore
+    # keeps ORIGINAL ids, --list shows origin=A + current=B, and the
+    # next sync commits B:max+1.
+    import shutil as _shutil
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+    first = _sync(state_root, home, tmp_path / "nosessions")
+    assert first.returncode == 0, (first.stdout, first.stderr)
+    first_id = GEN_LINE.search(first.stdout).group(1)
+    stream_a = first_id.partition(":")[0]
+    backup = tmp_path / "backup.db"
+    _shutil.copyfile(_db_path(state_root), backup)
+    second = _sync(state_root, home, tmp_path / "nosessions")
+    assert second.returncode == 0, (second.stdout, second.stderr)
+
+    assert _restore_mark(state_root, home).returncode == 0
+    _shutil.copyfile(backup, _db_path(state_root))
+    rotated = _restore_rotate(state_root, home)
+    assert rotated.returncode == 0, (rotated.stdout, rotated.stderr)
+    stream_b = _meta_value(state_root, "current_stream_id")
+    assert stream_b != stream_a
+    assert _meta_value(state_root, "previous_stream_id") == stream_a
+
+    by_seq = _generation(state_root, home, "--seq", "1")
+    assert by_seq.returncode == 0, by_seq.stderr
+    assert first_id in by_seq.stdout
+    listing = _generation(state_root, home, "--list")
+    assert listing.returncode == 0, listing.stderr
+    doc = json.loads(listing.stdout)
+    assert doc["stream_id"] == stream_a
+    assert doc["current_stream_id"] == stream_b
+    assert [row["generation_id"] for row in doc["generations"]] == [
+        first_id]
+    assert [row["stream_id"] for row in doc["generations"]] == [stream_a]
+
+    third = _sync(state_root, home, tmp_path / "nosessions")
+    assert third.returncode == 0, (third.stdout, third.stderr)
+    match = GEN_LINE.search(third.stdout)
+    assert match and match.group(1) == f"{stream_b}:2", third.stdout
+
+
+def _in_process_sync(state_root: Path, monkeypatch, capsys,
+                     fail_fsync=None, record=None):
+    """Run the real sync body in-process (fault-injectable barriers)."""
+    from swarph_cli.commands.usage import _build_parser, _run_sync
+    from swarph_cli.usage import muse as muse_reader
+    # Fresh patches per call: a stacked fail-wrapper from an earlier
+    # call in the same test must not leak into the delegate chain.
+    monkeypatch.undo()
+    monkeypatch.delenv("MESH_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("MESH_GATEWAY_TOKEN", raising=False)
+    monkeypatch.setenv("HOME", str(state_root.parent / "home"))
+    monkeypatch.setattr(muse_reader, "refresh",
+                        lambda directory: "Muse skipped (binary not found)")
+    if fail_fsync is not None:
+        monkeypatch.setattr(gen, "_fsync_dir", fail_fsync)
+    if record is not None:
+        real_fsync = gen._fsync_dir
+        real_insert = gen._insert_generation_row
+
+        def spy_fsync(path):
+            record.append(str(path))
+            return real_fsync(path)
+
+        def spy_insert(conn, **kwargs):
+            record.append("INSERT generation")
+            return real_insert(conn, **kwargs)
+
+        monkeypatch.setattr(gen, "_fsync_dir", spy_fsync)
+        monkeypatch.setattr(gen, "_insert_generation_row", spy_insert)
+    parser = _build_parser()
+    args = parser.parse_args(
+        ["sync", "--codex-sessions", str(state_root.parent / "nosessions"),
+         "--as", "testcell", "--state-root", str(state_root), "--json"])
+    rc = _run_sync(args)
+    return rc, capsys.readouterr()
+
+
+def test_unborn_retry_reruns_full_barriers(tmp_path: Path, monkeypatch,
+                                           capsys):
+    # Fix 2: fault-injected _fsync_dir failing on the 1st call, then on
+    # retry failing on (i) parent, (ii) state, (iii) usage positions
+    # => rc 1 each, zero generations; a clean retry then succeeds seq
+    # 1. The retry re-runs the FULL barrier set, not just usage.
+    state_root = tmp_path / "state"
+    home = tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+
+    def fail_first():
+        state = {"n": 0}
+
+        def fail(path):
+            state["n"] += 1
+            raise OSError("injected barrier EIO")
+        return fail
+
+    rc, captured = _in_process_sync(state_root, monkeypatch, capsys,
+                                    fail_fsync=fail_first())
+    assert rc == 1, (captured.out, captured.err)
+    assert "Traceback" not in captured.err
+    assert _zero_generations(state_root)
+
+    for position in (1, 2, 3):
+        # Fail only the Nth barrier call of this retry; every other
+        # barrier delegates to the real dir fsync.
+        import os as _os
+
+        def fail_position(path, _position=position):
+            fail_position.calls += 1
+            if fail_position.calls == _position:
+                raise OSError(f"injected barrier EIO at #{_position}")
+            fd = _os.open(str(path),
+                          _os.O_RDONLY | getattr(_os, "O_DIRECTORY", 0))
+            try:
+                _os.fsync(fd)
+            finally:
+                _os.close(fd)
+        fail_position.calls = 0
+        rc, captured = _in_process_sync(state_root, monkeypatch, capsys,
+                                        fail_fsync=fail_position)
+        assert rc == 1, (position, captured.out, captured.err)
+        assert "Traceback" not in captured.err, (position, captured.err)
+        assert _zero_generations(state_root), position
+
+    trace: list = []
+    rc, captured = _in_process_sync(state_root, monkeypatch, capsys,
+                                    record=trace)
+    assert rc == 0, (captured.out, captured.err)
+    assert _latest_seq(state_root) == 1
+    # The retry ran the full barrier set again (not just usage),
+    # before the generation INSERT, in barrier order.
+    assert trace.index(str(state_root.parent)) < trace.index(
+        "INSERT generation"), trace
+    assert trace.index(str(state_root)) < trace.index(
+        "INSERT generation"), trace
+    assert trace.index(str(usage_dir)) < trace.index(
+        "INSERT generation"), trace
+    assert trace.index(str(state_root.parent)) < trace.index(
+        str(state_root)) < trace.index(str(usage_dir)), trace
+
+
+def _zero_generations(state_root: Path) -> bool:
+    db = _db_path(state_root)
+    if not db.exists():
+        return True
+    with _db_connect_ro(state_root) as conn:
+        try:
+            count = conn.execute(
+                "SELECT count(*) FROM generations").fetchone()[0]
+        except sqlite3.DatabaseError:
+            return True
+    return count == 0
+
+
+def test_nested_state_root_barriers_cover_created_parents(
+        tmp_path: Path, monkeypatch, capsys):
+    # A5: a state root several levels deep — every ancestor CREATED by
+    # this process chain gets its parent fsynced — and persistent EIO
+    # fails rc 1 on the attempt AND on the retry (never rc 0).
+    state_root = tmp_path / "n1" / "n2" / "state"
+    home = tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+
+    def always_fail(path):
+        raise OSError("injected persistent barrier EIO")
+
+    rc, captured = _in_process_sync(state_root, monkeypatch, capsys,
+                                    fail_fsync=always_fail)
+    assert rc == 1, (captured.out, captured.err)
+    assert _zero_generations(state_root)
+    rc, captured = _in_process_sync(state_root, monkeypatch, capsys,
+                                    fail_fsync=always_fail)
+    assert rc == 1, (captured.out, captured.err)
+    assert _zero_generations(state_root)
+
+    # The trace half runs on a FRESH nested root with no fixture
+    # files at all (sync commits seq 1 with explicit-absence
+    # evidence): the lock creates every ancestor, so the created
+    # chain is full and every created parent must barrier-sync.
+    fresh = tmp_path / "trace" / "n1" / "n2" / "state"
+    trace: list = []
+    rc, captured = _in_process_sync(fresh, monkeypatch, capsys,
+                                    record=trace)
+    assert rc == 0, (captured.out, captured.err)
+    assert _latest_seq(fresh) == 1
+    created = [tmp_path / "trace", tmp_path / "trace" / "n1",
+               tmp_path / "trace" / "n1" / "n2", fresh,
+               fresh / "usage"]
+    for ancestor in created:
+        assert str(ancestor.parent) in trace, (ancestor, trace)
+    for barrier in (fresh.parent, fresh, fresh / "usage"):
+        assert str(barrier) in trace, (barrier, trace)
+    assert trace.index(str(fresh)) < trace.index(
+        "INSERT generation"), trace
+
+
+def test_restore_mark_barrier_failure_claims_no_mark(tmp_path: Path,
+                                                    monkeypatch):
+    # A5: EIO on the mark barriers => rc failure with no half-marked
+    # state claimed (the marker file is removed again).
+    state_root = tmp_path / "state"
+    home = tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+
+    def fail_usage_dir(path):
+        if str(path) == str(usage_dir):
+            raise OSError("injected mark barrier EIO")
+
+    monkeypatch.setattr(gen, "_fsync_dir", fail_usage_dir)
+    with pytest.raises(gen.CommitFailedError):
+        gen.mark_restore_pending(usage_dir)
+    assert not (usage_dir / gen.RESTORE_MARKER).exists()
+    # Nothing is pending: the next sync admits normally.
+    proc = _sync(state_root, home, tmp_path / "nosessions")
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+
+
+def _install_non_autoincrement_copy(state_root: Path, *,
+                                     with_rows: bool) -> None:
+    """Rebuild the store DDL without AUTOINCREMENT (hand-built shape).
+
+    With rows: a consistent seq-1 backup that must refuse; without:
+    a proven-empty schema that must normalize.
+    """
+    db = _db_path(state_root)
+    with _db_connect(state_root) as conn:
+        rows = conn.execute(
+            "SELECT seq, generation_id, stream_id, started_at,"
+            " completed_at, content_digest, record_digest,"
+            " prev_record_digest, pool_map_digest, pool_map_json"
+            " FROM generations ORDER BY seq").fetchall()
+        files = conn.execute(
+            "SELECT seq, name, kind, state, sha256, length, content,"
+            " invalid_reason FROM generation_files").fetchall()
+        meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+    db.unlink()
+    conn = sqlite3.connect(str(db))
+    try:
+        conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, "
+                     "value TEXT NOT NULL)")
+        conn.execute(
+            "CREATE TABLE generations(seq INTEGER PRIMARY KEY, "
+            "generation_id TEXT NOT NULL UNIQUE, stream_id TEXT, "
+            "started_at TEXT NOT NULL, completed_at TEXT NOT NULL, "
+            "content_digest TEXT NOT NULL, "
+            "record_digest TEXT NOT NULL UNIQUE, "
+            "prev_record_digest TEXT, pool_map_digest TEXT NOT NULL, "
+            "pool_map_json TEXT NOT NULL)")
+        conn.execute(
+            "CREATE TABLE generation_files(seq INTEGER NOT NULL "
+            "REFERENCES generations(seq), name TEXT NOT NULL, "
+            "kind TEXT NOT NULL, state TEXT NOT NULL, sha256 TEXT, "
+            "length INTEGER, content BLOB, invalid_reason TEXT, "
+            "PRIMARY KEY(seq, kind, name))")
+        for key, value in meta.items():
+            if with_rows or key == "schema_version":
+                conn.execute("INSERT INTO meta(key, value) VALUES (?,?)",
+                             (key, value))
+        if with_rows:
+            for row in rows:
+                conn.execute(
+                    "INSERT INTO generations VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    tuple(row))
+            for file_row in files:
+                conn.execute("INSERT INTO generation_files VALUES "
+                             "(?,?,?,?,?,?,?,?)", tuple(file_row))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_non_autoincrement_backup_refuses_rotate_and_views(tmp_path: Path):
+    # Fix 3: a hand-built consistent seq-1 backup WITHOUT AUTOINCREMENT
+    # installed via --restore-mark + --restore-rotate => rotate rc 2
+    # (marker STAYS), view/list rc 2 — the reuse path from the audit
+    # is impossible because rotate itself refuses.
+    state_root, home, _usage = _seeded_state(tmp_path)
+    first_id = _latest_generation_id(state_root)
+    _install_non_autoincrement_copy(state_root, with_rows=True)
+
+    direct = _generation(state_root, home)
+    assert direct.returncode == 2, direct.stdout
+    assert "unsupported store DDL" in direct.stderr, direct.stderr
+    assert _generation(state_root, home, "--list").returncode == 2
+    blocked = _sync(state_root, home, tmp_path / "nosessions")
+    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
+    assert "unsupported store DDL" in blocked.stderr
+
+    assert _restore_mark(state_root, home).returncode == 0
+    rotated = _restore_rotate(state_root, home)
+    assert rotated.returncode == 2, (rotated.stdout, rotated.stderr)
+    assert "unsupported store DDL" in rotated.stderr, rotated.stderr
+    assert (state_root / "usage" / gen.RESTORE_MARKER).is_file()
+    again = _restore_rotate(state_root, home)
+    assert again.returncode == 2, (again.stdout, again.stderr)
+    view = _generation(state_root, home)
+    assert view.returncode == 2, view.stdout
+    assert "restore pending" in view.stderr
+    assert first_id not in (view.stdout + view.stderr)
+
+
+def test_empty_non_autoincrement_schema_normalizes_to_seq1(tmp_path: Path):
+    # A2: a proven-empty schema (zero rows everywhere, no stream, no
+    # mark) without AUTOINCREMENT normalizes: the first writer
+    # transaction drops + recreates our DDL and commits seq 1.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(usage_dir / "generations.db"))
+    try:
+        conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, "
+                     "value TEXT NOT NULL)")
+        conn.execute("INSERT INTO meta(key, value) VALUES "
+                     "('schema_version', '3')")
+        conn.execute(
+            "CREATE TABLE generations(seq INTEGER PRIMARY KEY, "
+            "generation_id TEXT NOT NULL UNIQUE, stream_id TEXT, "
+            "started_at TEXT NOT NULL, completed_at TEXT NOT NULL, "
+            "content_digest TEXT NOT NULL, "
+            "record_digest TEXT NOT NULL UNIQUE, "
+            "prev_record_digest TEXT, pool_map_digest TEXT NOT NULL, "
+            "pool_map_json TEXT NOT NULL)")
+        conn.execute(
+            "CREATE TABLE generation_files(seq INTEGER NOT NULL "
+            "REFERENCES generations(seq), name TEXT NOT NULL, "
+            "kind TEXT NOT NULL, state TEXT NOT NULL, sha256 TEXT, "
+            "length INTEGER, content BLOB, invalid_reason TEXT, "
+            "PRIMARY KEY(seq, kind, name))")
+        conn.commit()
+    finally:
+        conn.close()
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+    proc = _sync(state_root, home, tmp_path / "nosessions")
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    match = GEN_LINE.search(proc.stdout)
+    assert match and int(match.group(2)) == 1, proc.stdout
+    view = _generation(state_root, home)
+    assert view.returncode == 0, view.stderr
+
+
+def test_unknown_meta_key_empty_db_refuses_everywhere(tmp_path: Path):
+    # A2: UNKNOWN meta keys with no rows are NOT unborn => rc 2 on
+    # every surface (never sync 0 then corrupt-view).
+    for meta_rows in ([("schema_version", "3"), ("mystery", "x")],
+                      [("previous_stream_id", "deadbeef")]):
+        name = meta_rows[0][0]
+        state_root = tmp_path / name / "state"
+        home = tmp_path / name / "home"
+        home.mkdir(parents=True)
+        usage_dir = state_root / "usage"
+        usage_dir.mkdir(parents=True, exist_ok=True)
+        with _db_connect(state_root) as conn:
+            conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, "
+                         "value TEXT NOT NULL)")
+            conn.executemany("INSERT INTO meta(key, value) VALUES (?,?)",
+                             meta_rows)
+            conn.commit()
+        view = _generation(state_root, home)
+        assert view.returncode == 2, (name, view.stdout)
+        assert _generation(state_root, home, "--list").returncode == 2
+        blocked = _sync(state_root, home, tmp_path / "nosessions",
+                        as_json=True)
+        assert blocked.returncode == 2, (name, blocked.stdout,
+                                         blocked.stderr)
+        assert not GEN_LINE.search(blocked.stdout), blocked.stdout
+
+
+def test_foreign_extra_table_refuses_everywhere(tmp_path: Path):
+    # A2: a foreign extra table is not our store => rc 2 everywhere.
+    state_root, home, _usage = _seeded_state(tmp_path)
+    _db_exec(state_root, "CREATE TABLE evil(x TEXT)")
+    _assert_refuses_everywhere(state_root, home)
+
+
+def test_sqlite_sequence_mark_mismatch_refuses(tmp_path: Path):
+    # A2: exactly ONE high-water authority — mark < max and mark > max
+    # (rows deleted) both refuse instead of restarting over history.
+    state_root, home, _usage = _seeded_state(tmp_path)
+    nxt = _sync(state_root, home, tmp_path / "nosessions")
+    assert nxt.returncode == 0, nxt.stderr
+    assert _latest_seq(state_root) == 2
+    _db_exec(state_root,
+             "UPDATE sqlite_sequence SET seq=1 WHERE name='generations'")
+    _assert_refuses_everywhere(state_root, home)
+
+    state_root, home = tmp_path / "high" / "state", tmp_path / "high" / "home"
+    home.mkdir(parents=True)
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+    proc = _sync(state_root, home, tmp_path / "nosessions")
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    proc = _sync(state_root, home, tmp_path / "nosessions")
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    with _db_connect(state_root) as conn:
+        conn.execute("PRAGMA foreign_keys=OFF;")
+        conn.execute("DELETE FROM generation_files WHERE seq=2")
+        conn.execute("DELETE FROM generations WHERE seq=2")
+        conn.commit()
+    _assert_refuses_everywhere(state_root, home)
+
+
+def test_unreadable_reason_update_breaks_digest(tmp_path: Path):
+    # Fix 4: invalid_reason is digest-bound for state=unreadable too —
+    # an UPDATE tampering it breaks record_digest (rc 2), and the
+    # tampered reason is never emitted (mirror of the invalid pin).
+    state_root, home, _usage = _seeded_state(tmp_path)
+
+    def to_unreadable(bundle):
+        bundle["files"]["claude.json"] = {
+            "kind": "pool", "state": "unreadable",
+            "unreadable": "ORIGINAL"}
+        return bundle
+
+    # Re-sign first (the read inside must see a consistent store),
+    # then bring the file row to the re-signed shape.
+    _db_resign(state_root, 1, to_unreadable)
+    _db_exec(state_root,
+             "UPDATE generation_files SET state='unreadable', sha256=NULL,"
+             " length=NULL, content=NULL, invalid_reason='ORIGINAL'"
+             " WHERE seq=1 AND kind='pool' AND name='claude.json'")
+    view = _generation(state_root, home, "--json")
+    assert view.returncode == 0, view.stderr
+    assert json.loads(view.stdout)["generation"]["files"][
+        "claude.json"]["state"] == "unreadable"
+    _db_exec(state_root,
+             "UPDATE generation_files SET invalid_reason='DIFFERENT' "
+             "WHERE seq=1 AND kind='pool' AND name='claude.json'")
+    tampered = _generation(state_root, home, "--json")
+    assert tampered.returncode == 2, tampered.stdout
+    assert "digest" in tampered.stderr.lower(), tampered.stderr
+    assert "DIFFERENT" not in tampered.stdout + tampered.stderr
+    listing = _generation(state_root, home, "--list")
+    assert listing.returncode == 2, listing.stdout
+    assert "DIFFERENT" not in listing.stdout + listing.stderr
+    blocked = _sync(state_root, home, tmp_path / "nosessions")
+    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
+    assert "DIFFERENT" not in blocked.stdout + blocked.stderr
+
+
+def test_present_row_with_reason_refuses_despite_resign(tmp_path: Path):
+    # A1: a present/absent row carrying a reason is a SHAPE refusal
+    # even when the attacker re-signs the digest around it.
+    state_root, home, _usage = _seeded_state(tmp_path)
+    _entry, bundle = gen.load_committed(state_root / "usage", seq=1)
+    entries = {}
+    for name, record in (list(bundle["files"].items())
+                         + list(bundle["inputs"].items())):
+        entries[name] = (record["kind"], record["state"],
+                         record.get("sha256"), record.get("length"),
+                         "SNEAKY" if name == "openai.json" else None)
+    body = gen._record_body(
+        stream_id=bundle["stream_id"],
+        generation_id=bundle["generation_id"],
+        started_at=bundle["started_at"],
+        completed_at=bundle["completed_at"],
+        prev_record_digest=bundle["prev_record_digest"],
+        pool_map_digest=bundle["pool_map_digest"],
+        pool_map=bundle["pool_map"], file_entries=entries,
+        content_digest=bundle["content_digest"])
+    _db_exec(state_root,
+             "UPDATE generation_files SET invalid_reason='SNEAKY' "
+             "WHERE seq=1 AND kind='pool' AND name='openai.json'")
+    _db_exec(state_root, "UPDATE generations SET record_digest=? "
+                         "WHERE seq=1", (gen.record_digest_of(body),))
+    view = _generation(state_root, home, "--json")
+    assert view.returncode == 2, view.stdout
+    assert "carries a reason" in view.stderr, view.stderr
+    assert "SNEAKY" not in view.stdout + view.stderr
+    assert _generation(state_root, home, "--list").returncode == 2
+    blocked = _sync(state_root, home, tmp_path / "nosessions")
+    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
+    assert "SNEAKY" not in blocked.stdout + blocked.stderr
+
+
+def test_two_full_rotations_yield_three_eras(tmp_path: Path):
+    # A3: mark/rotate, sync B:2, mark/rotate again => eras A,B,C; ids
+    # listed per era with origin=A + active=C; next sync is C:max+1.
+    # The fresh stream is UNUSED (distinct from A, B, previous, old).
+    state_root, home, _usage = _seeded_state(tmp_path)
+    id_a = _latest_generation_id(state_root)
+    stream_a = id_a.partition(":")[0]
+    assert _restore_mark(state_root, home).returncode == 0
+    first_rotate = _restore_rotate(state_root, home)
+    assert first_rotate.returncode == 0, (first_rotate.stdout,
+                                          first_rotate.stderr)
+    stream_b = _meta_value(state_root, "current_stream_id")
+    assert stream_b != stream_a
+    assert f"{stream_a} -> {stream_b}" in first_rotate.stdout
+    assert _meta_value(state_root, "previous_stream_id") == stream_a
+    proc = _sync(state_root, home, tmp_path / "nosessions")
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    id_b = GEN_LINE.search(proc.stdout).group(1)
+    assert id_b == f"{stream_b}:2"
+
+    assert _restore_mark(state_root, home).returncode == 0
+    assert _restore_rotate(state_root, home).returncode == 0
+    stream_c = _meta_value(state_root, "current_stream_id")
+    assert stream_c not in {stream_a, stream_b}
+    assert _meta_value(state_root, "previous_stream_id") == stream_b
+
+    proc = _sync(state_root, home, tmp_path / "nosessions")
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    match = GEN_LINE.search(proc.stdout)
+    assert match and match.group(1) == f"{stream_c}:3", proc.stdout
+    assert _row_streams(state_root) == [stream_a, stream_b, stream_c]
+    listing = _generation(state_root, home, "--list")
+    assert listing.returncode == 0, listing.stderr
+    doc = json.loads(listing.stdout)
+    assert doc["stream_id"] == stream_a
+    assert doc["current_stream_id"] == stream_c
+    assert [row["generation_id"] for row in doc["generations"]] == [
+        id_a, id_b, f"{stream_c}:3"]
+    assert [row["stream_id"] for row in doc["generations"]] == [
+        stream_a, stream_b, stream_c]
+    fourth = _sync(state_root, home, tmp_path / "nosessions")
+    assert fourth.returncode == 0, (fourth.stdout, fourth.stderr)
+    assert GEN_LINE.search(fourth.stdout).group(1) == f"{stream_c}:4"
+    # The view header reports BOTH origin and active: --json info and
+    # the text line.
+    view = _generation(state_root, home, "--json")
+    assert view.returncode == 0, view.stderr
+    info = json.loads(view.stdout)["generation"]
+    assert info["stream_id"] == stream_a
+    assert info["current_stream_id"] == stream_c
+    assert info["generation_id"] == f"{stream_c}:4"
+    text = _generation(state_root, home)
+    assert text.returncode == 0, text.stderr
+    assert f"origin {stream_a}" in text.stdout, text.stdout
+    assert f"current {stream_c}" in text.stdout, text.stdout
+
+
+def test_orphan_file_rows_without_generations_refuse(tmp_path: Path):
+    # A2: file rows with zero generation rows are history evidence,
+    # not an unborn store — DROP TABLE generations refuses everywhere.
+    state_root, home, _usage = _seeded_state(tmp_path)
+    # Leave ONLY the file rows: no generation rows, no stream keys,
+    # no high-water mark — this must refuse (FK check and the orphan
+    # file-rows guard agree), never reset as unborn over history.
+    with _db_connect(state_root) as conn:
+        conn.execute("PRAGMA foreign_keys=OFF;")
+        conn.execute("DELETE FROM generations")
+        conn.execute("DELETE FROM meta WHERE key IN ('stream_id',"
+                     " 'current_stream_id', 'previous_stream_id')")
+        conn.execute("DELETE FROM sqlite_sequence WHERE name="
+                     "'generations'")
+        conn.commit()
+    view = _generation(state_root, home)
+    assert view.returncode == 2, view.stdout
+    assert _generation(state_root, home, "--list").returncode == 2
+    blocked = _sync(state_root, home, tmp_path / "nosessions")
+    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
+    assert "Traceback" not in blocked.stderr
+
+
+def test_current_set_back_to_earlier_era_refuses(tmp_path: Path):
+    # A3: the A,B,A case — current set back to an earlier era while
+    # rows span A,B — refuses verification rc 2 on every surface.
+    state_root, home, _usage = _seeded_state(tmp_path)
+    assert _restore_mark(state_root, home).returncode == 0
+    assert _restore_rotate(state_root, home).returncode == 0
+    proc = _sync(state_root, home, tmp_path / "nosessions")
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    assert _latest_seq(state_root) == 2
+    stream_a = _row_streams(state_root)[0]
+    _db_exec(state_root,
+             "UPDATE meta SET value=? WHERE key='current_stream_id'",
+             (stream_a,))
+    _assert_refuses_everywhere(state_root, home)
+
+
+def test_future_dated_backup_refuses_rotate_until_clock_passes(
+        tmp_path: Path):
+    # A3: rotate applies the zero-skew future check to the installed
+    # backup before rotating/clearing: a future-dated completed_at =>
+    # rc 2, marker STAYS; a retry after the clock passes completes.
+    now_t = "2026-06-01T00:00:00Z"
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+    first = _sync(state_root, home, tmp_path / "nosessions", now=now_t)
+    assert first.returncode == 0, (first.stdout, first.stderr)
+    first_id = GEN_LINE.search(first.stdout).group(1)
+    # Move the stamp into the future AND re-sign around it, so only
+    # the zero-skew clock check (not the digest) fires on rotate.
+    _db_resign(state_root, 1, lambda bundle: {
+        **bundle, "completed_at": "2026-06-01T02:00:00.000000Z"})
+
+    assert _restore_mark(state_root, home).returncode == 0
+    # The rotate clock is SWARPH_USAGE_NOW: pinned at now_t, the
+    # tampered stamp is in the future and the rotate must refuse.
+    rotated = _cli("generation", "--restore-rotate",
+                   state_root=state_root, home=home,
+                   extra_env={"SWARPH_USAGE_NOW": now_t})
+    assert rotated.returncode == 2, (rotated.stdout, rotated.stderr)
+    assert "future" in rotated.stderr.lower(), rotated.stderr
+    assert (usage_dir / gen.RESTORE_MARKER).is_file()
+
+    later = _cli("generation", "--restore-rotate",
+                 state_root=state_root, home=home,
+                 extra_env={"SWARPH_USAGE_NOW": "2026-06-01T03:00:00Z"})
+    assert later.returncode == 0, (later.stdout, later.stderr)
+    assert not (usage_dir / gen.RESTORE_MARKER).exists()
+    by_seq = _generation(state_root, home, "--seq", "1")
+    assert by_seq.returncode == 0, by_seq.stderr
+    assert first_id in by_seq.stdout
+
+
+def test_marker_lstat_eio_refuses_everywhere(tmp_path: Path, monkeypatch,
+                                             capsys):
+    # A4: marker presence via lstat — ONLY ENOENT means absent. Any
+    # other OSError (EIO) refuses rc 2 on every surface (never an
+    # admitted pending view).
+    import errno as _errno
+    state_root, home, usage_dir = _seeded_state(tmp_path)
+    real_lstat = os.lstat
+
+    def boom_lstat(path):
+        if str(path).endswith(gen.RESTORE_MARKER):
+            raise OSError(_errno.EIO, "injected marker stat EIO")
+        return real_lstat(path)
+
+    monkeypatch.setattr(os, "lstat", boom_lstat)
+    with pytest.raises(gen.CorruptStateError):
+        gen.load_committed(usage_dir)
+    with pytest.raises(gen.CorruptStateError):
+        gen.list_generations(usage_dir)
+    with pytest.raises(gen.CorruptStateError):
+        gen.check_syncable(usage_dir)
+    from swarph_cli.commands.usage import _build_parser, _run_sync
+    from swarph_cli.usage import muse as muse_reader
+    monkeypatch.setattr(muse_reader, "refresh",
+                        lambda directory: "Muse skipped (binary not found)")
+    parser = _build_parser()
+    args = parser.parse_args(
+        ["sync", "--codex-sessions", str(tmp_path / "nosessions"),
+         "--as", "testcell", "--state-root", str(state_root)])
+    assert _run_sync(args) == 2
+    assert "Traceback" not in capsys.readouterr().err
+    monkeypatch.undo()
+    assert _generation(state_root, home).returncode == 0
+
+
+def test_restore_mark_exclusive_create_single_winner(tmp_path: Path,
+                                                     monkeypatch):
+    # A4: --restore-mark creates with O_CREAT|O_EXCL — a raced second
+    # create against an existing marker refuses "already pending"
+    # instead of truncating it; a symlink counts as present.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    marker = usage_dir / gen.RESTORE_MARKER
+    marker.write_text("stale\n", encoding="utf-8")
+    monkeypatch.setattr(gen, "_marker_present", lambda directory: False)
+    with pytest.raises(gen.GenerationError, match="already pending"):
+        gen.mark_restore_pending(usage_dir)
+    assert marker.read_text(encoding="utf-8") == "stale\n"
+
+    # The symlink half uses the real presence check: a symlink counts
+    # as present for both mark and view.
+    monkeypatch.undo()
+    other = tmp_path / "linked" / "state"
+    other_home = tmp_path / "linked" / "home"
+    other_home.mkdir(parents=True)
+    other_usage = other / "usage"
+    other_usage.mkdir(parents=True, exist_ok=True)
+    (other_usage / "target").write_text("x\n", encoding="utf-8")
+    (other_usage / gen.RESTORE_MARKER).symlink_to("target")
+    with pytest.raises(gen.GenerationError, match="already pending"):
+        gen.mark_restore_pending(other_usage)
+    view = _generation(other, other_home)
+    assert view.returncode == 2, view.stdout
+    assert "restore pending" in view.stderr
+
+
+def test_restore_help_documents_supported_procedure(tmp_path: Path):
+    # A4: the generation --help names the supported procedure
+    # (whitespace-normalized: argparse reflows the help text).
+    proc = _cli("generation", "--help", state_root=tmp_path / "state",
+                home=tmp_path / "home")
+    assert proc.returncode == 0, proc.stderr
+    text = " ".join(proc.stdout.split())
+    assert "stop producers" in text, proc.stdout
+    assert "checkpointed" in text, proc.stdout
+    assert "rebind" in text, proc.stdout
+
+
+def _write_pool_override(usage_dir: Path, mutate) -> dict:
+    """Write a .pools.local.json derived from the packaged map."""
+    from swarph_cli.usage import load_pool_map
+    mapping = load_pool_map(None)
+    mutate(mapping)
+    (usage_dir / ".pools.local.json").write_text(json.dumps(mapping),
+                                                 encoding="utf-8")
+    return mapping
+
+
+def test_reserved_and_hidden_pool_names_refused(tmp_path: Path):
+    # A6: input-kind names are disjoint from pool filenames — a map
+    # listing xai-key-map.json or .hidden.json as a pool file is
+    # invalid BEFORE staging/push (sync rc 1 pool-map class, nothing
+    # committed).
+    for bad in ("xai-key-map.json", ".hidden.json"):
+        state_root = tmp_path / bad.replace(".", "_") / "state"
+        home = tmp_path / bad.replace(".", "_") / "home"
+        home.mkdir(parents=True)
+        usage_dir = state_root / "usage"
+        usage_dir.mkdir(parents=True, exist_ok=True)
+        read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+        resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+        _write_openai(usage_dir, read_at, resets)
+        _write_pool_override(
+            usage_dir,
+            lambda mapping, _bad=bad: mapping["pools"][0][
+                "files"].append(_bad))
+        proc = _sync(state_root, home, tmp_path / "nosessions",
+                     as_json=True)
+        assert proc.returncode == 1, (bad, proc.stdout, proc.stderr)
+        assert "pool map unreadable" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        assert not _db_path(state_root).exists(), bad
+
+    # The same file listed by TWO pools is a duplicate across pools.
+    state_root = tmp_path / "dup" / "state"
+    home = tmp_path / "dup" / "home"
+    home.mkdir(parents=True)
+    usage_dir = state_root / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    _write_openai(usage_dir, read_at, resets)
+
+    def add_cross_pool_dup(mapping):
+        mapping["pools"][1]["files"].append(
+            mapping["pools"][0]["files"][0])
+
+    _write_pool_override(usage_dir, add_cross_pool_dup)
+    proc = _sync(state_root, home, tmp_path / "nosessions")
+    assert proc.returncode == 1, (proc.stdout, proc.stderr)
+    assert "already listed" in proc.stderr, proc.stderr
+
+
+def test_stored_reserved_pool_name_refuses_history(tmp_path: Path):
+    # A6: a stored pool map listing a reserved name refuses history
+    # rc 2 (same schema function as the input read).
+    state_root, home, _usage = _seeded_state(tmp_path)
+    _entry, bundle = gen.load_committed(state_root / "usage", seq=1)
+    bundle["pool_map"]["pools"][0]["files"].append("xai-key-map.json")
+    map_digest = gen.pool_map_digest_of(bundle["pool_map"])
+    bundle["pool_map_digest"] = map_digest
+    entries = {}
+    for name, record in list(bundle["files"].items()
+                             ) + list(bundle["inputs"].items()):
+        state = record.get("state")
+        entries[name] = (record["kind"], state,
+                         record.get("sha256"), record.get("length"),
+                         record.get("invalid")
+                         if state == "invalid"
+                         else record.get("unreadable")
+                         if state == "unreadable" else None)
+    body = gen._record_body(
+        stream_id=bundle["stream_id"],
+        generation_id=bundle["generation_id"],
+        started_at=bundle["started_at"],
+        completed_at=bundle["completed_at"],
+        prev_record_digest=bundle["prev_record_digest"],
+        pool_map_digest=map_digest,
+        pool_map=bundle["pool_map"], file_entries=entries,
+        content_digest=bundle["content_digest"])
+    _db_exec(state_root,
+             "UPDATE generations SET pool_map_digest=?, pool_map_json=?,"
+             " record_digest=? WHERE seq=1",
+             (map_digest, json.dumps(bundle["pool_map"], sort_keys=True,
+                                    separators=(",", ":")),
+              gen.record_digest_of(body)))
+    view = _generation(state_root, home, "--json")
+    assert view.returncode == 2, view.stdout
+    assert "reserved input name" in view.stderr, view.stderr
+    assert _generation(state_root, home, "--list").returncode == 2
+    blocked = _sync(state_root, home, tmp_path / "nosessions")
+    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
+
+
+def test_provider_fallback_ignores_reserved_input_name(tmp_path: Path):
+    # A6: a fallback candidate with the reserved xAI input name is not
+    # staged as a pool file — it is the input, handled once — while
+    # the genuine xAI flow is unaffected.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+    _write_xai(usage_dir, read_at)
+    (usage_dir / "xai-key-map.json").write_text(json.dumps({
+        "provider": "xai-api",
+        "this": "is not a valid key map"}), encoding="utf-8")
+    (usage_dir / "xai-key-map.json").chmod(0o600)
+    timer = _write_timer(tmp_path / "timer.json", read_at, resets)
+    proc = _sync(state_root, home, tmp_path / "nosessions",
+                 opencode_file=timer)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    bundle = _read_bundle(state_root, 1)
+    assert "xai-key-map.json" not in bundle["files"]
+    assert bundle["inputs"]["xai-key-map.json"]["state"] == "invalid"
+
+
+def test_overflow_stale_after_hours_degrades_cleanly(tmp_path: Path):
+    # A6: a 10**400 stale_after_hours (map-level AND per-pool) refuses
+    # CLEANLY — no OverflowError traceback on any path; sync keeps its
+    # rc, view is rc 0 with the pool non-ok, matching show.
+    huge = int("1" + "0" * 400)
+    for scope in ("map", "pool"):
+        state_root = tmp_path / scope / "state"
+        home = tmp_path / scope / "home"
+        home.mkdir(parents=True)
+        usage_dir = state_root / "usage"
+        read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+        resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+        _write_openai(usage_dir, read_at, resets)
+
+        def mutate(mapping, _scope=scope, _huge=huge):
+            if _scope == "map":
+                # The packaged pools all carry their own threshold,
+                # which shadows the default: strip them so the map
+                # default is what every pool derives from.
+                mapping["stale_after_hours"] = _huge
+                for pool in mapping["pools"]:
+                    pool.pop("stale_after_hours", None)
+            else:
+                pool = next(p for p in mapping["pools"]
+                            if "openai.json" in (p.get("files") or []))
+                pool["stale_after_hours"] = _huge
+
+        _write_pool_override(usage_dir, mutate)
+        timer = _write_timer(tmp_path / f"{scope}-timer.json", read_at,
+                             resets)
+        proc = _sync(state_root, home, tmp_path / "nosessions",
+                     opencode_file=timer)
+        assert proc.returncode == 0, (scope, proc.stdout, proc.stderr)
+        assert "Traceback" not in proc.stdout + proc.stderr, scope
+        show = _show(state_root, home, tmp_path / "nosessions",
+                     "--json", opencode_file=timer)
+        assert show.returncode == 0, (scope, show.stderr)
+        assert "Traceback" not in show.stdout + show.stderr, scope
+        view = _generation(state_root, home, "--json")
+        assert view.returncode == 0, (scope, view.stderr)
+        assert "Traceback" not in view.stdout + view.stderr, scope
+        show_rows = {r["pool"]: r
+                     for r in json.loads(show.stdout)["rows"]}
+        view_rows = {r["pool"]: r
+                     for r in json.loads(view.stdout)["rows"]}
+        assert show_rows and view_rows, scope
+        assert show_rows.keys() == view_rows.keys(), scope
+        # Map scope: every pool WITH a reading degrades to
+        # always-STALE (no traceback). Pool scope: the overflowing
+        # pool degrades while fresh pools stay ok. Pools without
+        # files stay missing in both.
+        openai_rows = [r for r in view_rows.values()
+                       if r["pool"] == "OpenAI"]
+        assert openai_rows, scope
+        for row in view_rows.values():
+            if row["status"] == "missing":
+                continue
+            if scope == "map" or row["pool"] == "OpenAI":
+                assert row["status"] == "stale", (scope, row)
+                assert row["stale"] is True, (scope, row)
+
+    # A huge int producer field inside a pool FILE stages as invalid
+    # evidence, never a traceback, with show/view parity.
+    state_root = tmp_path / "file" / "state"
+    home = tmp_path / "file" / "home"
+    home.mkdir(parents=True)
+    usage_dir = state_root / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    (usage_dir / "openai.json").write_text(json.dumps({
+        "provider": "openai", "source": "test", "read_at": read_at,
+        "windows": {"week": {"used_percentage": huge,
+                             "resets_at": resets}}}),
+        encoding="utf-8")
+    # A static timer: show refreshes opencode.json at display time, so
+    # both surfaces must read the same fixture (a live host timer
+    # would tick between the two reads).
+    file_timer = _write_timer(tmp_path / "file-timer.json", read_at,
+                              resets)
+    proc = _sync(state_root, home, tmp_path / "nosessions",
+                 opencode_file=file_timer)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    assert "Traceback" not in proc.stdout + proc.stderr
+    show = _show(state_root, home, tmp_path / "nosessions", "--json",
+                 opencode_file=file_timer)
+    view = _generation(state_root, home, "--json")
+    assert show.returncode == 0 and view.returncode == 0
+    assert "Traceback" not in show.stdout + show.stderr
+    assert "Traceback" not in view.stdout + view.stderr
+    assert (json.loads(show.stdout)["rows"]
+            == json.loads(view.stdout)["rows"])
+
+
+def test_duplicate_uuid_key_map_is_invalid_everywhere(tmp_path: Path):
+    # A7: duplicate keys are rejected BEFORE canonicalizing — a
+    # dup-UUID map is invalid state, never last-wins
+    # present-with-attribution. Show AND view agree (unattributed),
+    # and the staged record is invalid with its reason bound.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+    _write_xai(usage_dir, read_at)
+    # Exact duplicate keys (null then valid): last-wins parsing would
+    # yield present-with-attribution; dup rejection yields invalid.
+    dup = _KEY_UUIDS[0]
+    payload = "{\"" + dup + "\": null, \"" + dup + "\": \"gridiron\"}"
+    _write_key_map(usage_dir, payload)
+    timer = _write_timer(tmp_path / "timer.json", read_at, resets)
+    proc = _sync(state_root, home, tmp_path / "nosessions",
+                 opencode_file=timer)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+
+    bundle = _read_bundle(state_root, 1)
+    key_record = bundle["inputs"]["xai-key-map.json"]
+    assert key_record["state"] == "invalid", key_record
+    assert key_record.get("invalid"), key_record
+
+    show_xai, view_xai = _xai_rows(state_root, home,
+                                  tmp_path / "nosessions", timer)
+    assert show_xai == view_xai
+    day = next(r for r in view_xai if r["window"] == "day")
+    assert day["key_attribution_available"] is False
+    assert day["attributed_usd"] is None
+
 
 def test_corrupt_plus_release_failure_single_null_rc2(
         tmp_path, monkeypatch, capsys):
