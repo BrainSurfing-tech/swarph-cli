@@ -62,7 +62,7 @@ def test_the_error_echo_is_bounded():
                              "validated-head=<40-hex>", "`Relationship: not-author`",
                              "`Relationship: co-author`", "must be exactly `PASS` or `FAIL`",
                              "starting at the beginning of its own line", "--outcome superseded --replacement-row"]),
-    ("board-review-protocol", ["Only if that close is a PASS can it carry `--supersedes <old id>`"]),
+    ("board-review-protocol", ["Only if that close is a PASS can it carry `--supersedes <old id>`", "A finding blocks only if"]),
 ])
 def test_the_skill_texts_state_the_gateway_rules_reviewers_pinned(name, needles):
     # plan-review #9164 (gpt-lc) checked these against mesh-gateway main 74d7c5a:
