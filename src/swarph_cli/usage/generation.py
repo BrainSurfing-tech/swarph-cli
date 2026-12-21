@@ -1171,13 +1171,35 @@ def _ensure_schema(conn) -> None:
 
 
 def _table_names(conn) -> set:
-    """Tables present in this database (missing tables => unborn parts)."""
+    """Tables present in this database (missing tables => unborn parts).
+
+    Tables ONLY: views, indexes, and triggers live in the same
+    namespace but are inventoried separately by ``_schema_objects`` so
+    the admission below can tell a missing table from a foreign object
+    occupying its name.
+    """
     try:
         rows = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'").fetchall()
     except sqlite3.DatabaseError:
         raise
     return {row[0] for row in rows}
+
+
+def _schema_objects(conn) -> list:
+    """Every schema object: (type, name) over the whole namespace.
+
+    Covers tables, views, indexes, and triggers (one namespace in
+    SQLite) with the stored spelling preserved, so the admission can
+    refuse a VIEW (or a case-variant spelling like "META") occupying a
+    reserved name instead of treating that table as absent.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT type, name FROM sqlite_master").fetchall()
+    except sqlite3.DatabaseError:
+        raise
+    return [(row[0], row[1]) for row in rows]
 
 
 def _read_all(conn) -> tuple:
@@ -1423,7 +1445,34 @@ def _admit_store_shape(conn, tables: set, meta: dict, gen_rows: list,
     stream, mark, unknown meta, extra tables) outside the current
     full shape refuses, as does any foreign shape outside the
     handled set even when proven empty.
+
+    The admission inventories the WHOLE sqlite_master object set
+    (tables, views, indexes, triggers — one namespace in SQLite)
+    with case-insensitive name handling BEFORE treating anything as
+    absent. Supported shapes contain NO views at all, and no object
+    of ANY type may collide with a reserved name (meta, generations,
+    generation_files, sqlite_sequence — our DDL creates them with
+    exactly that lowercase spelling, and SQLite identifiers are
+    case-insensitive, so a table literally created as "META" is as
+    foreign as a view named meta).
     """
+    try:
+        objects = _schema_objects(conn)
+    except sqlite3.DatabaseError:
+        raise
+    views = sorted({name for (kind, name) in objects
+                    if isinstance(kind, str) and kind.lower() == "view"
+                    and isinstance(name, str)})
+    if views:
+        return f"store holds foreign views: {views}"
+    collisions = sorted({
+        name for (kind, name) in objects
+        if isinstance(name, str) and name.lower() in KNOWN_TABLES
+        and not (isinstance(kind, str) and kind.lower() == "table"
+                 and name in KNOWN_TABLES)})
+    if collisions:
+        return ("store holds objects colliding with reserved table "
+                f"names: {collisions}")
     if set(tables) - KNOWN_TABLES:
         return ("store holds foreign tables: "
                 f"{sorted(set(tables) - KNOWN_TABLES)}")
