@@ -145,6 +145,12 @@ GENERATION_COLUMNS = frozenset({
     "seq", "generation_id", "started_at", "completed_at",
     "content_digest", "record_digest", "prev_record_digest",
     "pool_map_digest", "pool_map_json"})
+#: Exact column set of the generation_files table (card #2126 round 6:
+#: the rebuild exemption only admits a foreign shape whose files table
+#: already matches — a retired per-row stream column refuses).
+GENERATION_FILE_COLUMNS = frozenset({
+    "seq", "name", "kind", "state", "sha256", "length", "content",
+    "invalid_reason"})
 #: Markers of the retired file store: never migrated, always refused.
 LEGACY_MANIFEST_NAME = "generation.json"
 LEGACY_DIRNAME = "generations"
@@ -515,15 +521,16 @@ def _barrier_chain(directory) -> list:
 
     ``directory`` (the usage dir) first, then ``state_root``, then
     EVERY ancestor up to the filesystem root — each path once,
-    innermost first. Presence/existence is never the criterion: the
-    chain is walked parents, so existing and lock-created ancestors
-    alike are fsynced on every attempt until the first durable
-    generation.
+    innermost first, the walk unbounded (the parents chain always
+    terminates at the filesystem root). Presence/existence is never
+    the criterion: the chain is walked parents, so existing and
+    lock-created ancestors alike are fsynced on every attempt until
+    the first durable generation.
     """
     chain: list = []
     seen: set = set()
     probe = Path(directory)
-    for _ in range(256):
+    while True:
         key = str(probe)
         if key not in seen:
             seen.add(key)
@@ -1045,8 +1052,10 @@ def _check_single_mark(mark, max_seq: "int | None") -> "str | None":
     TEXT/BLOB/REAL mark refuses), equal to max seq for an established
     store. A second row (any name), a missing row with generations
     present, or a non-int seq refuses rc 2 corrupt on every surface.
-    For an empty store, a stray mark row with seq >= 1 is established
-    evidence (refused as a deletion below); a zero mark admits.
+    For an empty store the mark must be ABSENT or exactly integer
+    zero: a stray mark row with seq >= 1 is established evidence
+    (refused as a deletion below), and any other value (negative,
+    non-int) refuses too — only zero admits.
     """
     if mark is None:
         # No sqlite_sequence table at all: an established store
@@ -1069,9 +1078,12 @@ def _check_single_mark(mark, max_seq: "int | None") -> "str | None":
         if seq != max_seq:
             return ("a committed generation was deleted; the stream "
                     "cannot restart over it")
-    elif seq >= 1:
-        return ("a committed generation was deleted; the stream "
-                "cannot restart over it")
+    elif seq != 0:
+        if seq >= 1:
+            return ("a committed generation was deleted; the stream "
+                    "cannot restart over it")
+        return ("sqlite_sequence mark for 'generations' is not valid "
+                f"for an empty store (found {seq})")
     return None
 
 
@@ -1128,6 +1140,64 @@ def _generations_columns(conn) -> "set | None":
     return {row[1] for row in rows}
 
 
+def _generation_files_columns(conn) -> "set | None":
+    """The stored generation_files column set (None when absent)."""
+    try:
+        rows = conn.execute(
+            "PRAGMA table_info(generation_files)").fetchall()
+    except sqlite3.DatabaseError:
+        raise
+    if not rows:
+        return None
+    return {row[1] for row in rows}
+
+
+def _rebuild_shape_admits(meta: dict, columns: "set | None",
+                          files_columns: "set | None") -> bool:
+    """Whether a proven-empty foreign shape may enter the rebuild path.
+
+    The gate's rebuild exemption accepts iff the writer's
+    normalization would produce exactly our DDL from that shape with
+    zero rows: the handled set is exactly one foreign shape — our own
+    column sets without AUTOINCREMENT on the generations table — with
+    bootstrap-only meta (schema_version ABSENT or exactly the
+    supported version). A retired per-row stream column on either
+    table, or any other schema_version, is NOT normalized: it refuses
+    at the gate.
+    """
+    if ("schema_version" in meta
+            and meta["schema_version"] != str(SCHEMA_VERSION)):
+        return False
+    if columns != GENERATION_COLUMNS:
+        return False
+    if (files_columns is not None
+            and files_columns != GENERATION_FILE_COLUMNS):
+        return False
+    return True
+
+
+def _foreign_shape_refusal(meta: dict, columns: "set | None",
+                           files_columns: "set | None") -> str:
+    """The gate refusal for a foreign DDL that may not rebuild.
+
+    Names the first concrete cause: an unsupported schema_version
+    before the table shape, so a bad version refuses with zero
+    effects instead of entering the exemption.
+    """
+    if ("schema_version" in meta
+            and meta["schema_version"] != str(SCHEMA_VERSION)):
+        return ("unsupported store schema_version "
+                f"{meta['schema_version']!r}")
+    if columns is not None and columns != GENERATION_COLUMNS:
+        return ("unsupported store DDL (generations has an "
+                "unsupported shape)")
+    if (files_columns is not None
+            and files_columns != GENERATION_FILE_COLUMNS):
+        return ("unsupported store DDL (generation_files has an "
+                "unsupported shape)")
+    return "unsupported store DDL (generations is not AUTOINCREMENT)"
+
+
 def _admit_store_shape(conn, tables: set, meta: dict, gen_rows: list,
                        file_rows: list, mark: "list | None",
                        *, allow_empty_rebuild: bool = False) -> "str | None":
@@ -1135,16 +1205,20 @@ def _admit_store_shape(conn, tables: set, meta: dict, gen_rows: list,
 
     Returns None when the shape admits, else the refusal detail.
     "empty-rebuild" is the writer-only escape: a proven-empty schema
-    whose generations table lacks AUTOINCREMENT (or carries a
-    non-exact column set) normalizes (the caller drops + recreates our
-    DDL in its writer transaction) instead of refusing; every other
-    surface — including view/list — refuses.
+    carrying exactly the one handled foreign shape (our own column
+    sets without AUTOINCREMENT on the generations table, bootstrap
+    meta) normalizes (the caller drops + recreates our DDL in its
+    writer transaction) instead of refusing; every other surface —
+    including view/list — refuses. The exemption is validated BEFORE
+    it is entered: a bad schema_version or a retired per-row stream
+    column on either table refuses at the gate with zero effects.
 
     Proven-empty means: no generation rows, no file rows, no stream
     key of any kind, no high-water mark, meta keys within
     {schema_version}, and no foreign tables. ANY content (rows,
-    stream, mark, unknown meta, extra tables) with a non-AUTOINCREMENT
-    or wrong-shape generations table refuses.
+    stream, mark, unknown meta, extra tables) with a foreign-shape
+    generations table refuses, as does any foreign shape outside the
+    handled set even when proven empty.
     """
     if set(tables) - KNOWN_TABLES:
         return ("store holds foreign tables: "
@@ -1155,17 +1229,21 @@ def _admit_store_shape(conn, tables: set, meta: dict, gen_rows: list,
         and set(meta) <= {"schema_version"}
         and not (set(tables) - KNOWN_TABLES))
     ddl = _generations_ddl(conn)
-    if ddl is not None and "AUTOINCREMENT" not in ddl.upper():
-        if allow_empty_rebuild and proven_empty:
+    columns = (_generations_columns(conn) if "generations" in tables
+               else None)
+    files_columns = (_generation_files_columns(conn)
+                     if "generation_files" in tables else None)
+    foreign_shape = (
+        (ddl is not None and "AUTOINCREMENT" not in ddl.upper())
+        or (columns is not None and columns != GENERATION_COLUMNS)
+        or (files_columns is not None
+            and files_columns != GENERATION_FILE_COLUMNS))
+    if foreign_shape:
+        if (allow_empty_rebuild and proven_empty
+                and _rebuild_shape_admits(meta, columns,
+                                          files_columns)):
             return "EMPTY-REBUILD"
-        return "unsupported store DDL (generations is not AUTOINCREMENT)"
-    if "generations" in tables:
-        columns = _generations_columns(conn)
-        if columns is not None and columns != GENERATION_COLUMNS:
-            if allow_empty_rebuild and proven_empty:
-                return "EMPTY-REBUILD"
-            return ("unsupported store DDL (generations has an "
-                    "unsupported shape)")
+        return _foreign_shape_refusal(meta, columns, files_columns)
     if "generations" in tables and "sqlite_sequence" not in tables:
         return "unsupported store DDL (generations without sqlite_sequence)"
     if not gen_rows:
@@ -1178,7 +1256,7 @@ def _admit_store_shape(conn, tables: set, meta: dict, gen_rows: list,
         if mark:
             # Zero rows is unborn-valid (our DDL creates the
             # sqlite_sequence table empty); any present mark row must
-            # be exactly the one zero-or-below authority row.
+            # be exactly the one zero authority row.
             mark_detail = _check_single_mark(mark, None)
             if mark_detail is not None:
                 return mark_detail
@@ -1730,9 +1808,10 @@ def commit(usage_dir, pool_map: dict, started_at: datetime,
     Any fsync OSError (injected EIO at ANY ancestor) is rc 1 with no
     generation, and a retry re-runs the whole chain. Once >= 1
     generation is durable, later syncs skip the chain as before
-    (finding 4 created-flag barriers only). A proven-empty
-    non-AUTOINCREMENT/wrong-shape schema normalizes (drop + recreate
-    our DDL) in the first writer transaction instead of refusing.
+    (finding 4 created-flag barriers only). A proven-empty handled
+    foreign shape (our column sets without AUTOINCREMENT) normalizes
+    (drop + recreate our DDL) in the first writer transaction
+    instead of refusing; any other foreign shape refuses.
     One generation transaction then mints the stream (first time) +
     the generation row + file rows; COMMIT; then a best-effort
     ``wal_checkpoint(TRUNCATE)``. Post-commit failures (checkpoint,
@@ -1816,8 +1895,9 @@ def commit(usage_dir, pool_map: dict, started_at: datetime,
         if ddl is not None and "AUTOINCREMENT" not in ddl.upper():
             # Writer-only normalize-or-refuse (card #2126 A2):
             # readers refused this shape in admission. A proven-empty
-            # foreign schema normalizes to ours in this transaction;
-            # ANY content refuses.
+            # HANDLED foreign shape normalizes to ours in this
+            # transaction; ANY content — or any shape outside the
+            # handled set — refuses.
             tables = _table_names(conn)
             try:
                 meta_rows, gen_probe, file_probe, mark_probe = _read_all(

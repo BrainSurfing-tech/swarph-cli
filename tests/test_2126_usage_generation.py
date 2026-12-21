@@ -359,8 +359,8 @@ def test_success_commits_bundle_and_view_matches_show(
 
     The stdout generation tuple matches the stored row+bundle, and the
     generation view rows match `show --json` rows for the same inputs
-    (read_at pinned 2h back so the seconds between the two reads cannot
-    cross a rounding boundary).
+    modulo the wall-clock floats (show derives at wall time, the view
+    at completed_at — see _rows_without_clock).
 
     (Adapted for the SQLite store: generations.db holds one row plus
     file rows; the bundle carries content_digest, record_digest and
@@ -411,7 +411,10 @@ def test_success_commits_bundle_and_view_matches_show(
     assert show.returncode == 0, show.stderr
     show_doc = json.loads(show.stdout)
     assert view_doc["generation"]["generation_id"] == generation_id
-    assert view_doc["rows"] == show_doc["rows"]
+    # Clock-parity exclusion route (see _rows_without_clock): show
+    # derives at wall time, the view at completed_at.
+    assert (_rows_without_clock(view_doc["rows"])
+            == _rows_without_clock(show_doc["rows"]))
 
     table = _generation(state_root, home)
     assert table.returncode == 0, table.stderr
@@ -2161,6 +2164,25 @@ def _xai_rows(state_root: Path, home: Path, sessions: Path,
     return show_xai, view_xai
 
 
+_CLOCK_FLOAT_KEYS = ("age_h", "resets_in_h")
+
+
+def _rows_without_clock(rows: list) -> list:
+    """Row dicts minus the wall-clock-derived floats.
+
+    Show derives rows at WALL time while the generation view derives
+    them at completed_at, so age_h/resets_in_h legitimately differ
+    across a (rounding) second boundary. Show has no SWARPH_USAGE_NOW
+    clock hook (it calls datetime.now directly), so the freeze-both
+    route is unavailable: parity comparisons exclude exactly these
+    two floats while keeping raw read_at/resets_at strings, status,
+    used_pct and attribution compared exactly.
+    """
+    return [{key: value for key, value in row.items()
+             if key not in _CLOCK_FLOAT_KEYS}
+            for row in rows]
+
+
 def test_xai_key_map_four_state_show_view_parity(tmp_path: Path):
     # Finding A: the staged key-map input keeps SIX states, and show
     # (disk) agrees with the generation view (staged) exactly in all of
@@ -2216,7 +2238,10 @@ def test_xai_key_map_four_state_show_view_parity(tmp_path: Path):
 
         show_xai, view_xai = _xai_rows(state_root, home,
                                       tmp_path / "nosessions", timer)
-        assert show_xai == view_xai, name
+        # Clock-parity exclusion route (see _rows_without_clock):
+        # the attribution assertions below stay exact.
+        assert (_rows_without_clock(show_xai)
+                == _rows_without_clock(view_xai)), name
         day = next(r for r in view_xai if r["window"] == "day")
         if name == "valid":
             assert day["key_attribution_available"] is True
@@ -2434,13 +2459,16 @@ def _crash_first_sync_db(state_root: Path, kind: str) -> None:
         elif kind == "all-tables-no-rows":
             conn.executescript(gen._SCHEMA_DDL)
         elif kind == "no-sqlite-sequence":
-            # Full schema without AUTOINCREMENT tracking (only
-            # constructible by hand): no high-water mark to read.
+            # The one handled foreign shape (only constructible by
+            # hand): our own column sets without AUTOINCREMENT
+            # tracking, so no high-water mark to read. A retired
+            # per-row stream column here would NOT be handled — it
+            # refuses at the gate instead of recovering.
             conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, "
                          "value TEXT NOT NULL)")
             conn.execute(
                 "CREATE TABLE generations(seq INTEGER PRIMARY KEY, "
-                "generation_id TEXT NOT NULL UNIQUE, stream_id TEXT, "
+                "generation_id TEXT NOT NULL UNIQUE, "
                 "started_at TEXT NOT NULL, completed_at TEXT NOT NULL, "
                 "content_digest TEXT NOT NULL, "
                 "record_digest TEXT NOT NULL UNIQUE, "
@@ -3133,8 +3161,12 @@ def test_non_autoincrement_store_refuses_everywhere(tmp_path: Path):
 
 def test_empty_non_autoincrement_schema_normalizes_to_seq1(tmp_path: Path):
     # A2: a proven-empty schema (zero rows everywhere, no stream, no
-    # mark) without AUTOINCREMENT normalizes: the first writer
-    # transaction drops + recreates our DDL and commits seq 1.
+    # mark) carrying exactly the one handled foreign shape — our own
+    # column sets without AUTOINCREMENT — normalizes: the first
+    # writer transaction drops + recreates our DDL and commits seq 1.
+    # A retired per-row stream column is NOT handled (it refuses at
+    # the gate — see the round-6 pins below), so this fixture carries
+    # no stream column.
     state_root, home = tmp_path / "state", tmp_path / "home"
     home.mkdir()
     usage_dir = state_root / "usage"
@@ -3147,7 +3179,7 @@ def test_empty_non_autoincrement_schema_normalizes_to_seq1(tmp_path: Path):
                      "('schema_version', '4')")
         conn.execute(
             "CREATE TABLE generations(seq INTEGER PRIMARY KEY, "
-            "generation_id TEXT NOT NULL UNIQUE, stream_id TEXT, "
+            "generation_id TEXT NOT NULL UNIQUE, "
             "started_at TEXT NOT NULL, completed_at TEXT NOT NULL, "
             "content_digest TEXT NOT NULL, "
             "record_digest TEXT NOT NULL UNIQUE, "
@@ -3171,6 +3203,197 @@ def test_empty_non_autoincrement_schema_normalizes_to_seq1(tmp_path: Path):
     assert match and int(match.group(2)) == 1, proc.stdout
     view = _generation(state_root, home)
     assert view.returncode == 0, view.stderr
+
+
+# ── pin: round 6 Fix 1 — rebuild-gate precheck with zero effects ──────
+
+def _gate_snapshot(state_root: Path) -> dict:
+    """The state-tree snapshot minus the lock file the sync must take.
+
+    A gate refusal performs ZERO effects (pool input files
+    byte-identical, no refresh output written, no roster PUT, DB
+    bytes identical) — but acquiring .sync.lock is not an effect of
+    the gate, so the lock file itself is excluded.
+    """
+    return {key: value for key, value in _tree_snapshot(
+        state_root).items() if Path(key).name != gen.LOCK_NAME}
+
+
+def _assert_gate_refusal_zero_effects(state_root: Path, home: Path,
+                                      sessions: Path, *,
+                                      sync_message: str | None = None,
+                                      ) -> None:
+    """The sync gate refuses rc 2 with exactly one null JSON outcome.
+
+    Pins the zero-effects contract: usage-tree bytes identical,
+    roster stub received NO PUT, DB bytes identical — and view/list
+    refuse too.
+    """
+    server, thread, puts, url = _start_gateway("ok")
+    try:
+        before = _gate_snapshot(state_root)
+        db_before = _db_path(state_root).read_bytes()
+        blocked = _sync(state_root, home, sessions, as_json=True,
+                        gateway=url, token=True)
+        assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
+        assert "Traceback" not in blocked.stderr, blocked.stderr
+        assert not GEN_LINE.search(blocked.stdout), blocked.stdout
+        tuples = [json.loads(line) for line in blocked.stdout.splitlines()
+                  if line.startswith("{")]
+        assert len(tuples) == 1, blocked.stdout
+        assert tuples[0] == {"generation_id": None,
+                             "reason": "generation state corrupt"}, (
+            blocked.stdout)
+        if sync_message is not None:
+            assert sync_message in blocked.stderr, blocked.stderr
+        assert puts == [], puts
+        assert _gate_snapshot(state_root) == before
+        assert _db_path(state_root).read_bytes() == db_before
+    finally:
+        _stop_gateway(server)
+    view = _generation(state_root, home)
+    assert view.returncode == 2, view.stdout
+    assert "Traceback" not in view.stderr, view.stderr
+    assert _generation(state_root, home, "--list").returncode == 2
+
+
+def _write_handled_empty_schema(state_root: Path,
+                                schema_version: str = "4") -> Path:
+    """The one handled foreign shape, proven empty.
+
+    Our own column sets without AUTOINCREMENT on the generations
+    table, bootstrap-only meta, zero rows, no mark: the ONLY foreign
+    shape the gate's rebuild exemption admits.
+    """
+    usage_dir = state_root / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(usage_dir / "generations.db"))
+    try:
+        conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, "
+                     "value TEXT NOT NULL)")
+        conn.execute("INSERT INTO meta(key, value) VALUES "
+                     "('schema_version', ?)", (schema_version,))
+        conn.execute(
+            "CREATE TABLE generations(seq INTEGER PRIMARY KEY, "
+            "generation_id TEXT NOT NULL UNIQUE, "
+            "started_at TEXT NOT NULL, completed_at TEXT NOT NULL, "
+            "content_digest TEXT NOT NULL, "
+            "record_digest TEXT NOT NULL UNIQUE, "
+            "prev_record_digest TEXT, pool_map_digest TEXT NOT NULL, "
+            "pool_map_json TEXT NOT NULL)")
+        conn.execute(
+            "CREATE TABLE generation_files(seq INTEGER NOT NULL "
+            "REFERENCES generations(seq), name TEXT NOT NULL, "
+            "kind TEXT NOT NULL, state TEXT NOT NULL, sha256 TEXT, "
+            "length INTEGER, content BLOB, invalid_reason TEXT, "
+            "PRIMARY KEY(seq, kind, name))")
+        conn.commit()
+    finally:
+        conn.close()
+    return usage_dir
+
+
+def test_empty_non_autoincrement_bad_schema_version_refuses_gate(
+        tmp_path: Path):
+    # Fix 1(a): empty non-AUTOINCREMENT + schema_version='999' is NOT
+    # the handled shape — schema_version must be ABSENT or exactly
+    # the supported version to enter the rebuild exemption. The gate
+    # refuses rc 2 BEFORE any effect (no refresh write, no push, no
+    # DB change), with exactly one null JSON outcome.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    usage_dir = _write_handled_empty_schema(state_root, "999")
+    _write_openai(usage_dir, read_at, resets)
+    _assert_gate_refusal_zero_effects(
+        state_root, home, tmp_path / "nosessions",
+        sync_message="schema_version")
+
+
+def _write_current_empty_schema(state_root: Path) -> Path:
+    """An empty v-current store: our DDL, bootstrap-only meta."""
+    usage_dir = state_root / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(usage_dir / "generations.db"))
+    try:
+        conn.executescript(gen._SCHEMA_DDL)
+        conn.execute("INSERT INTO meta(key, value) VALUES "
+                     "('schema_version', '4')")
+        conn.commit()
+    finally:
+        conn.close()
+    return usage_dir
+
+
+def test_empty_autoincrement_retired_stream_column_refuses_gate(
+        tmp_path: Path):
+    # Fix 1(b): empty AUTOINCREMENT + a retired per-row stream_id
+    # column on generations is NOT normalized by the writer — the
+    # gate refuses rc 2 with zero effects. Same for a retired
+    # stream_id column on generation_files.
+    for table in ("generations", "generation_files"):
+        state_root = tmp_path / table / "state"
+        home = tmp_path / table / "home"
+        home.mkdir(parents=True)
+        read_at = _iso(datetime.now(timezone.utc)
+                       - timedelta(minutes=30))
+        resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+        usage_dir = _write_current_empty_schema(state_root)
+        with sqlite3.connect(str(usage_dir / "generations.db")) as conn:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN stream_id TEXT")
+            conn.commit()
+        _write_openai(usage_dir, read_at, resets)
+        _assert_gate_refusal_zero_effects(
+            state_root, home, tmp_path / "nosessions",
+            sync_message="unsupported shape")
+
+
+# ── pin: round 6 Fix 2 — high-water mark on empty stores ──────────────
+
+def test_empty_store_negative_mark_refuses_gate(tmp_path: Path):
+    # Fix 2: an empty (zero-generation) store whose sqlite_sequence
+    # mark is -1 refuses rc 2 at the gate with zero effects — view
+    # and list refuse too. Only ABSENT or exactly 0 admits.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    usage_dir = _write_current_empty_schema(state_root)
+    with sqlite3.connect(str(usage_dir / "generations.db")) as conn:
+        conn.execute("INSERT INTO sqlite_sequence(name, seq)"
+                     " VALUES ('generations', -1)")
+        conn.commit()
+    _write_openai(usage_dir, read_at, resets)
+    _assert_gate_refusal_zero_effects(
+        state_root, home, tmp_path / "nosessions",
+        sync_message="empty store")
+
+
+def test_empty_store_absent_or_zero_mark_mints_seq1(tmp_path: Path):
+    # Fix 2 controls: an empty v-current store with an ABSENT mark
+    # (sqlite_sequence table exists but empty, as our DDL leaves it)
+    # or exactly 0 admits and mints seq 1.
+    for name, mark in (("absent", None), ("zero", 0)):
+        state_root = tmp_path / name / "state"
+        home = tmp_path / name / "home"
+        home.mkdir(parents=True)
+        read_at = _iso(datetime.now(timezone.utc)
+                       - timedelta(minutes=30))
+        resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+        usage_dir = _write_current_empty_schema(state_root)
+        if mark is not None:
+            with sqlite3.connect(
+                    str(usage_dir / "generations.db")) as conn:
+                conn.execute("INSERT INTO sqlite_sequence(name, seq)"
+                             " VALUES ('generations', ?)", (mark,))
+                conn.commit()
+        _write_openai(usage_dir, read_at, resets)
+        proc = _sync(state_root, home, tmp_path / "nosessions")
+        assert proc.returncode == 0, (name, proc.stdout, proc.stderr)
+        match = GEN_LINE.search(proc.stdout)
+        assert match and int(match.group(2)) == 1, (name, proc.stdout)
+        assert _generation(state_root, home).returncode == 0, name
 
 
 def test_unknown_meta_key_empty_db_refuses_everywhere(tmp_path: Path):
@@ -3595,8 +3818,9 @@ def test_overflow_stale_after_hours_degrades_cleanly(tmp_path: Path):
     assert show.returncode == 0 and view.returncode == 0
     assert "Traceback" not in show.stdout + show.stderr
     assert "Traceback" not in view.stdout + view.stderr
-    assert (json.loads(show.stdout)["rows"]
-            == json.loads(view.stdout)["rows"])
+    # Clock-parity exclusion route (see _rows_without_clock).
+    assert (_rows_without_clock(json.loads(show.stdout)["rows"])
+            == _rows_without_clock(json.loads(view.stdout)["rows"]))
 
 
 def test_duplicate_uuid_key_map_is_invalid_everywhere(tmp_path: Path):
@@ -3628,7 +3852,9 @@ def test_duplicate_uuid_key_map_is_invalid_everywhere(tmp_path: Path):
 
     show_xai, view_xai = _xai_rows(state_root, home,
                                   tmp_path / "nosessions", timer)
-    assert show_xai == view_xai
+    # Clock-parity exclusion route (see _rows_without_clock): the
+    # duplicate-UUID verdict assertions below stay exact.
+    assert _rows_without_clock(show_xai) == _rows_without_clock(view_xai)
     day = next(r for r in view_xai if r["window"] == "day")
     assert day["key_attribution_available"] is False
     assert day["attributed_usd"] is None
