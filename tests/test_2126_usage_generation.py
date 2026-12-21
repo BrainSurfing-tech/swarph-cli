@@ -4100,7 +4100,11 @@ def test_restore_leftover_marker_refuses_until_manually_removed(
     # after the operator removes it manually, the SAME store admits
     # normally.
     state_root, home, _usage = _seeded_state(tmp_path)
-    marker = state_root / "usage" / gen.RESTORE_MARKER
+    # The literal on-disk name from the removed procedure, NOT the
+    # module constant: a real leftover was written by the old binary,
+    # so the constant's value itself is part of the contract.
+    assert gen.RESTORE_MARKER == "generations.restore-pending"
+    marker = state_root / "usage" / "generations.restore-pending"
     marker.write_text("leftover from the removed restore procedure\n",
                       encoding="utf-8")
     view = _generation(state_root, home)
