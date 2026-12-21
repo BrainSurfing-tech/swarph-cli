@@ -28,23 +28,46 @@ DIGESTS keep the v1/v2 semantics: ``content_digest`` is over raw
 pool-file bytes + the map digest (identical inputs => identical
 digest; files with no bytes — absent or unreadable — bind the ABSENT
 arm exactly as before). ``record_digest`` is the sha256 of the
-canonical JSON of the seq-independent record object (``stream_id``,
+canonical JSON of the record object (``stream_id``,
 ``generation_id`` — which binds seq — stamps, ``prev_record_digest``,
-``pool_map_digest``, the pool map, and every file's kind/state/sha256/
-length, never the content or the reasons). ``prev_record_digest`` is
+``pool_map_digest``, ``content_digest``, the pool map, and every
+file's kind/state/sha256/length/invalid_reason, never the content or
+the unreadable reasons). Changing a stored ``invalid_reason`` via
+UPDATE breaks ``record_digest``. ``prev_record_digest`` is
 the previous committed row's ``record_digest`` (null for seq 1).
+Schema version is 2; a v1-schema store refuses rc 2 unsupported (never
+deployed).
 
-READ VIEW: ``usage generation`` opens
-``file:<db>?mode=ro`` (``immutable=1`` added only when the ``-wal`` is
-absent or empty, so a read-only open can never observe a stale
-snapshot) with ``query_only=ON`` in ONE read transaction: full history
-verification plus row/file selection is snapshot-consistent under
-concurrent writers natively (WAL). The view NEVER writes: no refresh,
-no snapshot save, no lock acquisition that creates state, no
-dir-barrier fsyncs, no TemporaryDirectory (in-memory derivation from
-BLOBs via the ``documents=`` path). Missing DB => rc 2 "no committed
-generation". An unreadable/corrupt DB (``sqlite3.DatabaseError``, bad
-header) => rc 2, clean, no traceback. Remote PUTs are never rolled
+BOOTSTRAP: an UNBORN store (DB absent, zero bytes, or a valid SQLite
+DB with no committed history evidence at all — no meta stream row,
+zero generation rows, no sqlite_sequence entry) recovers: the writer
+creates the schema idempotently and commits seq 1. An
+ESTABLISHED-LOST store (any history evidence with anything else
+missing) refuses rc 2 forever, never resets.
+
+RESTORE (supported procedure only): out-of-band raw replacement of
+generations.db is UNSUPPORTED and can re-serve old stream:seq tuples
+(consumers refuse on regression — see card #2124). The supported
+procedure is ``--restore-mark`` (refuse everything while the marker
+exists), install a consistent backup out of band, then
+``--restore-rotate`` (verify, mint a FRESH ``current_stream_id``;
+restored rows keep their ORIGINAL ids under the old stream and stay
+readable; the next sync commits max+1 under the new stream).
+
+READ VIEW: ``usage generation`` opens ``file:<db>?mode=ro`` (never
+``immutable=1`` on this mutable WAL store) with ``query_only=ON`` in
+ONE read transaction: full history verification plus row/file
+selection is snapshot-consistent under concurrent writers natively
+(WAL), so a reader holding its transaction across a writer
+commit+checkpoint still sees its own snapshot. The view NEVER writes
+DB/WAL content: SQLite-managed ``-shm`` creation/changes and the
+creation of an EMPTY ``-wal`` are exempt (engine bookkeeping, not
+writes); the reader makes no content change, no checkpoint, no
+refresh/snapshot/app-lock creation, no TemporaryDirectory (in-memory
+derivation from BLOBs via the ``documents=`` path). Missing or UNBORN
+DB => rc 2 "no committed generation". An unreadable/corrupt DB
+(``sqlite3.DatabaseError``, bad header) => rc 2, clean, no traceback.
+Remote PUTs are never rolled
 back: if the roster push succeeded but a later local step fails, the
 rc reflects the local failure and no generation commits.
 
@@ -73,11 +96,15 @@ from pathlib import Path
 from swarph_cli.usage import parse_time, pool_for_file
 
 #: Database schema version (stored in meta; history verification
-#: requires exactly this).
-SCHEMA_VERSION = 1
+#: requires exactly this). v2 binds invalid_reason + content_digest
+#: into record_digest and carries a per-row stream_id for restores.
+SCHEMA_VERSION = 2
 #: The single database file under the usage dir.
 DB_NAME = "generations.db"
 LOCK_NAME = ".sync.lock"
+#: Marker file for the supported restore procedure: while present,
+#: sync/view/list all refuse rc 2 "restore pending".
+RESTORE_MARKER = "generations.restore-pending"
 NOW_ENV_VAR = "SWARPH_USAGE_NOW"
 #: Extra view inputs beyond pool files, bundled under kind="input".
 EXTRA_INPUT_NAMES = ("xai-key-map.json",)
@@ -108,6 +135,7 @@ CREATE TABLE IF NOT EXISTS meta(
 CREATE TABLE IF NOT EXISTS generations(
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   generation_id TEXT NOT NULL UNIQUE,
+  stream_id TEXT,
   started_at TEXT NOT NULL,
   completed_at TEXT NOT NULL,
   content_digest TEXT NOT NULL,
@@ -229,23 +257,28 @@ def _canonical(record: dict) -> str:
 
 def _record_body(*, stream_id: str, generation_id: str, started_at: str,
                  completed_at: str, prev_record_digest, pool_map_digest: str,
-                 pool_map: dict, file_entries: dict) -> dict:
-    """The seq-independent record object bound by ``record_digest``.
+                 pool_map: dict, file_entries: dict,
+                 content_digest: str) -> dict:
+    """The record object bound by ``record_digest`` (schema v2).
 
-    ``file_entries`` maps filename to ``(kind, state, sha256, length)``;
-    content bytes and invalid/unreadable reasons are deliberately NOT
-    bound here (they are bound by ``content_digest`` / the row itself).
-    Commit and history verification both build the body through this
-    one constructor, so recompute always agrees byte-for-byte.
+    ``file_entries`` maps filename to
+    ``(kind, state, sha256, length, invalid_reason)``; content bytes
+    and unreadable reasons are deliberately NOT bound here (they are
+    bound by ``content_digest`` / the row itself). ``invalid_reason``
+    IS bound: editing it via UPDATE breaks the digest. Commit and
+    history verification both build the body through this one
+    constructor, so recompute always agrees byte-for-byte.
     """
     files = {}
     for name in sorted(file_entries):
-        kind, state, sha256, length = file_entries[name]
+        kind, state, sha256, length, invalid_reason = file_entries[name]
         item: dict = {"kind": kind, "state": state}
         if sha256 is not None:
             item["sha256"] = sha256
         if length is not None:
             item["length"] = length
+        if invalid_reason is not None:
+            item["invalid_reason"] = invalid_reason
         files[name] = item
     return {
         "stream_id": stream_id,
@@ -254,6 +287,7 @@ def _record_body(*, stream_id: str, generation_id: str, started_at: str,
         "completed_at": completed_at,
         "prev_record_digest": prev_record_digest,
         "pool_map_digest": pool_map_digest,
+        "content_digest": content_digest,
         "pool_map": pool_map,
         "files": files,
     }
@@ -317,10 +351,18 @@ class SyncLock:
     as GenerationError, so command layers print a clean line (rc 1 on
     sync, read-only render on show) with no traceback — including the
     ``.sync.lock``-is-a-directory case.
+
+    With ``collect_release_error=True``, a release/close OSError is
+    RECORDED on ``release_error`` instead of raised, so a sync outcome
+    computed inside the lock keeps its primary rc: the single emit
+    point after the lock exits reports the recorded error as a stderr
+    cleanup note only (card #2126 finding D).
     """
 
-    def __init__(self, usage_dir):
+    def __init__(self, usage_dir, *, collect_release_error: bool = False):
         self._directory = Path(usage_dir)
+        self._collect_release_error = collect_release_error
+        self.release_error = None
         self._handle = None
 
     def __enter__(self):
@@ -357,15 +399,19 @@ class SyncLock:
         except OSError as exc:
             error = error or exc
         if error is not None:
+            if self._collect_release_error:
+                self.release_error = error
+                return False
             raise GenerationError(
                 f"cannot release lock {self._directory}: {error}"
             ) from error
         return False
 
 
-def locked(usage_dir):
+def locked(usage_dir, *, collect_release_error: bool = False):
     """Blocking flock guard; use as ``with locked(usage_dir):``."""
-    return SyncLock(usage_dir)
+    return SyncLock(usage_dir,
+                    collect_release_error=collect_release_error)
 
 
 # ── injectable durability primitives ─────────────────────────────────────
@@ -682,36 +728,69 @@ def stage_inputs(usage_dir, pool_map) -> StagedInputs:
         record, parsed = _stage_evidence("pool", blobs[name])
         file_records[name] = record
         documents[name] = parsed
-    key_raw = None
-    key_unreadable_reason = None
-    try:
-        key_raw = (directory / EXTRA_INPUT_NAMES[0]).read_bytes()
-    except FileNotFoundError:
-        pass
-    except OSError as exc:
-        key_unreadable_reason = f"cannot read {EXTRA_INPUT_NAMES[0]}: {exc.strerror or exc}"
-    if key_raw is None and key_unreadable_reason is None:
+    # Finding A: the verdict comes from the SAME bounded private
+    # reader the disk/show path uses (xai.read_key_map), with the same
+    # cells show would use (the xAI pool matched by file, then by the
+    # staged document's provider). Oversize and wrong-mode (0644)
+    # classify exactly as show does — attribution unavailable — and
+    # NEVER as absent.
+    xai_document = documents.get("xai.json")
+    xai_provider = (xai_document.get("provider")
+                    if isinstance(xai_document, dict) else None)
+    xai_pool = pool_for_file(pool_map, "xai.json", xai_provider)
+    xai_cells = (xai_pool.get("cells")
+                 if isinstance(xai_pool, dict) else None) or []
+    key_state, key_raw, key_parsed = _xai.read_key_map(
+        directory / EXTRA_INPUT_NAMES[0], xai_cells)
+    if key_state == "absent":
         key_map_info = ("absent", None)
         extra_records = {EXTRA_INPUT_NAMES[0]: {"kind": "input",
                                                "state": "absent"}}
-    elif key_unreadable_reason is not None:
-        # Present but unreadable (a mode-000 key map): it stays
+        key_raw = None
+    elif key_state == "unreadable":
+        # Present but unreadable (a mode-000 or 0644 key map): it stays
         # "unreadable", never absent — attribution unavailable either
         # way, but show and the view must agree on the reason.
         key_map_info = ("unreadable", None)
+        reason = (f"generation staging: cannot privately read "
+                  f"{EXTRA_INPUT_NAMES[0]}")
         extra_records = {EXTRA_INPUT_NAMES[0]: _unreadable_record(
-            "input", key_unreadable_reason)}
-        warnings.append(f"generation staging: {key_unreadable_reason}")
-    elif len(key_raw) > _xai._MAX_BODY:
+            "input", reason)}
+        warnings.append(reason)
+        key_raw = None
+    elif key_state == "invalid":
         key_map_info = ("invalid", None)
-        extra_records = {EXTRA_INPUT_NAMES[0]: {"kind": "input",
-                                               "state": "absent"}}
-    else:
-        record, parsed = _stage_evidence("input", key_raw)
-        if record.get("state") == "invalid":
-            key_map_info = ("invalid", None)
+        if key_raw is not None:
+            # Small-but-bad content (unparseable or shape-violating):
+            # bind the bytes as invalid evidence.
+            reason = (f"generation staging: {EXTRA_INPUT_NAMES[0]} "
+                      f"is not a valid xAI key map")
         else:
-            key_map_info = ("present", parsed)
+            # Oversize: bind EMPTY content with an explicit reason
+            # (binding megabytes is not evidence). The record stays
+            # state invalid — never absent — so the view derives the
+            # same unattributed rows show does (finding A).
+            reason = (f"generation staging: {EXTRA_INPUT_NAMES[0]} "
+                      f"exceeds the size bound; content not bound")
+            key_raw = b""
+        record = {"kind": "input", "state": "invalid",
+                  "invalid": reason,
+                  "sha256": hashlib.sha256(key_raw).hexdigest(),
+                  "length": len(key_raw),
+                  "content_b64": base64.b64encode(key_raw).decode(
+                      "ascii")}
+        extra_records = {EXTRA_INPUT_NAMES[0]: record}
+    else:
+        # Present: bind the canonical bytes of the validated mapping
+        # (last-wins), so the committed record always strictly parses
+        # at view time exactly as the show path classified it.
+        key_raw = json.dumps(key_parsed, sort_keys=True,
+                             separators=(",", ":")).encode("utf-8")
+        record = {"kind": "input", "state": "present",
+                  "sha256": hashlib.sha256(key_raw).hexdigest(),
+                  "length": len(key_raw),
+                  "content_b64": base64.b64encode(key_raw).decode("ascii")}
+        key_map_info = ("present", key_parsed)
         extra_records = {EXTRA_INPUT_NAMES[0]: record}
     # The key-map bytes ride along for the commit (present/invalid bind
     # them); pool sets above (names, digests) are already fixed, so the
@@ -762,30 +841,17 @@ def _connect_writer(path: Path):
     return conn
 
 
-def _reader_uses_immutable(path: Path) -> bool:
-    """True when the read-only open takes ``immutable=1``.
-
-    Only when the ``-wal`` sidecar is absent or empty — a read-only
-    connection can never observe a stale snapshot then, and it creates
-    no ``-shm`` file. With a live (non-empty) ``-wal`` the reader
-    takes plain ``mode=ro`` so un-checkpointed generations stay
-    visible.
-    """
-    try:
-        return (Path(str(path) + "-wal").stat().st_size == 0)
-    except OSError:
-        return True
-
-
 def _connect_reader(path: Path):
     """Strictly read-only connection in ONE read transaction.
 
-    ``sqlite3.DatabaseError`` (bad header, unreadable file) is mapped
-    to CorruptStateError here so every read path stays clean rc 2 with
-    no traceback.
+    Always plain ``mode=ro``: never ``immutable=1`` on this mutable
+    WAL store (finding 2). ``query_only=ON`` plus the single read
+    transaction gives one whole generation set even while a writer
+    commits and checkpoints concurrently. ``sqlite3.DatabaseError``
+    (bad header, unreadable file) is mapped to CorruptStateError here
+    so every read path stays clean rc 2 with no traceback.
     """
-    query = ("mode=ro&immutable=1" if _reader_uses_immutable(path)
-             else "mode=ro")
+    query = "mode=ro"
     uri = ("file:" + urllib.parse.quote(str(path), safe="/:") + "?" + query)
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=30.0,
@@ -810,26 +876,132 @@ def _ensure_schema(conn) -> None:
     conn.executescript(_SCHEMA_DDL)
 
 
+def _table_names(conn) -> set:
+    """Tables present in this database (missing tables => unborn parts)."""
+    try:
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    except sqlite3.DatabaseError:
+        raise
+    return {row[0] for row in rows}
+
+
 def _read_all(conn) -> tuple:
     """(meta, generation rows, file rows, sqlite_sequence mark).
 
-    Raises ``sqlite3.DatabaseError`` on a truncated/corrupt database;
+    Tolerant of a partially created (UNBORN) store: a table that does
+    not exist yet reads as empty instead of raising, so the
+    unborn/established decision below can tell a crashed first sync
+    (recoverable) from a damaged history (refused). Raises
+    ``sqlite3.DatabaseError`` on a truncated/corrupt database;
     callers map it to CorruptStateError.
     """
-    meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
-    gen_rows = conn.execute(
-        "SELECT seq, generation_id, started_at, completed_at,"
-        " content_digest, record_digest, prev_record_digest,"
-        " pool_map_digest, pool_map_json FROM generations ORDER BY seq"
-    ).fetchall()
-    file_rows = conn.execute(
-        "SELECT seq, name, kind, state, sha256, length, content,"
-        " invalid_reason FROM generation_files ORDER BY seq, kind, name"
-    ).fetchall()
-    mark = conn.execute(
-        "SELECT seq FROM sqlite_sequence WHERE name='generations'"
-    ).fetchall()
+    tables = _table_names(conn)
+    if "meta" in tables:
+        meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+    else:
+        meta = {}
+    if "generations" in tables:
+        columns = {row[1] for row in conn.execute(
+            "PRAGMA table_info(generations)").fetchall()}
+        if "stream_id" in columns:
+            gen_rows = conn.execute(
+                "SELECT seq, generation_id, stream_id, started_at,"
+                " completed_at, content_digest, record_digest,"
+                " prev_record_digest, pool_map_digest, pool_map_json"
+                " FROM generations ORDER BY seq"
+            ).fetchall()
+        else:
+            # A pre-column backup awaiting --restore-rotate: the column
+            # reads as NULL and the rotate backfills it from meta.
+            gen_rows = [
+                (seq, generation_id, None, started_at, completed_at,
+                 content_digest, record_digest, prev_record_digest,
+                 pool_map_digest, pool_map_json)
+                for (seq, generation_id, started_at, completed_at,
+                     content_digest, record_digest, prev_record_digest,
+                     pool_map_digest, pool_map_json) in conn.execute(
+                    "SELECT seq, generation_id, started_at,"
+                    " completed_at, content_digest, record_digest,"
+                    " prev_record_digest, pool_map_digest, pool_map_json"
+                    " FROM generations ORDER BY seq").fetchall()
+            ]
+    else:
+        gen_rows = []
+    if "generation_files" in tables:
+        file_rows = conn.execute(
+            "SELECT seq, name, kind, state, sha256, length, content,"
+            " invalid_reason FROM generation_files ORDER BY seq, kind, name"
+        ).fetchall()
+    else:
+        file_rows = []
+    if "sqlite_sequence" in tables:
+        mark = conn.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name='generations'"
+        ).fetchall()
+    else:
+        # The DDL never had AUTOINCREMENT (only constructible by hand:
+        # a real crashed first sync always leaves the table): there is
+        # no high-water mark to read. Callers treat None as "no mark",
+        # never as a deletion.
+        mark = None
     return meta, gen_rows, file_rows, mark
+
+
+def _is_unborn(meta: dict, gen_rows: list, mark: list) -> bool:
+    """True when the store holds NO committed history evidence at all.
+
+    UNBORN = no meta stream row, zero generation rows, and no
+    sqlite_sequence entry for generations (or a 0 entry). Partial DDL
+    (some tables missing, meta with only a schema_version row) is
+    UNBORN: a crashed first sync left it, and the next sync recovers
+    and commits seq 1. Junk non-SQLite bytes never reach here (the
+    read above raises DatabaseError first). ONE helper used by the
+    sync gate and the readers.
+    """
+    if gen_rows:
+        return False
+    if isinstance(meta.get("stream_id"), str) and meta.get("stream_id"):
+        return False
+    if isinstance(meta.get("current_stream_id"), str) and meta.get(
+            "current_stream_id"):
+        return False
+    for (seq,) in (mark or []):
+        if isinstance(seq, int) and seq >= 1:
+            return False
+    return True
+
+
+def _foreign_key_violations(conn) -> list:
+    """Rows from ``PRAGMA foreign_key_check`` (module-level for pins)."""
+    return conn.execute("PRAGMA foreign_key_check;").fetchall()
+
+
+def _stored_pool_map(pool_map_json: str, seq: int) -> dict:
+    """The committed pool map: duplicate-key rejection + shape.
+
+    A duplicate pools member (or any duplicate key) in a stored map
+    refuses rc 2 (finding B): exact membership is re-checked at every
+    admission from the stored bytes, never trusted from the row.
+    """
+    try:
+        pool_map = json.loads(pool_map_json,
+                              object_pairs_hook=_dup_hook)
+    except ValueError as exc:
+        raise _refuse(f"seq {seq} pool_map is not strict JSON: "
+                      f"{exc}") from exc
+    if (not isinstance(pool_map, dict)
+            or not isinstance(pool_map.get("pools"), list)):
+        raise _refuse(f"seq {seq} pool_map has no pools list")
+    seen = set()
+    for entry in pool_map["pools"]:
+        name = entry.get("pool") if isinstance(entry, dict) else None
+        if not isinstance(name, str) or not name:
+            raise _refuse(f"seq {seq} pool_map has a nameless pool")
+        if name in seen:
+            raise _refuse(f"seq {seq} pool_map duplicates pool {name!r}")
+        seen.add(name)
+    return pool_map
 
 
 def _refuse(details: str) -> CorruptStateError:
@@ -839,10 +1011,11 @@ def _refuse(details: str) -> CorruptStateError:
 
 
 def _row_file_entries(files: list) -> dict:
-    """filename -> (kind, state, sha256, length) for the record body."""
+    """filename -> (kind, state, sha256, length, invalid_reason)."""
     entries = {}
-    for _seq, name, kind, state, sha256, length, _content, _reason in files:
-        entries[name] = (kind, state, sha256, length)
+    for _seq, name, kind, state, sha256, length, _content, reason in files:
+        entries[name] = (kind, state, sha256, length,
+                         reason if state == "invalid" else None)
     return entries
 
 
@@ -850,20 +1023,29 @@ def _verify_loaded(meta: dict, gen_rows: list, file_rows: list, mark: list,
                    *, moment: datetime) -> "dict | None":
     """FULL history verification; returns the stream summary or None.
 
-    Fresh (zero rows) requires empty meta and returns None. Otherwise:
-    meta sane, seqs dense ``1..max``, every row's generation_id links
-    ``stream:seq``, stamps ordered, the chain links, every file row is
-    shape-valid with matching bytes, and both digests recompute from
-    the stored fields. ``sqlite_sequence`` pins the high-water mark so
-    a deleted latest row refuses instead of silently restarting.
-    ``moment`` backstops stamp parsing only (the future check is the
-    caller's, on latest + target, with zero skew).
+    UNBORN (no history evidence at all — see ``_is_unborn``) returns
+    None: the sync gate treats it as fresh and the readers report "no
+    committed generation". ESTABLISHED-LOST refuses, never resets.
+    Otherwise: meta sane, seqs dense ``1..max``, every row carries its
+    own stream_id with ``generation_id == row_stream:seq``, row
+    streams form contiguous eras by seq, the first era matches the
+    store stream_id and the head era is the current stream (or, right
+    after a supported rotate, the rotation source recorded in meta
+    ``previous_stream_id``), stamps ordered, the chain links, every
+    file row is shape-valid with matching bytes, and both digests
+    recompute from the stored fields. ``sqlite_sequence`` pins the
+    high-water mark so a deleted latest row refuses instead of
+    silently restarting. ``moment`` backstops stamp parsing only (the
+    future check is the caller's, on latest + target, with zero skew).
     """
     if not gen_rows:
-        if meta:
-            raise _refuse("generations missing for the committed stream")
+        if not _is_unborn(meta, gen_rows, mark):
+            raise _refuse("generation history is damaged; refusing "
+                          "to reset over an established stream")
         return None
-    unknown_meta = sorted(set(meta) - {"schema_version", "stream_id"})
+    unknown_meta = sorted(set(meta) - {"schema_version", "stream_id",
+                                       "current_stream_id",
+                                       "previous_stream_id"})
     if unknown_meta:
         raise _refuse(f"store meta has unknown keys: {unknown_meta}")
     if meta.get("schema_version") != str(SCHEMA_VERSION):
@@ -872,25 +1054,70 @@ def _verify_loaded(meta: dict, gen_rows: list, file_rows: list, mark: list,
     stream_id = meta.get("stream_id")
     if not isinstance(stream_id, str) or not stream_id:
         raise _refuse("store stream_id is missing")
+    current_stream_id = meta.get("current_stream_id")
+    if not isinstance(current_stream_id, str) or not current_stream_id:
+        raise _refuse("store current_stream_id is missing")
     seqs = [row[0] for row in gen_rows]
     if seqs != list(range(1, seqs[-1] + 1)):
         raise _refuse("generation seqs are not dense 1..latest: "
                       f"{seqs}")
-    if not mark or mark[0][0] != seqs[-1]:
+    if mark is None:
+        # No sqlite_sequence table in this DDL (hand-built, never from
+        # a real crash): density above still guards middle gaps; the
+        # high-water pin cannot apply.
+        pass
+    elif not mark or mark[0][0] != seqs[-1]:
         raise _refuse("a committed generation was deleted; the stream "
                       "cannot restart over it")
+    row_streams = [row[2] for row in gen_rows]
+    if any(not isinstance(item, str) or not item for item in row_streams):
+        raise _refuse("a generation row has no stream_id")
+    if row_streams[0] != stream_id:
+        raise _refuse("the first generation era does not match "
+                      "the store stream_id")
+    # Eras are contiguous runs by seq: once a stream is left it never
+    # returns (a hand-built A,B,A history refuses here).
+    seen_streams = {row_streams[0]}
+    for earlier, later in zip(row_streams, row_streams[1:]):
+        if later != earlier:
+            if later in seen_streams:
+                raise _refuse("generation streams do not form "
+                              "contiguous eras by seq")
+            seen_streams.add(earlier)
+    # The head era is the current stream — except right after a
+    # supported rotate, when NO row carries the fresh stream yet and
+    # the restored rows must stay readable: then the head era is the
+    # rotation source (meta previous_stream_id, set by the rotate in
+    # the same transaction as the fresh current_stream_id).
+    previous_stream_id = meta.get("previous_stream_id")
+    allowed_heads = {current_stream_id}
+    if isinstance(previous_stream_id, str) and previous_stream_id:
+        allowed_heads.add(previous_stream_id)
+    if row_streams[-1] not in allowed_heads:
+        raise _refuse("the latest generation era matches neither "
+                      "the store current_stream_id nor the rotation "
+                      "source")
     files_by_seq: dict = {}
     for file_row in file_rows:
         files_by_seq.setdefault(file_row[0], []).append(file_row)
+    # Finding 5: the exact-set check covers the files table GLOBALLY —
+    # no generation_files seq may exist without its generation row (the
+    # PRAGMA foreign_key_check the callers run covers it too; both are
+    # asserted — a hand-inserted orphan with FK off refuses here even
+    # when the pragma is unavailable).
+    file_seqs = sorted({file_row[0] for file_row in file_rows})
+    if any(seq not in seqs for seq in file_seqs):
+        raise _refuse("generation_files holds a seq with no "
+                      "generation row")
     previous_record = None
     previous_completed = None
     for row in gen_rows:
-        (seq, generation_id, started_at, completed_at, content_digest,
-         record_digest, prev_record_digest, pool_map_digest,
-         pool_map_json) = row
-        if generation_id != f"{stream_id}:{seq}":
+        (seq, generation_id, row_stream, started_at, completed_at,
+         content_digest, record_digest, prev_record_digest,
+         pool_map_digest, pool_map_json) = row
+        if generation_id != f"{row_stream}:{seq}":
             raise _refuse(f"seq {seq} generation_id does not match "
-                          "stream_id:seq")
+                          "its row stream_id:seq")
         started = parse_time(started_at)
         completed = parse_time(completed_at)
         if started is None or completed is None:
@@ -902,14 +1129,7 @@ def _verify_loaded(meta: dict, gen_rows: list, file_rows: list, mark: list,
                           "generation: clock regression")
         if prev_record_digest != previous_record:
             raise _refuse(f"seq {seq} breaks the record chain")
-        try:
-            pool_map = json.loads(pool_map_json)
-        except ValueError as exc:
-            raise _refuse(f"seq {seq} pool_map is not JSON: "
-                          f"{exc}") from exc
-        if (not isinstance(pool_map, dict)
-                or not isinstance(pool_map.get("pools"), list)):
-            raise _refuse(f"seq {seq} pool_map has no pools list")
+        pool_map = _stored_pool_map(pool_map_json, seq)
         if pool_map_digest != pool_map_digest_of(pool_map):
             raise _refuse(f"seq {seq} pool_map_digest does not match "
                           "the stored pool_map")
@@ -960,17 +1180,20 @@ def _verify_loaded(meta: dict, gen_rows: list, file_rows: list, mark: list,
             raise _refuse(f"seq {seq} content_digest mismatch: content "
                           "does not match digest")
         body = _record_body(
-            stream_id=stream_id, generation_id=generation_id,
+            stream_id=row_stream, generation_id=generation_id,
             started_at=started_at, completed_at=completed_at,
             prev_record_digest=prev_record_digest,
             pool_map_digest=pool_map_digest, pool_map=pool_map,
-            file_entries=_row_file_entries(files))
+            file_entries=_row_file_entries(files),
+            content_digest=content_digest)
         if record_digest != record_digest_of(body):
             raise _refuse(f"seq {seq} record_digest mismatch: record "
                           "does not match digest")
         previous_record = record_digest
         previous_completed = completed
-    return {"stream_id": stream_id, "latest_seq": seqs[-1],
+    return {"stream_id": stream_id,
+            "current_stream_id": current_stream_id,
+            "latest_seq": seqs[-1],
             "latest_record_digest": previous_record,
             "latest_completed": previous_completed}
 
@@ -985,6 +1208,53 @@ def pool_map_digest_of(pool_map: dict) -> str:
     return pool_map_digest(pool_map)
 
 
+def _raise_if_restore_pending(directory: Path) -> None:
+    """The supported-restore gate: a present marker refuses everything.
+
+    While ``generations.restore-pending`` exists, sync, view and list
+    all refuse rc 2 "restore pending" (sync prints its single null
+    outcome per §D): the operator is mid-restore and the installed DB
+    is not yet admitted. The marker itself is never state to verify —
+    only its presence matters.
+    """
+    marker = Path(directory) / RESTORE_MARKER
+    try:
+        present = marker.exists() or marker.is_symlink()
+    except OSError:
+        present = False
+    if present:
+        raise CorruptStateError(
+            "generation state restore pending "
+            f"(resolve it with --restore-rotate)")
+
+
+def _load_and_verify(conn, *, moment: datetime) -> tuple:
+    """_read_all + foreign_key_check + _verify_loaded (ONE admission).
+
+    Every admit (sync gate, view, list, commit, rotate) runs the full
+    history verification AND ``PRAGMA foreign_key_check`` (finding 5:
+    any violation refuses rc 2). Returns ``(summary, loaded)`` where
+    summary is None for UNBORN and loaded is the raw read tuple.
+    """
+    try:
+        meta, gen_rows, file_rows, mark = _read_all(conn)
+    except sqlite3.DatabaseError as exc:
+        raise _refuse(f"{DB_NAME} is not a readable store: "
+                      f"{exc}") from exc
+    try:
+        violations = _foreign_key_violations(conn)
+    except sqlite3.DatabaseError as exc:
+        raise _refuse(f"{DB_NAME} is not a readable store: "
+                      f"{exc}") from exc
+    if violations:
+        raise _refuse("foreign_key_check found "
+                      f"{len(violations)} violation(s): a file row "
+                      "references no generation")
+    summary = _verify_loaded(meta, gen_rows, file_rows, mark,
+                             moment=moment)
+    return summary, (meta, gen_rows, file_rows, mark)
+
+
 def _check_not_future(label: str, completed: datetime, moment: datetime,
                       generation_id: str) -> None:
     """Zero-skew future-evidence check: the reader clock is authority."""
@@ -997,18 +1267,20 @@ def _check_not_future(label: str, completed: datetime, moment: datetime,
 # ── seq allocation / commit ──────────────────────────────────────────────
 
 def _insert_generation_row(conn, *, seq: int, generation_id: str,
-                           started_at: str, completed_at: str,
-                           content_digest: str, record_digest: str,
-                           prev_record_digest, pool_map_digest: str,
+                           stream_id: str, started_at: str,
+                           completed_at: str, content_digest: str,
+                           record_digest: str, prev_record_digest,
+                           pool_map_digest: str,
                            pool_map_json: str) -> None:
     """Module-level insert so fault-injection tests can patch it."""
     conn.execute(
-        "INSERT INTO generations(seq, generation_id, started_at,"
-        " completed_at, content_digest, record_digest,"
+        "INSERT INTO generations(seq, generation_id, stream_id,"
+        " started_at, completed_at, content_digest, record_digest,"
         " prev_record_digest, pool_map_digest, pool_map_json)"
-        " VALUES (?,?,?,?,?,?,?,?,?)",
-        (seq, generation_id, started_at, completed_at, content_digest,
-         record_digest, prev_record_digest, pool_map_digest, pool_map_json))
+        " VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (seq, generation_id, stream_id, started_at, completed_at,
+         content_digest, record_digest, prev_record_digest,
+         pool_map_digest, pool_map_json))
 
 
 def _insert_file_rows(conn, seq: int, file_params: list) -> None:
@@ -1059,34 +1331,32 @@ def _strict_pool_map(pool_map: dict) -> tuple:
 
 
 def check_syncable(usage_dir) -> "dict | None":
-    """Fail-fast gate for sync: legacy/corrupt state refuses, else a summary.
+    """Fail-fast gate for sync: legacy/corrupt/restore state refuses.
 
     Opens the store strictly read-only and runs FULL history
-    verification (dense seqs, chain, digest recomputes); the latest
-    generation completed in the reader's future refuses with zero
-    skew. Returns None when fresh (no DB yet), else the stream
-    summary. Raises CorruptStateError (caller: rc 2, no refresh, no
-    push, no commit).
+    verification (dense seqs, chain, digest recomputes, FK check); the
+    latest generation completed in the reader's future refuses with
+    zero skew. Returns None when fresh (no DB yet) or UNBORN (a
+    crashed first sync left no history evidence: the commit recovers),
+    else the stream summary. Raises CorruptStateError (caller: rc 2,
+    no refresh, no push, no commit).
     """
     directory = Path(usage_dir)
     _raise_if_legacy(directory)
+    _raise_if_restore_pending(directory)
     db = directory / DB_NAME
     if not db.exists():
         return None
     conn = _connect_reader(db)
     try:
-        try:
-            meta, gen_rows, file_rows, mark = _read_all(conn)
-        except sqlite3.DatabaseError as exc:
-            raise _refuse(f"{DB_NAME} is not a readable store: "
-                          f"{exc}") from exc
-        summary = _verify_loaded(meta, gen_rows, file_rows, mark,
-                                 moment=now())
-        if summary is None:
-            raise _refuse("generations missing for the committed stream")
-        _check_not_future("latest", summary["latest_completed"], now(),
-                          f"{summary['stream_id']}"
-                          f":{summary['latest_seq']}")
+        summary, _loaded = _load_and_verify(conn, moment=now())
+        if summary is not None:
+            _check_not_future("latest", summary["latest_completed"],
+                              now(),
+                              f"{summary['stream_id']}"
+                              f":{summary['latest_seq']}")
+        # UNBORN (summary None): sync proceeds and recovers; readers
+        # report "no committed generation" for the same state.
         conn.execute("COMMIT;")
     except GenerationError:
         _close_quietly(conn)
@@ -1100,28 +1370,51 @@ def check_syncable(usage_dir) -> "dict | None":
 
 
 def commit(usage_dir, pool_map: dict, started_at: datetime,
-           staged: StagedInputs) -> dict:
+           staged: StagedInputs, *, usage_dir_created=None,
+           state_root_created=None) -> dict:
     """Commit one generation from staged inputs; returns the entry dict.
 
     Caller holds ``locked(usage_dir)`` and staged the inputs BEFORE the
     roster push (the push plan and this commit bind the same bytes).
     ``completed_at`` is sampled AFTER the inputs were staged, just before
-    the write. One transaction: schema + stream mint (first time) +
-    generation row + file rows; COMMIT; then a best-effort
+    the write. ``usage_dir_created``/``state_root_created`` are the
+    pre-lock existence observations from the CLI path (finding 4):
+    None means "decide from current state" (direct callers).
+
+    Ordering (finding 4): after dir creation, BEFORE the generation
+    transaction, fsync ``state_root.parent`` when the state root was
+    created this run and ``usage_dir.parent`` when the usage dir was —
+    EIO on either is rc 1 with no generation. When the DB file is new,
+    the schema DDL commits in its own connection first (still UNBORN),
+    then ``_fsync_dir(usage_dir)`` covers the db/-wal/-shm entries —
+    EIO is rc 1 with no generation (retry recovers). One generation
+    transaction then mints the stream (first time) + the generation
+    row + file rows; COMMIT; then a best-effort
     ``wal_checkpoint(TRUNCATE)``. Post-commit failures (checkpoint,
     usage-dir fsync) are stderr warnings only. Raises
     CorruptStateError / ClockRegressionError (rc 2) or
     CommitFailedError (rc 1).
     """
     directory = Path(usage_dir)
+    state_root = directory.parent
+    if usage_dir_created is None:
+        usage_dir_created = not directory.is_dir()
+    if state_root_created is None:
+        state_root_created = not state_root.is_dir()
     try:
-        created = not directory.is_dir()
         directory.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise CommitFailedError(
             f"generation commit failed: cannot create {directory}: "
             f"{exc.strerror or exc}") from exc
-    if created:
+    if state_root_created:
+        try:
+            _fsync_parent_entry(state_root)
+        except OSError as exc:
+            raise CommitFailedError(
+                f"generation commit failed: cannot fsync the parent of "
+                f"{state_root}: {exc.strerror or exc}") from exc
+    if usage_dir_created:
         try:
             _fsync_parent_entry(directory)
         except OSError as exc:
@@ -1129,10 +1422,31 @@ def commit(usage_dir, pool_map: dict, started_at: datetime,
                 f"generation commit failed: cannot fsync the parent of "
                 f"{directory}: {exc.strerror or exc}") from exc
     _raise_if_legacy(directory)
+    _raise_if_restore_pending(directory)
     map_digest, map_json = _strict_pool_map(pool_map)
     db = directory / DB_NAME
     db_missing = not db.exists()
     moment = now()
+    if db_missing:
+        # Schema-only commit first (still UNBORN: no generation rows,
+        # no stream): a crash here recovers on retry. Then fsync the
+        # usage dir for the db/-wal/-shm entries BEFORE any
+        # generation row exists.
+        schema_conn = _connect_writer(db)
+        try:
+            _ensure_schema(schema_conn)
+        except (sqlite3.Error, OSError) as exc:
+            _close_quietly(schema_conn)
+            raise CommitFailedError(
+                f"generation commit failed: cannot create the schema "
+                f"on {DB_NAME}: {exc}") from exc
+        _close_quietly(schema_conn)
+        try:
+            _fsync_dir(directory)
+        except OSError as exc:
+            raise CommitFailedError(
+                f"generation commit failed: cannot fsync {directory}: "
+                f"{exc.strerror or exc}") from exc
     conn = _connect_writer(db)
     minted = False
     try:
@@ -1143,25 +1457,32 @@ def commit(usage_dir, pool_map: dict, started_at: datetime,
             raise CommitFailedError(
                 f"generation commit failed: cannot begin on {DB_NAME}: "
                 f"{exc}") from exc
-        try:
-            meta, gen_rows, file_rows, mark = _read_all(conn)
-        except sqlite3.DatabaseError as exc:
-            raise _refuse(f"{DB_NAME} is not a readable store: "
-                          f"{exc}") from exc
-        summary = _verify_loaded(meta, gen_rows, file_rows, mark,
-                                 moment=moment)
+        summary, _loaded = _load_and_verify(conn, moment=moment)
         if summary is None:
+            # UNBORN recovery: a crashed first sync may have left a
+            # schema_version row (or partial DDL), so the mint is
+            # INSERT OR REPLACE, never a bare INSERT.
             stream_id = uuid.uuid4().hex
-            conn.execute("INSERT INTO meta(key, value) VALUES (?,?)",
+            conn.execute("INSERT OR REPLACE INTO meta(key, value)"
+                         " VALUES (?,?)",
                          ("schema_version", str(SCHEMA_VERSION)))
-            conn.execute("INSERT INTO meta(key, value) VALUES (?,?)",
+            conn.execute("INSERT OR REPLACE INTO meta(key, value)"
+                         " VALUES (?,?)",
                          ("stream_id", stream_id))
+            conn.execute("INSERT OR REPLACE INTO meta(key, value)"
+                         " VALUES (?,?)",
+                         ("current_stream_id", stream_id))
+            conn.execute("INSERT OR REPLACE INTO meta(key, value)"
+                         " VALUES (?,?)",
+                         ("previous_stream_id", stream_id))
             minted = True
+            row_stream = stream_id
             previous_record = None
             previous_completed = None
             seq = 1
         else:
             stream_id = summary["stream_id"]
+            row_stream = summary["current_stream_id"]
             previous_record = summary["latest_record_digest"]
             previous_completed = summary["latest_completed"]
             seq = summary["latest_seq"] + 1
@@ -1178,7 +1499,7 @@ def commit(usage_dir, pool_map: dict, started_at: datetime,
                 "(completed_at is before the previous generation: "
                 "clock regression)")
 
-        generation_id = f"{stream_id}:{seq}"
+        generation_id = f"{row_stream}:{seq}"
         started_stamp = iso_us(started_at)
         completed_stamp = iso_us(completed)
         file_entries = {}
@@ -1205,7 +1526,8 @@ def commit(usage_dir, pool_map: dict, started_at: datetime,
                 length = None
                 content = None
                 reason = record.get("unreadable")
-            file_entries[name] = (kind, state, sha256, length)
+            file_entries[name] = (kind, state, sha256, length, reason
+                                  if state == "invalid" else None)
             file_params.append((name, kind, state, sha256, length,
                                 content, reason))
             if kind == "pool":
@@ -1237,7 +1559,8 @@ def commit(usage_dir, pool_map: dict, started_at: datetime,
                 content_bytes = None
                 reason = (record.get("unreadable")
                           if state == "unreadable" else None)
-            file_entries[name] = (kind, state, sha256, length)
+            file_entries[name] = (kind, state, sha256, length, reason
+                                  if state == "invalid" else None)
             file_params.append((name, kind, state, sha256, length,
                                 content_bytes, reason))
         blobs = {name: staged.blobs[name]
@@ -1245,14 +1568,15 @@ def commit(usage_dir, pool_map: dict, started_at: datetime,
         content_digest = compute_digest(sorted(pool_names), blobs,
                                         map_digest)
         body = _record_body(
-            stream_id=stream_id, generation_id=generation_id,
+            stream_id=row_stream, generation_id=generation_id,
             started_at=started_stamp, completed_at=completed_stamp,
             prev_record_digest=previous_record,
             pool_map_digest=map_digest, pool_map=pool_map,
-            file_entries=file_entries)
+            file_entries=file_entries, content_digest=content_digest)
         record_digest = record_digest_of(body)
         _insert_generation_row(
             conn, seq=seq, generation_id=generation_id,
+            stream_id=row_stream,
             started_at=started_stamp, completed_at=completed_stamp,
             content_digest=content_digest, record_digest=record_digest,
             prev_record_digest=previous_record,
@@ -1302,8 +1626,8 @@ def commit(usage_dir, pool_map: dict, started_at: datetime,
 
 def _assemble_bundle(stream_id: str, row: tuple, files: list) -> tuple:
     """(entry, bundle) for one verified generation row + its file rows."""
-    (seq, generation_id, started_at, completed_at, content_digest,
-     record_digest, prev_record_digest, _map_digest,
+    (seq, generation_id, row_stream, started_at, completed_at,
+     content_digest, record_digest, prev_record_digest, _map_digest,
      pool_map_json) = row
     pool_map = json.loads(pool_map_json)
     file_records: dict = {}
@@ -1373,29 +1697,24 @@ def load_committed(usage_dir, *, seq=None, generation_id=None):
     """(entry, bundle) for the read view; raises GenerationError.
 
     Default: the latest generation. ``seq``/``generation_id`` select
-    one verified row. Opens ``mode=ro`` (``immutable=1`` when the
-    ``-wal`` is absent/empty) with ``query_only=ON`` in ONE read
-    transaction: full history verification plus row/file selection is
-    snapshot-consistent under concurrent writers. The latest (and any
-    --seq target) with ``completed_at`` past the reader clock refuses
-    with zero skew.
+    one verified row. Opens plain ``mode=ro`` (never ``immutable=1``)
+    with ``query_only=ON`` in ONE read transaction: full history
+    verification plus row/file selection is snapshot-consistent under
+    concurrent writers. The latest (and any --seq target) with
+    ``completed_at`` past the reader clock refuses with zero skew.
     """
     if seq is not None and generation_id is not None:
         raise GenerationError("--seq and --id are mutually exclusive")
     directory = Path(usage_dir)
     _raise_if_legacy(directory)
+    _raise_if_restore_pending(directory)
     db = directory / DB_NAME
     if not db.exists():
         raise GenerationError("no committed generation")
     conn = _connect_reader(db)
     try:
-        try:
-            meta, gen_rows, file_rows, mark = _read_all(conn)
-        except sqlite3.DatabaseError as exc:
-            raise _refuse(f"{DB_NAME} is not a readable store: "
-                          f"{exc}") from exc
-        summary = _verify_loaded(meta, gen_rows, file_rows, mark,
-                                 moment=now())
+        summary, (_meta, gen_rows, file_rows, _mark) = _load_and_verify(
+            conn, moment=now())
         if summary is None:
             raise GenerationError("no committed generation")
         moment = now()
@@ -1408,8 +1727,8 @@ def load_committed(usage_dir, *, seq=None, generation_id=None):
         wanted, wanted_files = _select_target(
             gen_rows, files_by_seq, seq=seq, generation_id=generation_id)
         _check_not_future(f"seq {wanted[0]}",
-                          parse_time(wanted[3]), moment, wanted[1])
-        entry, bundle = _assemble_bundle(summary["stream_id"], wanted,
+                          parse_time(wanted[4]), moment, wanted[1])
+        entry, bundle = _assemble_bundle(wanted[2], wanted,
                                          wanted_files)
         conn.execute("COMMIT;")
     except GenerationError:
@@ -1510,18 +1829,14 @@ def list_generations(usage_dir) -> dict:
     """
     directory = Path(usage_dir)
     _raise_if_legacy(directory)
+    _raise_if_restore_pending(directory)
     db = directory / DB_NAME
     if not db.exists():
         raise GenerationError("no committed generation")
     conn = _connect_reader(db)
     try:
-        try:
-            meta, gen_rows, file_rows, mark = _read_all(conn)
-        except sqlite3.DatabaseError as exc:
-            raise _refuse(f"{DB_NAME} is not a readable store: "
-                          f"{exc}") from exc
-        summary = _verify_loaded(meta, gen_rows, file_rows, mark,
-                                 moment=now())
+        summary, (_meta, gen_rows, _file_rows, _mark) = _load_and_verify(
+            conn, moment=now())
         if summary is None:
             raise GenerationError("no committed generation")
         _check_not_future("latest", summary["latest_completed"], now(),
@@ -1531,8 +1846,8 @@ def list_generations(usage_dir) -> dict:
             "stream_id": summary["stream_id"],
             "generations": [
                 {"seq": row[0], "generation_id": row[1],
-                 "completed_at": row[3], "content_digest": row[4],
-                 "record_digest": row[5]}
+                 "completed_at": row[4], "content_digest": row[5],
+                 "record_digest": row[6]}
                 for row in gen_rows
             ],
             "gaps": [],
@@ -1547,3 +1862,165 @@ def list_generations(usage_dir) -> dict:
                       f"{exc}") from exc
     _close_quietly(conn)
     return payload
+
+
+# ── supported restore ────────────────────────────────────────────────────
+
+def mark_restore_pending(usage_dir) -> Path:
+    """Create the restore marker (caller holds the sync flock).
+
+    While the marker exists, sync/view/list all refuse rc 2 "restore
+    pending". The operator then stops everything and installs a
+    consistent backup generations.db out of band, then runs
+    ``--restore-rotate``. A second mark while one is pending refuses
+    rc 2 (no double-mark). The marker file itself is fsynced, then the
+    usage dir, so the pending state survives a crash.
+    """
+    directory = Path(usage_dir)
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise CommitFailedError(
+            f"generation restore mark failed: cannot create "
+            f"{directory}: {exc.strerror or exc}") from exc
+    marker = directory / RESTORE_MARKER
+    try:
+        if marker.exists() or marker.is_symlink():
+            raise GenerationError(
+                "generation restore already pending "
+                f"({RESTORE_MARKER} exists: resolve it with "
+                "--restore-rotate)")
+    except OSError as exc:
+        raise CommitFailedError(
+            f"generation restore mark failed: cannot stat "
+            f"{marker}: {exc.strerror or exc}") from exc
+    stamp = iso_us(now())
+    try:
+        with open(marker, "w", encoding="utf-8") as handle:
+            handle.write(f"restore pending since {stamp}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        _fsync_dir(directory)
+    except OSError as exc:
+        raise CommitFailedError(
+            f"generation restore mark failed: cannot write "
+            f"{marker}: {exc.strerror or exc}") from exc
+    return marker
+
+
+def rotate_restored(usage_dir) -> dict:
+    """Admit the installed backup under a FRESH stream (holds flock).
+
+    Requires the marker (else rc 2). Fully verifies the installed DB
+    with the existing history verification — corrupt refuses rc 2 and
+    the marker STAYS. Pre-column backups gain the stream_id column
+    (backfilled from meta) before verification; a missing
+    ``current_stream_id`` is backfilled from ``stream_id`` (there is
+    no deployed v1, so this only ever fires in constructed states).
+    Rotation then sets meta ``current_stream_id`` to a fresh uuid
+    (recording the old one as ``previous_stream_id``) in ONE
+    transaction. Restored rows keep their ORIGINAL generation_ids
+    (old stream) and stay readable — the head era may be the rotation
+    source until the next sync; the next sync commits max+1 under the
+    new stream, so stream:seq is never reused. The usage dir is
+    fsynced, the marker unlinked, and the usage dir fsynced again.
+    """
+    directory = Path(usage_dir)
+    marker = directory / RESTORE_MARKER
+    try:
+        pending = marker.exists() or marker.is_symlink()
+    except OSError as exc:
+        raise CommitFailedError(
+            f"generation restore rotate failed: cannot stat "
+            f"{marker}: {exc.strerror or exc}") from exc
+    if not pending:
+        raise GenerationError(
+            "no generation restore is pending "
+            f"(mark one first with --restore-mark)")
+    db = directory / DB_NAME
+    if not db.exists():
+        raise GenerationError(
+            "generation restore rotate refused: no installed "
+            f"{DB_NAME} to admit (marker stays)")
+    try:
+        conn = _connect_writer(db)
+    except CommitFailedError as exc:
+        # A truncated/junk installed backup fails the writer setup
+        # (even the header magic can survive a 64-byte truncation, so
+        # no header probe can distinguish this): opening the install
+        # for verification is itself verification — failure refuses
+        # rc 2 with the marker staying.
+        raise _refuse(f"{DB_NAME} is not a readable store: "
+                      f"{exc}") from exc
+    try:
+        try:
+            _ensure_schema(conn)
+        except sqlite3.Error as exc:
+            _close_quietly(conn)
+            raise _refuse(f"{DB_NAME} is not a readable store: "
+                          f"{exc}") from exc
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+        except sqlite3.Error as exc:
+            raise CommitFailedError(
+                f"generation restore rotate failed: cannot begin on "
+                f"{DB_NAME}: {exc}") from exc
+        try:
+            columns = {row[1] for row in conn.execute(
+                "PRAGMA table_info(generations)").fetchall()}
+            if "stream_id" not in columns:
+                conn.execute(
+                    "ALTER TABLE generations ADD COLUMN stream_id TEXT")
+            meta_rows = dict(conn.execute(
+                "SELECT key, value FROM meta").fetchall())
+            old_stream = meta_rows.get("stream_id")
+            if not isinstance(old_stream, str) or not old_stream:
+                raise _refuse("installed backup has no stream_id")
+            conn.execute(
+                "UPDATE generations SET stream_id=? "
+                "WHERE stream_id IS NULL", (old_stream,))
+            if not isinstance(meta_rows.get("current_stream_id"), str) or \
+                    not meta_rows.get("current_stream_id"):
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?,?)",
+                    ("current_stream_id", old_stream))
+            summary, _loaded = _load_and_verify(conn, moment=now())
+            if summary is None:
+                raise _refuse("installed backup holds no committed "
+                              "generation")
+            fresh = uuid.uuid4().hex
+            if fresh == summary["current_stream_id"]:
+                fresh = uuid.uuid4().hex
+            conn.execute(
+                "UPDATE meta SET value=? WHERE key='current_stream_id'",
+                (fresh,))
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?,?)",
+                ("previous_stream_id", summary["current_stream_id"]))
+            conn.execute("COMMIT;")
+        except GenerationError:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        except sqlite3.Error as exc:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise _refuse(f"{DB_NAME} is not a readable store: "
+                          f"{exc}") from exc
+    finally:
+        _close_quietly(conn)
+    try:
+        _fsync_dir(directory)
+        os.unlink(marker)
+        _fsync_dir(directory)
+    except OSError as exc:
+        raise CommitFailedError(
+            f"generation restore rotate failed: cannot clear "
+            f"{marker}: {exc.strerror or exc}") from exc
+    return {"stream_id": summary["stream_id"],
+            "current_stream_id": fresh,
+            "latest_seq": summary["latest_seq"]}

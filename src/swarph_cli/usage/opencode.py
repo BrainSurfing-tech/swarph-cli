@@ -48,6 +48,22 @@ def _iso_z(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _iso_precise(moment: datetime) -> str:
+    """UTC ISO Z: microseconds only when the source carries them.
+
+    Card #2126 finding C: whole-second timer bodies render
+    byte-identical to the old seconds format (old snapshot comparisons
+    must not churn); a fractional body keeps ``.ffffff`` so the
+    strictly-newer-read comparison distinguishes same-second updates.
+    """
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    moment = moment.astimezone(timezone.utc)
+    if moment.microsecond:
+        return moment.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def opencode_usage_path(explicit: "str | Path | None" = None) -> Path:
     """Where the timer file lives. Flag, then env, then the #6552 default.
 
@@ -109,7 +125,7 @@ def _resets_to_iso(value):
     parsed = parse_time(value)
     if parsed is None:
         return None
-    return _iso_z(parsed)
+    return _iso_precise(parsed)
 
 
 def windows_from_usage(usage: dict) -> dict:
@@ -144,7 +160,7 @@ def build_document(usage: dict, *, read_at: datetime) -> dict:
         "provider": PROVIDER,
         "source": SOURCE,
         "plan": "Go",
-        "read_at": _iso_z(read_at),
+        "read_at": _iso_precise(read_at),
         "windows": windows_from_usage(usage),
     }
 
@@ -204,7 +220,14 @@ def _write_document_strict(target_dir: Path, document: dict) -> Path:
                                     prefix=FILENAME + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(document, handle, indent=2)
+            # allow_nan=False: a non-finite slip refuses (ValueError,
+            # mapped to OSError below) instead of writing an
+            # Infinity/NaN token.
+            try:
+                json.dump(document, handle, indent=2, allow_nan=False)
+            except ValueError as exc:
+                raise OSError(f"non-finite value in {FILENAME}: "
+                              f"{exc}") from exc
             handle.write("\n")
         os.replace(tmp_name, target)
     except BaseException:

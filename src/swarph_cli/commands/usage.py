@@ -154,7 +154,11 @@ def _build_parser() -> argparse.ArgumentParser:
                              "'generation' reads the committed generation "
                              "back (strictly read-only; --seq N or --id GENID "
                              "reads one bundle, --list lists commits, --json "
-                             "emits rows); "
+                             "emits rows; --restore-mark/--restore-rotate run "
+                             "the SUPPORTED restore procedure — an "
+                             "out-of-band raw replacement of "
+                             "generations.db is UNSUPPORTED and can re-serve "
+                             "old stream:seq tuples); "
                              "'timeline' reads board-obligation history "
                              "(--card N, or --peer P --day YYYY-MM-DD); "
                              "'read-grok' ingests a local credential-free billing export; "
@@ -209,6 +213,14 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--list", action="store_true",
                         help="generation: list committed generations "
                              "(JSON; takes no --seq/--id).")
+    parser.add_argument("--restore-mark", action="store_true",
+                        help="generation: mark a supported restore "
+                             "(refuses sync/view/list until --restore-rotate "
+                             "admits the installed backup).")
+    parser.add_argument("--restore-rotate", action="store_true",
+                        help="generation: admit the installed backup "
+                             "generations.db under a fresh stream "
+                             "(requires --restore-mark).")
     parser.add_argument("--team-id", help="read-xai: xAI API team UUID.")
     parser.add_argument("--export-file", help="read-grok: local billing export (default: <state-root>/usage-export/grok-billing.json).")
     parser.add_argument("--key-file", type=Path,
@@ -262,7 +274,7 @@ def _run_show(args) -> int:
                                 now=now, snapshot=snapshot)
             save_snapshot(usage_dir, rows, snapshot)
             if args.json:
-                print(json.dumps(rows_to_json(rows), indent=2))
+                print(json.dumps(rows_to_json(rows), indent=2, allow_nan=False))
             else:
                 print(render_table(rows), end="")
             rendered = True
@@ -278,7 +290,7 @@ def _run_show(args) -> int:
         rows = collect_rows(usage_dir=usage_dir, pool_map=pool_map,
                             now=now, snapshot=snapshot)
         if args.json:
-            print(json.dumps(rows_to_json(rows), indent=2))
+            print(json.dumps(rows_to_json(rows), indent=2, allow_nan=False))
         else:
             print(render_table(rows), end="")
     return 0
@@ -353,36 +365,177 @@ def _run_sync_legacy(args, usage_dir) -> int:
             "PUSH_FAILED": 1, "DRY_RUN": 0}[status]
 
 
+class _SyncOutcome:
+    """The computed sync outcome: emitted ONCE after the lock exits.
+
+    ``rc`` is the primary return code, ``entry`` the committed tuple
+    dict (None when nothing committed), ``out``/``err`` the buffered
+    stdout/stderr lines in order, and ``null_reason`` the --json null
+    tuple reason when ``entry`` is None.
+    """
+
+    def __init__(self, rc: int, entry=None, *, null_reason: str = ""):
+        self.rc = rc
+        self.entry = entry
+        self.out: list = []
+        self.err: list = []
+        self.null_reason = null_reason
+
+
+def _run_sync_body(args, usage_dir, *, usage_dir_preexists: bool,
+                   state_root_preexists: bool) -> _SyncOutcome:
+    """The sync work inside the flock: computes an outcome, prints nothing.
+
+    Every return path builds an ``_SyncOutcome``; the SINGLE emit point
+    in ``_run_sync`` prints it after the lock context has exited, on
+    success AND failure, so a lock-release/close OSError can never
+    change rc or add a second JSON outcome.
+    """
+    from swarph_cli.usage import muse
+    from swarph_cli.usage.codex import write_openai_json_strict
+    from swarph_cli.usage.opencode import write_opencode_json_strict
+
+    def _fail(rc: int, err: str, null_reason: str) -> _SyncOutcome:
+        outcome = _SyncOutcome(rc, None, null_reason=null_reason)
+        if err:
+            outcome.err.append(err)
+        return outcome
+
+    try:
+        _generation.check_syncable(usage_dir)
+    except _generation.CorruptStateError as exc:
+        return _fail(2, f"swarph usage sync: {exc}",
+                     "generation state corrupt")
+    # started_at is sampled INSIDE the flock.
+    started_at = _generation.now()
+    try:
+        sessions = codex_sessions_dir(args.codex_sessions)
+        result = write_openai_json_strict(sessions_dir=sessions,
+                                          usage_dir=usage_dir)
+    except OSError as exc:
+        return _fail(1, "swarph usage sync: refresh failed: cannot write "
+                     f"openai.json: {exc}", "refresh failed")
+    outcome = _SyncOutcome(0, None)
+    if result is None:
+        outcome.out.append(
+            "swarph usage sync: no rate_limits event in any "
+            f"rollout under {sessions}; wrote nothing.")
+    else:
+        windows = ", ".join(
+            f"{name} {entry['used_percentage']:.1f}%"
+            for name, entry in sorted(result["windows"].items()))
+        outcome.out.append(
+            f"swarph usage sync: wrote {result['path']} ({windows}).")
+    try:
+        opencode_path = opencode_usage_path(args.opencode_file)
+        opencode = write_opencode_json_strict(
+            usage_file=opencode_path, usage_dir=usage_dir)
+    except OSError as exc:
+        return _fail(1, "swarph usage sync: refresh failed: cannot write "
+                     f"opencode.json: {exc}", "refresh failed")
+    if opencode is None:
+        outcome.out.append(
+            "swarph usage sync: no mappable opencode usage in "
+            f"{opencode_path}; wrote nothing for opencode.")
+    else:
+        windows = ", ".join(
+            f"{name} {entry['used_percentage']:.1f}%"
+            for name, entry in sorted(opencode["windows"].items()))
+        outcome.out.append(
+            f"swarph usage sync: wrote {opencode['path']} ({windows}).")
+    note = muse.refresh(usage_dir)
+    outcome.out.append(f"swarph usage sync: {note}")
+    if muse.refresh_failed(note):
+        outcome.rc = 1
+        outcome.null_reason = "refresh failed"
+        outcome.err.append(
+            f"swarph usage sync: refresh failed: {note}")
+        return outcome
+    try:
+        pool_map = load_pool_map(usage_dir)
+    except (OSError, ValueError) as exc:
+        outcome.rc = 1
+        outcome.null_reason = "pool map unreadable"
+        outcome.err.append(
+            f"swarph usage sync: pool map unreadable: {exc}")
+        return outcome
+    try:
+        staged = _generation.stage_inputs(usage_dir, pool_map)
+    except _generation.CommitFailedError as exc:
+        outcome.rc = 1
+        outcome.null_reason = "refresh failed"
+        outcome.err.append(f"swarph usage sync: {exc}")
+        return outcome
+    for line in staged.warnings:
+        outcome.err.append(f"swarph usage sync: {line}")
+    # The push plan prints its own progress lines; capture them so the
+    # single emit point owns every sync line on every path.
+    import contextlib
+    import io as _io
+    push_out, push_err = _io.StringIO(), _io.StringIO()
+    with contextlib.redirect_stdout(push_out), contextlib.redirect_stderr(
+            push_err):
+        status = _roster_push_status(args, usage_dir, dry_run=False,
+                                     pool_map=pool_map, staged=staged)
+    outcome.out.extend(push_out.getvalue().splitlines())
+    outcome.err.extend(push_err.getvalue().splitlines())
+    if status == _PushStatus.PUSH_FAILED:
+        outcome.rc = 1
+        outcome.null_reason = "roster push failed"
+        return outcome
+    try:
+        committed = _generation.commit(
+            usage_dir, pool_map, started_at, staged,
+            usage_dir_created=not usage_dir_preexists,
+            state_root_created=not state_root_preexists)
+    except _generation.ClockRegressionError as exc:
+        outcome.rc = 2
+        outcome.null_reason = "clock regression"
+        outcome.err.append(f"swarph usage sync: {exc}")
+        return outcome
+    except _generation.CorruptStateError as exc:
+        outcome.rc = 2
+        outcome.null_reason = "generation state corrupt"
+        outcome.err.append(f"swarph usage sync: {exc}")
+        return outcome
+    except _generation.GenerationError as exc:
+        outcome.rc = 1
+        outcome.null_reason = "commit failed"
+        outcome.err.append(f"swarph usage sync: {exc}")
+        return outcome
+    outcome.entry = committed
+    return outcome
+
+
 def _run_sync(args) -> int:
     """Card #2126: refresh, push-classify, then commit one generation.
 
     The whole non-dry-run sync runs under the ``.sync.lock`` flock so
     refresh+push+commit serialize. A dry-run takes NO lock: it must
     perform zero writes of any kind, and creating a lock file would be
-    one. A corrupt manifest/log (or orphan bundles with no manifest)
-    refuses fast (rc 2) before any refresh or push work. Producer
-    failures are classified: NO_EVIDENCE (no rate_limits event, no
-    mappable opencode usage, Muse genuinely unconfigured) still commits
-    with explicit-absence evidence; IO_ERROR in ANY producer (unwritable
-    openai.json/opencode.json, failed Muse acquisition) is rc 1 with no
-    generation. The pool inputs are staged ONCE under the lock (bytes in
-    memory) before the push network phase; the push plan and the bundle
-    both bind those bytes. If the push succeeded but a later local step
-    fails, the rc reflects the local failure and no generation commits —
-    remote PUTs are never rolled back.
+    one. A corrupt store (or a pending restore) refuses fast (rc 2)
+    before any refresh or push work. Producer failures are classified:
+    NO_EVIDENCE (no rate_limits event, no mappable opencode usage,
+    Muse genuinely unconfigured) still commits with explicit-absence
+    evidence; IO_ERROR in ANY producer (unwritable
+    openai.json/opencode.json, failed Muse acquisition) is rc 1 with
+    no generation. The pool inputs are staged ONCE under the lock
+    (bytes in memory) before the push network phase; the push plan and
+    the bundle both bind those bytes. If the push succeeded but a
+    later local step fails, the rc reflects the local failure and no
+    generation commits — remote PUTs are never rolled back.
 
     On platforms without flock/dir-fsync primitives, sync keeps LEGACY
     behaviour (refresh+push as before generations existed) and prints
     "generation: unsupported platform, not committed".
 
-    Exactly ONE generation outcome per run: after commit returns the
-    outcome is SUCCESS (one tuple line, rc 0); post-commit cleanup
-    failures are stderr warnings only. Before commit, any failure
-    prints the null tuple (with --json) ONCE.
+    Exactly ONE generation outcome per run, EMITTED AFTER THE LOCK
+    EXITS on success AND failure: the body above computes an outcome
+    object (rc, generation tuple-or-null, buffered lines) and this
+    single emit point prints it. A lock-release/close OSError NEVER
+    changes rc and never adds a second JSON outcome — it is a stderr
+    cleanup note only (finding D).
     """
-    from swarph_cli.usage import muse
-    from swarph_cli.usage.codex import write_openai_json_strict
-    from swarph_cli.usage.opencode import write_opencode_json_strict
     usage_dir = _usage_dir(args.state_root)
     if args.dry_run:
         print("swarph usage sync: dry-run: previewing the EXISTING usage "
@@ -399,137 +552,56 @@ def _run_sync(args) -> int:
         return 1 if status == _PushStatus.PUSH_FAILED else 0
     if not _generation.generations_supported():
         return _run_sync_legacy(args, usage_dir)
+    # Finding 4: record pre-lock existence BEFORE acquiring the lock;
+    # the commit fsyncs a parent barrier only for dirs created this run.
+    usage_dir_preexists = usage_dir.is_dir()
+    state_root_preexists = usage_dir.parent.is_dir()
+    lock = _generation.locked(usage_dir, collect_release_error=True)
     try:
-        lock = _generation.locked(usage_dir)
+        with lock:
+            outcome = _run_sync_body(
+                args, usage_dir,
+                usage_dir_preexists=usage_dir_preexists,
+                state_root_preexists=state_root_preexists)
     except _generation.GenerationError as exc:
+        # Only the lock ACQUIRE can raise here (release errors are
+        # recorded on the lock, never raised through the outcome path).
         print(f"swarph usage sync: cannot lock {usage_dir}: {exc}",
               file=sys.stderr)
         if args.json:
             print(_null_generation_json("lock failed"))
         return 1
-    committed = None
-    try:
-        with lock:
-            try:
-                _generation.check_syncable(usage_dir)
-            except _generation.CorruptStateError as exc:
-                print(f"swarph usage sync: {exc}", file=sys.stderr)
-                if args.json:
-                    print(_null_generation_json("generation state corrupt"))
-                return 2
-            # started_at is sampled INSIDE the flock.
-            started_at = _generation.now()
-            try:
-                sessions = codex_sessions_dir(args.codex_sessions)
-                result = write_openai_json_strict(sessions_dir=sessions,
-                                                  usage_dir=usage_dir)
-            except OSError as exc:
-                print("swarph usage sync: refresh failed: cannot write "
-                      f"openai.json: {exc}", file=sys.stderr)
-                if args.json:
-                    print(_null_generation_json("refresh failed"))
-                return 1
-            if result is None:
-                print("swarph usage sync: no rate_limits event in any "
-                      f"rollout under {sessions}; wrote nothing.")
-            else:
-                windows = ", ".join(
-                    f"{name} {entry['used_percentage']:.1f}%"
-                    for name, entry in sorted(result["windows"].items()))
-                print(f"swarph usage sync: wrote {result['path']} ({windows}).")
-            try:
-                opencode_path = opencode_usage_path(args.opencode_file)
-                opencode = write_opencode_json_strict(
-                    usage_file=opencode_path, usage_dir=usage_dir)
-            except OSError as exc:
-                print("swarph usage sync: refresh failed: cannot write "
-                      f"opencode.json: {exc}", file=sys.stderr)
-                if args.json:
-                    print(_null_generation_json("refresh failed"))
-                return 1
-            if opencode is None:
-                print("swarph usage sync: no mappable opencode usage in "
-                      f"{opencode_path}; wrote nothing for opencode.")
-            else:
-                windows = ", ".join(
-                    f"{name} {entry['used_percentage']:.1f}%"
-                    for name, entry in sorted(opencode["windows"].items()))
-                print(f"swarph usage sync: wrote {opencode['path']} ({windows}).")
-            note = muse.refresh(usage_dir)
-            print("swarph usage sync:", note)
-            if muse.refresh_failed(note):
-                print(f"swarph usage sync: refresh failed: {note}",
-                      file=sys.stderr)
-                if args.json:
-                    print(_null_generation_json("refresh failed"))
-                return 1
-            try:
-                pool_map = load_pool_map(usage_dir)
-            except (OSError, ValueError) as exc:
-                print(f"swarph usage sync: pool map unreadable: {exc}",
-                      file=sys.stderr)
-                if args.json:
-                    print(_null_generation_json("pool map unreadable"))
-                return 1
-            try:
-                staged = _generation.stage_inputs(usage_dir, pool_map)
-            except _generation.CommitFailedError as exc:
-                print(f"swarph usage sync: {exc}", file=sys.stderr)
-                if args.json:
-                    print(_null_generation_json("refresh failed"))
-                return 1
-            for line in staged.warnings:
-                print(f"swarph usage sync: {line}", file=sys.stderr)
-            status = _roster_push_status(args, usage_dir, dry_run=False,
-                                         pool_map=pool_map, staged=staged)
-            if status == _PushStatus.PUSH_FAILED:
-                if args.json:
-                    print(_null_generation_json("roster push failed"))
-                return 1
-            try:
-                committed = _generation.commit(usage_dir, pool_map,
-                                              started_at, staged)
-            except _generation.ClockRegressionError as exc:
-                print(f"swarph usage sync: {exc}", file=sys.stderr)
-                if args.json:
-                    print(_null_generation_json("clock regression"))
-                return 2
-            except _generation.CorruptStateError as exc:
-                print(f"swarph usage sync: {exc}", file=sys.stderr)
-                if args.json:
-                    print(_null_generation_json("generation state corrupt"))
-                return 2
-            except _generation.GenerationError as exc:
-                print(f"swarph usage sync: {exc}", file=sys.stderr)
-                if args.json:
-                    print(_null_generation_json("commit failed"))
-                return 1
-    except _generation.GenerationError as exc:
-        # Only the lock acquire or release can raise here (the body
-        # maps every GenerationError to an rc already). A release
-        # failure AFTER a successful commit is a stderr warning only:
-        # the outcome is still SUCCESS, exactly one tuple, rc 0.
-        if committed is None:
-            print(f"swarph usage sync: cannot lock {usage_dir}: {exc}",
-                  file=sys.stderr)
-            if args.json:
-                print(_null_generation_json("lock failed"))
-            return 1
-        print(f"swarph usage sync: warning: {exc} "
-              f"(generation {committed['generation_id']} is committed)",
-              file=sys.stderr)
-    # Single emit point: after COMMIT returns the outcome is SUCCESS —
-    # the tuple prints ONCE and rc is 0, whatever post-commit cleanup
-    # (checkpoint, fsync, lock release) reported above as warnings.
-    roots = _sync_tuple(args, committed)
-    print(f"swarph usage sync: generation {committed['generation_id']} "
-          f"seq {committed['seq']} completed_at {committed['completed_at']} "
-          f"digest {committed['content_digest']} "
-          f"state_root {roots['state_root']} "
-          f"usage_dir {roots['usage_dir']}")
-    if args.json:
-        print(json.dumps(roots))
-    return 0
+    # Single emit point: buffered lines, then exactly one outcome line.
+    for line in outcome.out:
+        print(line)
+    for line in outcome.err:
+        print(line, file=sys.stderr)
+    if outcome.entry is not None:
+        roots = _sync_tuple(args, outcome.entry)
+        print(f"swarph usage sync: generation {outcome.entry['generation_id']} "
+              f"seq {outcome.entry['seq']} "
+              f"completed_at {outcome.entry['completed_at']} "
+              f"digest {outcome.entry['content_digest']} "
+              f"state_root {roots['state_root']} "
+              f"usage_dir {roots['usage_dir']}")
+        if args.json:
+            print(json.dumps(roots, allow_nan=False))
+    elif args.json:
+        print(_null_generation_json(outcome.null_reason))
+    if lock.release_error is not None:
+        # A release/close failure after the outcome was computed: the
+        # primary rc and the single outcome above stand; this is a
+        # stderr cleanup note only.
+        if outcome.entry is not None:
+            print(f"swarph usage sync: warning: cannot release lock "
+                  f"{usage_dir}: {lock.release_error} "
+                  f"(generation {outcome.entry['generation_id']} "
+                  f"is committed)", file=sys.stderr)
+        else:
+            print(f"swarph usage sync: warning: cannot release lock "
+                  f"{usage_dir}: {lock.release_error} "
+                  f"(no generation committed)", file=sys.stderr)
+    return outcome.rc
 
 
 def _peer_path_segment(peer: str) -> str:
@@ -690,6 +762,48 @@ def _roster_push_status(args, usage_dir, *, dry_run, pool_map=None,
     return _PushStatus.PUSH_OK
 
 
+def _run_generation_restore(args, usage_dir) -> int:
+    """The SUPPORTED restore procedure (policy 6): mark, then rotate.
+
+    Both steps run under the sync flock. ``--restore-mark`` creates
+    the marker (rc 0; sync/view/list refuse rc 2 "restore pending"
+    until the rotate). ``--restore-rotate`` fully verifies the
+    operator-installed backup and admits it under a FRESH
+    ``current_stream_id`` (rc 0); a corrupt install refuses rc 2 and
+    the marker STAYS. Restored rows keep their ORIGINAL ids; the next
+    sync commits max+1 under the new stream.
+    """
+    try:
+        with _generation.locked(usage_dir):
+            if args.restore_mark:
+                marker = _generation.mark_restore_pending(usage_dir)
+            else:
+                result = _generation.rotate_restored(usage_dir)
+    except _generation.CorruptStateError as exc:
+        print(f"swarph usage generation: {exc}", file=sys.stderr)
+        return 2
+    except _generation.CommitFailedError as exc:
+        print(f"swarph usage generation: {exc}", file=sys.stderr)
+        return 1
+    except _generation.GenerationError as exc:
+        # Includes the double-mark and rotate-without-marker refusals.
+        print(f"swarph usage generation: {exc}", file=sys.stderr)
+        return 2
+    if args.restore_mark:
+        print(f"swarph usage generation: restore marked ({marker}); "
+              f"sync, view and list now refuse until the rotate.")
+        print("swarph usage generation: next: stop everything, install "
+              "the consistent backup generations.db out of band, then run: "
+              "swarph usage generation --restore-rotate")
+        return 0
+    print(f"swarph usage generation: restore rotated: "
+          f"stream {result['stream_id']} -> "
+          f"{result['current_stream_id']}, "
+          f"latest seq {result['latest_seq']} "
+          f"(restored rows keep their original ids)")
+    return 0
+
+
 def _run_generation(args) -> int:
     """Card #2126: strictly read-only view of the committed generation.
 
@@ -700,23 +814,40 @@ def _run_generation(args) -> int:
     returns rc 2 with NOTHING partially emitted (whole-read --list).
     """
     usage_dir = _usage_dir(args.state_root)
-    if args.list and (args.seq is not None or args.generation_id is not None):
-        print("swarph usage generation: --list takes no --seq/--id",
-              file=sys.stderr)
+    if ((args.restore_mark or args.restore_rotate)
+            and (args.list or args.seq is not None
+                 or args.generation_id is not None)):
+        print("swarph usage generation: --restore-mark/--restore-rotate "
+              "take no --list/--seq/--id", file=sys.stderr)
+        return 2
+    if args.restore_mark and args.restore_rotate:
+        print("swarph usage generation: --restore-mark and "
+              "--restore-rotate are mutually exclusive", file=sys.stderr)
         return 2
     if not _generation.generations_supported():
         print("swarph usage generation: no committed generation "
               "(unsupported platform)", file=sys.stderr)
         return 2
+    if args.restore_mark or args.restore_rotate:
+        return _run_generation_restore(args, usage_dir)
+    if args.list and (args.seq is not None or args.generation_id is not None):
+        print("swarph usage generation: --list takes no --seq/--id",
+              file=sys.stderr)
+        return 2
     try:
         if args.list:
             print(json.dumps(_generation.list_generations(usage_dir),
-                             indent=2))
+                             indent=2, allow_nan=False))
             return 0
         _entry, bundle = _generation.load_committed(
             usage_dir, seq=args.seq, generation_id=args.generation_id)
         rows = _generation.derive_rows(bundle)
     except _generation.GenerationError as exc:
+        print(f"swarph usage generation: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        # A non-finite derived value refuses JSON emission (finding B):
+        # controlled rc 2, never an Infinity/NaN token or a traceback.
         print(f"swarph usage generation: {exc}", file=sys.stderr)
         return 2
     info = {"generation_id": bundle["generation_id"],
@@ -731,8 +862,13 @@ def _run_generation(args) -> int:
             "schema_version": bundle["schema_version"],
             "files": _generation.file_facts(bundle)}
     if args.json:
-        print(json.dumps({"generation": info,
-                          "rows": rows_to_json(rows)["rows"]}, indent=2))
+        try:
+            print(json.dumps({"generation": info,
+                              "rows": rows_to_json(rows)["rows"]},
+                             indent=2, allow_nan=False))
+        except ValueError as exc:
+            print(f"swarph usage generation: {exc}", file=sys.stderr)
+            return 2
     else:
         print(f"swarph usage generation {bundle['generation_id']} "
               f"seq {bundle['seq']} completed_at {bundle['completed_at']} "

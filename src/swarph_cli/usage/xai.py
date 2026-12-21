@@ -274,19 +274,48 @@ def _validate_key_mapping(mapping, cells):
     return result
 
 
-def _key_map(path, cells):
-    """Operator-owned data, not a source of credentials or arbitrary display text."""
+def read_key_map(path, cells):
+    """Bounded private key-map read shared by show and staging.
+
+    Card #2126 finding A: the disk/show path (via ``_key_map`` below)
+    and the sync staging path (``generation.stage_inputs``) MUST call
+    this one function, so oversize and wrong-mode (e.g. 0644)
+    key maps classify EXACTLY as show does — attribution unavailable,
+    never absent. Returns ``(state, raw, parsed)`` where state is one
+    of ``"absent"`` (no file: unattributed-everything baseline),
+    ``"present"`` (raw bytes + validated mapping), ``"invalid"``
+    (oversize, unparseable, or shape-violating: attribution
+    unavailable), or ``"unreadable"`` (present but not privately
+    readable, e.g. mode 000: attribution unavailable, never absent).
+    """
     try:
         with os.fdopen(_private_fd(path, os.O_RDONLY), "rb") as handle:
             raw = handle.read(_MAX_BODY + 1)
-        if len(raw) > _MAX_BODY:
-            return None
-        mapping = json.loads(raw)
-        return _validate_key_mapping(mapping, cells)
     except FileNotFoundError:
+        return ("absent", None, None)
+    except (OSError, XaiError):
+        return ("unreadable", None, None)
+    if len(raw) > _MAX_BODY:
+        # Oversize: no bytes are returned (the verdict alone drives
+        # the unattributed rows; binding megabytes is not evidence).
+        return ("invalid", None, None)
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return ("invalid", raw, None)
+    if _validate_key_mapping(parsed, cells) is None:
+        return ("invalid", raw, None)
+    return ("present", raw, parsed)
+
+
+def _key_map(path, cells):
+    """Operator-owned data, not a source of credentials or arbitrary display text."""
+    state, _raw, parsed = read_key_map(path, cells)
+    if state == "absent":
         return {}
-    except (OSError, ValueError, TypeError, RecursionError):
-        return None
+    if state == "present":
+        return parsed
+    return None
 
 
 def _key_rows(document):

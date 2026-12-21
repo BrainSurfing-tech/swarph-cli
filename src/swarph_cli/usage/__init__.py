@@ -136,6 +136,21 @@ def _validate_stale_after_hours(stale, label: str) -> None:
             f"{label}: stale_after_hours must be positive")
 
 
+def _dup_hook(pairs):
+    """Duplicate-key rejection for pool-map JSON (card #2126 finding B)."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _loads_pool_map(text: str) -> dict:
+    """Strict pool-map parse: duplicate keys rejected (finding B)."""
+    return json.loads(text, object_pairs_hook=_dup_hook)
+
+
 def _validate_pool_map(data, *, where: str) -> dict:
     """Shape-check a pool map; ValueError names the bad entry, never KeyError."""
     if not isinstance(data, dict) or not isinstance(data.get("pools"), list):
@@ -169,24 +184,31 @@ def _validate_pool_map(data, *, where: str) -> dict:
                 raise ValueError(
                     f"{label} ({name}): {key!r} is not a list")
             if isinstance(entry.get(key), list):
+                seen_items = set()
                 for item in entry[key]:
                     if not isinstance(item, str):
                         raise ValueError(
                             f"{label} ({name}): {key!r} holds "
                             f"a non-string entry")
+                    if item in seen_items:
+                        raise ValueError(
+                            f"{label} ({name}): {key!r} holds "
+                            f"a duplicate entry {item!r}")
+                    seen_items.add(item)
     return data
 
 
 def load_pool_map(usage_dir: "str | Path | None" = None) -> dict:
     """The cell-to-pool map: packaged default, dotfile override replaces it."""
-    data = _validate_pool_map(json.loads(_packaged_pools_text()),
+    data = _validate_pool_map(_loads_pool_map(_packaged_pools_text()),
                               where="packaged")
     if usage_dir is not None:
         override = Path(usage_dir) / _LOCAL_OVERRIDE
         if override.is_file():
             with open(override, encoding="utf-8") as handle:
-                data = _validate_pool_map(json.load(handle),
-                                          where=str(override))
+                data = _validate_pool_map(
+                    json.load(handle, object_pairs_hook=_dup_hook),
+                    where=str(override))
     return data
 
 
@@ -301,7 +323,10 @@ def _windows_from_document(document: "dict | None", *,
                     or not isinstance(raw_used, (int, float))):
                 continue
             used = _finite_number(raw_used)
-            if used is None:
+            # Card #2126 finding B: a percentage outside 0..100 is not a
+            # usable value — the window is skipped (never ok), exactly
+            # like a missing or non-finite one, in disk and staged mode.
+            if used is None or not 0.0 <= used <= 100.0:
                 continue
             rows.append((str(name), used,
                          _resets_iso(entry.get("resets_at")),
@@ -316,9 +341,17 @@ def _windows_from_document(document: "dict | None", *,
                     or not isinstance(raw_remaining, (int, float))):
                 continue
             remaining = _finite_number(raw_remaining)
-            if remaining is None:
+            # A fraction outside 0..1 is not a usable value; the derived
+            # used% must also be finite (1e308 derives -Infinity).
+            if remaining is None or not 0.0 <= remaining <= 1.0:
                 continue
-            rows.append((str(name), 100.0 * (1.0 - remaining),
+            try:
+                used = 100.0 * (1.0 - remaining)
+            except (OverflowError, ValueError):
+                continue
+            if not math.isfinite(used):
+                continue
+            rows.append((str(name), used,
                          _resets_iso(entry.get("reset_time")),
                          read_iso,
                          document.get("provider"), document.get("source")))
@@ -417,9 +450,12 @@ def collect_rows(*, usage_dir=None, pool_map, now: "datetime | None" = None,
                 if not isinstance(fields, dict):
                     continue
                 raw_used = fields.get("used_percentage")
-                if (raw_used is not None
-                        and _finite_number(raw_used) is None):
-                    continue
+                # Finding B: a non-finite or out-of-range percent keeps
+                # the window out, exactly like the generic branch.
+                if raw_used is not None:
+                    checked = _finite_number(raw_used)
+                    if checked is None or not 0.0 <= checked <= 100.0:
+                        continue
                 parsed.append((name, raw_used, fields.get("resets_at"),
                                document.get("read_at"), "grok",
                                "billing export"))
@@ -759,8 +795,40 @@ def render_table(rows: list) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _assert_json_safe(rows: list) -> None:
+    """Refuse a non-finite derived value before any JSON emission.
+
+    Card #2126 finding B: derivation must never produce NaN/Infinity;
+    if one slips through, the emission refuses (ValueError, mapped to
+    rc 2 on the generation path) instead of writing an Infinity/NaN
+    token or tracing back out of ``json.dumps``.
+    """
+    def _bad(value) -> bool:
+        return (isinstance(value, float) and not math.isfinite(value))
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for key, value in row.items():
+            if _bad(value):
+                raise ValueError(
+                    f"usage row {row.get('pool')!r} window "
+                    f"{row.get('window')!r} field {key!r} is "
+                    f"non-finite; refusing JSON emission")
+            if isinstance(value, list):
+                for item in value:
+                    if isinstance(item, dict) and any(
+                            _bad(item_value)
+                            for item_value in item.values()):
+                        raise ValueError(
+                            f"usage row {row.get('pool')!r} window "
+                            f"{row.get('window')!r} field {key!r} holds "
+                            f"a non-finite value; refusing JSON emission")
+
+
 def rows_to_json(rows: list) -> dict:
     """The same rows as JSON: rounded floats, no formatting loss of meaning."""
+    _assert_json_safe(rows)
     out = []
     for row in rows:
         out.append({

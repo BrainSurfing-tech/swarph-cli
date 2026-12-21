@@ -49,13 +49,30 @@ def _iso_z(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _iso_precise(moment: datetime) -> str:
+    """UTC ISO Z: microseconds only when the source carries them.
+
+    Card #2126 finding C: whole-second sources render byte-identical
+    to the old seconds format (old snapshot comparisons must not
+    churn); a source with fractional seconds keeps ``.ffffff`` so the
+    strictly-newer-read comparison distinguishes same-second updates.
+    """
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    moment = moment.astimezone(timezone.utc)
+    if moment.microsecond:
+        return moment.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _resets_to_iso(value):
     """Epoch seconds -> UTC ISO Z (like muse.json). Strings pass through."""
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
         try:
-            return _iso_z(datetime.fromtimestamp(value, tz=timezone.utc))
+            return _iso_precise(
+                datetime.fromtimestamp(value, tz=timezone.utc))
         except (OverflowError, OSError, ValueError):
             return None
     if isinstance(value, str) and value.strip():
@@ -159,6 +176,8 @@ def _read_moment(rollout_path, event_timestamp):
 
 def windows_from_rate_limits(rate_limits: dict) -> dict:
     """{window_name: {used_percentage, resets_at}} mapped by window_minutes."""
+    import math as _math
+
     windows = {}
     for entry in rate_limits.values():
         if not isinstance(entry, dict):
@@ -170,6 +189,8 @@ def windows_from_rate_limits(rate_limits: dict) -> dict:
         name = WINDOW_NAMES.get(minutes, f"{minutes}m")
         used = entry.get("used_percent")
         if isinstance(used, bool) or not isinstance(used, (int, float)):
+            continue
+        if not _math.isfinite(float(used)):
             continue
         resets = _resets_to_iso(entry.get("resets_at"))
         if resets is None:
@@ -192,7 +213,7 @@ def build_document(rate_limits: dict, *, read_at: datetime,
         "provider": PROVIDER,
         "source": source or SOURCE,
         "plan": plan_from_document(rate_limits),
-        "read_at": _iso_z(read_at),
+        "read_at": _iso_precise(read_at),
         "windows": windows_from_rate_limits(rate_limits),
     }
 
@@ -252,7 +273,14 @@ def _write_document_strict(target_dir: Path, document: dict) -> Path:
                                     prefix=FILENAME + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(document, handle, indent=2)
+            # allow_nan=False: a non-finite slip refuses (ValueError,
+            # mapped to OSError below) instead of writing an
+            # Infinity/NaN token.
+            try:
+                json.dump(document, handle, indent=2, allow_nan=False)
+            except ValueError as exc:
+                raise OSError(f"non-finite value in {FILENAME}: "
+                              f"{exc}") from exc
             handle.write("\n")
         os.replace(tmp_name, target)
     except BaseException:
