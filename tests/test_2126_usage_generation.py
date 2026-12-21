@@ -19,6 +19,7 @@ dedicated message.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -252,27 +253,27 @@ def _db_connect_ro(state_root: Path):
 
 
 def _latest_seq(state_root: Path) -> int:
-    with _db_connect_ro(state_root) as conn:
+    with contextlib.closing(_db_connect_ro(state_root)) as conn:
         row = conn.execute(
             "SELECT max(seq) FROM generations").fetchone()
     return row[0]
 
 
 def _stream_id(state_root: Path) -> str:
-    with _db_connect_ro(state_root) as conn:
+    with contextlib.closing(_db_connect_ro(state_root)) as conn:
         row = conn.execute(
             "SELECT value FROM meta WHERE key='stream_id'").fetchone()
     return row[0]
 
 
 def _generation_count(state_root: Path) -> int:
-    with _db_connect_ro(state_root) as conn:
+    with contextlib.closing(_db_connect_ro(state_root)) as conn:
         return conn.execute("SELECT count(*) FROM generations").fetchone()[0]
 
 
 def _db_exec(state_root: Path, sql: str, args=()) -> None:
     """Direct SQLite tampering in-test (corruption pins)."""
-    with _db_connect(state_root) as conn:
+    with contextlib.closing(_db_connect(state_root)) as conn:
         conn.execute(sql, args)
         conn.commit()
 
@@ -789,7 +790,7 @@ def test_updated_blob_refuses_everywhere(tmp_path: Path):
     # recompute can catch it.
     import hashlib as _hashlib
     state_root, home, _usage = _seeded_state(tmp_path)
-    with _db_connect(state_root) as conn:
+    with contextlib.closing(_db_connect(state_root)) as conn:
         (content,) = conn.execute(
             "SELECT content FROM generation_files WHERE seq=1"
             " AND kind='pool' AND name='openai.json'").fetchone()
@@ -819,7 +820,7 @@ def test_swapped_blobs_refuses_everywhere(tmp_path: Path):
                  opencode_file=timer)
     assert seed.returncode == 0, (seed.stdout, seed.stderr)
     assert (usage_dir / "opencode.json").is_file()
-    with _db_connect(state_root) as conn:
+    with contextlib.closing(_db_connect(state_root)) as conn:
         first = conn.execute(
             "SELECT content, sha256, length FROM generation_files"
             " WHERE seq=1 AND kind='pool' AND name='openai.json'"
@@ -854,7 +855,7 @@ def test_truncated_db_header_refuses_cleanly(tmp_path: Path):
 
 def test_flipped_content_digest_refuses_everywhere(tmp_path: Path):
     state_root, home, _usage = _seeded_state(tmp_path)
-    with _db_connect(state_root) as conn:
+    with contextlib.closing(_db_connect(state_root)) as conn:
         (digest,) = conn.execute(
             "SELECT content_digest FROM generations WHERE seq=1").fetchone()
         flipped = digest[:-1] + ("0" if digest[-1] != "0" else "1")
@@ -1755,11 +1756,11 @@ def test_commit_applies_sqlite_durability_profile(tmp_path, monkeypatch):
     # read-only open reports its own journal mode, not the stored one.
     # foreign_keys is per-connection rather than stored, so it is
     # pinned behaviorally below instead of by pragma readback.
-    with _db_connect(tmp_path) as conn:
+    with contextlib.closing(_db_connect(tmp_path)) as conn:
         assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == (
             "wal")
         assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2
-    with _db_connect(tmp_path) as conn:
+    with contextlib.closing(_db_connect(tmp_path)) as conn:
         conn.execute("PRAGMA foreign_keys=ON;")
         try:
             conn.execute(
@@ -2387,7 +2388,7 @@ def test_swapped_file_contents_fail_only_on_content_digest(
     proc = _sync(state_root, home, tmp_path / "nosessions",
                  opencode_file=timer)
     assert proc.returncode == 0, proc.stderr
-    with _db_connect(state_root) as conn:
+    with contextlib.closing(_db_connect(state_root)) as conn:
         first = conn.execute(
             "SELECT content, sha256, length FROM generation_files"
             " WHERE seq=1 AND kind='pool' AND name='openai.json'").fetchone()
@@ -2529,7 +2530,7 @@ def test_bootstrap_established_lost_never_resets(tmp_path: Path):
     # refuses rc 2 on every surface, and a retry refuses again —
     # the store is never reinitialized.
     state_root, home, _usage = _seeded_state(tmp_path)
-    with _db_connect(state_root) as conn:
+    with contextlib.closing(_db_connect(state_root)) as conn:
         conn.execute("DROP TABLE generations")
         conn.commit()
     _assert_refuses_everywhere(state_root, home)
@@ -2557,7 +2558,7 @@ def test_bootstrap_established_lost_never_resets(tmp_path: Path):
     _write_openai(usage_dir, read_at, resets)
     first = _sync(state_root, home, tmp_path / "nosessions")
     assert first.returncode == 0, (first.stdout, first.stderr)
-    with _db_connect(state_root) as conn:
+    with contextlib.closing(_db_connect(state_root)) as conn:
         conn.execute("PRAGMA foreign_keys=OFF;")
         conn.execute("DELETE FROM generation_files")
         conn.execute("DELETE FROM generations")
@@ -2905,7 +2906,7 @@ def test_same_second_microsecond_reads_both_advance(tmp_path: Path):
 # ── pin: finding D — one outcome after the lock, primary rc kept ─────────
 
 def _latest_generation_id(state_root: Path) -> str:
-    with _db_connect_ro(state_root) as conn:
+    with contextlib.closing(_db_connect_ro(state_root)) as conn:
         return conn.execute(
             "SELECT generation_id FROM generations ORDER BY seq DESC "
             "LIMIT 1").fetchone()[0]
@@ -3026,7 +3027,7 @@ def _zero_generations(state_root: Path) -> bool:
     db = _db_path(state_root)
     if not db.exists():
         return True
-    with _db_connect_ro(state_root) as conn:
+    with contextlib.closing(_db_connect_ro(state_root)) as conn:
         try:
             count = conn.execute(
                 "SELECT count(*) FROM generations").fetchone()[0]
@@ -3091,7 +3092,7 @@ def _install_non_autoincrement_copy(state_root: Path, *,
     exercises both the AUTOINCREMENT rule and the exact-shape rule.
     """
     db = _db_path(state_root)
-    with _db_connect(state_root) as conn:
+    with contextlib.closing(_db_connect(state_root)) as conn:
         rows = conn.execute(
             "SELECT seq, generation_id, started_at,"
             " completed_at, content_digest, record_digest,"
@@ -3302,14 +3303,17 @@ def _gate_snapshot(state_root: Path) -> dict:
     A gate refusal performs ZERO effects (pool input files
     byte-identical, no refresh output written, no roster PUT, DB
     bytes identical) — but acquiring .sync.lock is not an effect of
-    the gate, so the lock file itself is excluded, as is the
+    the gate, so the lock file itself is excluded, as is the real
     SQLite-managed -shm (engine bookkeeping the read-only view
     explicitly exempts; the main DB file stays byte-identical and
-    is compared separately below).
+    is compared separately below). Only those two basenames are
+    exempt: a newly created -wal must be EMPTY (allowed), a
+    pre-existing -wal must be byte-identical, and everything else
+    must match exactly (the caller compares against `before`).
     """
     return {key: value for key, value in _tree_snapshot(
         state_root).items() if Path(key).name != gen.LOCK_NAME
-        and not key.endswith("-shm")}
+        and Path(key).name != "generations.db-shm"}
 
 
 def _assert_gate_refusal_zero_effects(state_root: Path, home: Path,
@@ -3340,7 +3344,18 @@ def _assert_gate_refusal_zero_effects(state_root: Path, home: Path,
         if sync_message is not None:
             assert sync_message in blocked.stderr, blocked.stderr
         assert puts == [], puts
-        assert _gate_snapshot(state_root) == before
+        after = _gate_snapshot(state_root)
+        wal_key = str(_db_path(state_root).relative_to(
+            state_root)) + "-wal"
+        if wal_key not in before:
+            # Logically read-only: a newly created -wal is allowed
+            # only when EMPTY; a pre-existing -wal must be
+            # byte-identical (covered by the equality below).
+            wal_file = state_root / wal_key
+            if wal_file.exists():
+                assert wal_file.read_bytes() == b"", wal_file.stat()
+            after.pop(wal_key, None)
+        assert after == before
         assert _db_path(state_root).read_bytes() == db_before
     finally:
         _stop_gateway(server)
@@ -3433,7 +3448,7 @@ def test_empty_autoincrement_retired_stream_column_refuses_gate(
                        - timedelta(minutes=30))
         resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
         usage_dir = _write_current_empty_schema(state_root)
-        with sqlite3.connect(str(usage_dir / "generations.db")) as conn:
+        with contextlib.closing(sqlite3.connect(str(usage_dir / "generations.db"))) as conn:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN stream_id TEXT")
             conn.commit()
         _write_openai(usage_dir, read_at, resets)
@@ -3453,7 +3468,7 @@ def test_empty_store_negative_mark_refuses_gate(tmp_path: Path):
     read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
     resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
     usage_dir = _write_current_empty_schema(state_root)
-    with sqlite3.connect(str(usage_dir / "generations.db")) as conn:
+    with contextlib.closing(sqlite3.connect(str(usage_dir / "generations.db"))) as conn:
         conn.execute("INSERT INTO sqlite_sequence(name, seq)"
                      " VALUES ('generations', -1)")
         conn.commit()
@@ -3476,8 +3491,8 @@ def test_empty_store_absent_or_zero_mark_mints_seq1(tmp_path: Path):
         resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
         usage_dir = _write_current_empty_schema(state_root)
         if mark is not None:
-            with sqlite3.connect(
-                    str(usage_dir / "generations.db")) as conn:
+            with contextlib.closing(sqlite3.connect(
+                    str(usage_dir / "generations.db"))) as conn:
                 conn.execute("INSERT INTO sqlite_sequence(name, seq)"
                              " VALUES ('generations', ?)", (mark,))
                 conn.commit()
@@ -3506,7 +3521,7 @@ def test_unknown_meta_key_empty_db_refuses_everywhere(tmp_path: Path):
         home.mkdir(parents=True)
         usage_dir = state_root / "usage"
         usage_dir.mkdir(parents=True, exist_ok=True)
-        with _db_connect(state_root) as conn:
+        with contextlib.closing(_db_connect(state_root)) as conn:
             conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, "
                          "value TEXT NOT NULL)")
             conn.executemany("INSERT INTO meta(key, value) VALUES (?,?)",
@@ -3551,7 +3566,7 @@ def test_sqlite_sequence_mark_mismatch_refuses(tmp_path: Path):
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
     proc = _sync(state_root, home, tmp_path / "nosessions")
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
-    with _db_connect(state_root) as conn:
+    with contextlib.closing(_db_connect(state_root)) as conn:
         conn.execute("PRAGMA foreign_keys=OFF;")
         conn.execute("DELETE FROM generation_files WHERE seq=2")
         conn.execute("DELETE FROM generations WHERE seq=2")
@@ -3639,7 +3654,7 @@ def test_orphan_file_rows_without_generations_refuse(tmp_path: Path):
     # Leave ONLY the file rows: no generation rows, no stream keys,
     # no high-water mark — this must refuse (FK check and the orphan
     # file-rows guard agree), never reset as unborn over history.
-    with _db_connect(state_root) as conn:
+    with contextlib.closing(_db_connect(state_root)) as conn:
         conn.execute("PRAGMA foreign_keys=OFF;")
         conn.execute("DELETE FROM generations")
         conn.execute("DELETE FROM meta WHERE key='stream_id'")
@@ -4213,7 +4228,7 @@ def _write_schema_only(state_root: Path, meta_rows) -> Path:
     """A schema-only DB: meta table only, no generations evidence."""
     usage_dir = state_root / "usage"
     usage_dir.mkdir(parents=True, exist_ok=True)
-    with _db_connect(state_root) as conn:
+    with contextlib.closing(_db_connect(state_root)) as conn:
         conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, "
                      "value TEXT NOT NULL)")
         conn.executemany("INSERT INTO meta(key, value) VALUES (?,?)",
@@ -4403,7 +4418,7 @@ def test_extra_stream_column_refuses_as_unsupported_shape(tmp_path: Path):
     # with uniform values on every row.
     state_root, home, _usage = _seeded_state(tmp_path)
     stream = _stream_id(state_root)
-    with _db_connect(state_root) as conn:
+    with contextlib.closing(_db_connect(state_root)) as conn:
         conn.execute("ALTER TABLE generations ADD COLUMN stream_id TEXT")
         conn.execute("UPDATE generations SET stream_id=?", (stream,))
         conn.commit()
@@ -4579,7 +4594,7 @@ def test_empty_rebuild_generations_extra_virtual_generated_refuses_gate(
     read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
     resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
     usage_dir = _write_handled_empty_schema(state_root)
-    with sqlite3.connect(str(usage_dir / "generations.db")) as conn:
+    with contextlib.closing(sqlite3.connect(str(usage_dir / "generations.db"))) as conn:
         conn.execute("ALTER TABLE generations ADD COLUMN extra TEXT "
                      "GENERATED ALWAYS AS ('x') VIRTUAL")
         conn.commit()
@@ -4599,7 +4614,7 @@ def test_empty_rebuild_generation_files_extra_stored_generated_refuses_gate(
     read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
     resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
     usage_dir = _write_handled_empty_schema(state_root)
-    with sqlite3.connect(str(usage_dir / "generations.db")) as conn:
+    with contextlib.closing(sqlite3.connect(str(usage_dir / "generations.db"))) as conn:
         conn.execute("ALTER TABLE generation_files ADD COLUMN extra TEXT "
                      "GENERATED ALWAYS AS ('x') STORED NOT NULL")
         conn.commit()
@@ -4615,7 +4630,7 @@ def test_empty_rebuild_exact_shape_control_still_normalizes(tmp_path: Path):
     # seq 1, and a current-DDL empty store mints seq 1 too.
     read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
     resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
-    with sqlite3.connect(":memory:") as probe:
+    with contextlib.closing(sqlite3.connect(":memory:")) as probe:
         probe.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, "
                       "value TEXT NOT NULL)")
         xinfo = probe.execute("PRAGMA table_xinfo(meta)").fetchall()
@@ -4864,3 +4879,138 @@ def test_closed_set_controls_commit_and_read_back(tmp_path: Path):
             state_root, home, tmp_path / "nosessions")
         match = GEN_LINE.search(proc.stdout)
         assert match and int(match.group(2)) == 1, (name, proc.stdout)
+
+
+# ── pin: round-9 F1 — the admission inventories the whole schema ──────────
+
+def _write_partial_no_meta(state_root: Path) -> Path:
+    """Proven-empty partial bootstrap without the meta table.
+
+    Our generations + generations_files DDL (AUTOINCREMENT, so the
+    sqlite_sequence table exists but holds no mark), zero rows: a
+    crash-interrupted bootstrap that recovers on its own — unless a
+    foreign object occupies a reserved name.
+    """
+    usage_dir = state_root / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(
+            str(usage_dir / "generations.db"))) as conn:
+        conn.executescript(gen._SCHEMA_TABLE_STMTS[1] + ";\n"
+                           + gen._SCHEMA_TABLE_STMTS[2] + ";")
+        conn.commit()
+    return usage_dir
+
+
+def _write_partial_no_generation_files(state_root: Path) -> Path:
+    """Proven-empty partial bootstrap without generation_files.
+
+    Our meta + generations DDL, bootstrap-only meta, zero rows: the
+    mirror crash-interrupted shape for the generation_files pins.
+    """
+    usage_dir = state_root / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(
+            str(usage_dir / "generations.db"))) as conn:
+        conn.executescript(gen._SCHEMA_TABLE_STMTS[0] + ";\n"
+                           + gen._SCHEMA_TABLE_STMTS[1] + ";")
+        conn.execute("INSERT INTO meta(key, value) VALUES "
+                     "('schema_version', '4')")
+        conn.commit()
+    return usage_dir
+
+
+def _round9_state(tmp_path: Path, name: str):
+    state_root = tmp_path / name / "state"
+    home = tmp_path / name / "home"
+    home.mkdir(parents=True)
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    return state_root, home, read_at, resets
+
+
+def test_view_named_meta_refuses_gate(tmp_path: Path):
+    # F1(a): CREATE VIEW meta AS SELECT ... on an otherwise
+    # proven-empty bootstrap store refuses rc 2 at the gate with zero
+    # effects (pool inputs make no difference to the pin).
+    state_root, home, read_at, resets = _round9_state(tmp_path, "a")
+    usage_dir = _write_partial_no_meta(state_root)
+    with contextlib.closing(sqlite3.connect(
+            str(usage_dir / "generations.db"))) as conn:
+        conn.execute("CREATE VIEW meta AS SELECT 'schema_version' AS key,"
+                     " '4' AS value")
+        conn.commit()
+    _write_openai(usage_dir, read_at, resets)
+    _assert_gate_refusal_zero_effects(
+        state_root, home, tmp_path / "nosessions",
+        sync_message="foreign views")
+
+
+@pytest.mark.parametrize("spelling", ["MeTa", "META"])
+def test_view_case_variant_meta_refuses_gate(tmp_path: Path, spelling: str):
+    # F1(b)(c): a view named MeTa / META (case-variant spellings of a
+    # reserved name) refuses rc 2 at the gate with zero effects.
+    state_root, home, read_at, resets = _round9_state(
+        tmp_path, f"view-{spelling}")
+    usage_dir = _write_partial_no_meta(state_root)
+    with contextlib.closing(sqlite3.connect(
+            str(usage_dir / "generations.db"))) as conn:
+        conn.execute(f'CREATE VIEW "{spelling}" AS SELECT 1 AS x')
+        conn.commit()
+    _write_openai(usage_dir, read_at, resets)
+    _assert_gate_refusal_zero_effects(
+        state_root, home, tmp_path / "nosessions",
+        sync_message="foreign views")
+
+
+def test_view_named_generation_files_refuses_gate(tmp_path: Path):
+    # F1(d): a view named generation_files on an otherwise
+    # proven-empty bootstrap store refuses rc 2 with zero effects.
+    state_root, home, read_at, resets = _round9_state(tmp_path, "d")
+    usage_dir = _write_partial_no_generation_files(state_root)
+    with contextlib.closing(sqlite3.connect(
+            str(usage_dir / "generations.db"))) as conn:
+        conn.execute("CREATE VIEW generation_files AS SELECT 1 AS seq")
+        conn.commit()
+    _write_openai(usage_dir, read_at, resets)
+    _assert_gate_refusal_zero_effects(
+        state_root, home, tmp_path / "nosessions",
+        sync_message="foreign views")
+
+
+def test_case_variant_table_meta_refuses_gate(tmp_path: Path):
+    # F1(e): a table created as "META" (case-variant spelling, exact
+    # our columns) refuses rc 2 at the gate with zero effects — our
+    # DDL creates 'meta', and SQLite identifiers are
+    # case-insensitive, so the variant spelling is foreign.
+    state_root, home, read_at, resets = _round9_state(tmp_path, "e")
+    usage_dir = _write_partial_no_meta(state_root)
+    with contextlib.closing(sqlite3.connect(
+            str(usage_dir / "generations.db"))) as conn:
+        conn.execute('CREATE TABLE "META"(key TEXT PRIMARY KEY, '
+                     'value TEXT NOT NULL)')
+        conn.commit()
+    _write_openai(usage_dir, read_at, resets)
+    _assert_gate_refusal_zero_effects(
+        state_root, home, tmp_path / "nosessions",
+        sync_message="colliding")
+
+
+def test_partial_bootstrap_meta_only_recovers_seq1(tmp_path: Path):
+    # F1 control: a genuine partial bootstrap (only meta created by
+    # our DDL, crashed before generations) still recovers and mints
+    # seq 1 — nothing foreign occupies the names, so absence stays
+    # provable and the unborn path recovers.
+    state_root, home, read_at, resets = _round9_state(
+        tmp_path, "control")
+    usage_dir = state_root / "usage"
+    _write_openai(usage_dir, read_at, resets)
+    with contextlib.closing(sqlite3.connect(
+            str(usage_dir / "generations.db"))) as conn:
+        conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, "
+                     "value TEXT NOT NULL)")
+        conn.commit()
+    proc = _sync(state_root, home, tmp_path / "nosessions")
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    match = GEN_LINE.search(proc.stdout)
+    assert match and int(match.group(2)) == 1, proc.stdout
+    assert _generation(state_root, home).returncode == 0
