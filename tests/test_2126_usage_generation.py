@@ -393,7 +393,7 @@ def test_success_commits_bundle_and_view_matches_show(
     assert _latest_seq(state_root) == 1
     assert _generation_count(state_root) == 1
     bundle = _read_bundle(state_root, 1)
-    assert bundle["schema_version"] == 3
+    assert bundle["schema_version"] == 4
     assert bundle["generation_id"] == generation_id
     assert bundle["seq"] == seq == 1
     assert bundle["completed_at"] == completed_at
@@ -1011,13 +1011,14 @@ def test_list_reports_no_partial_admit(tmp_path: Path):
     listing = _generation(state_root, home, "--list")
     assert listing.returncode == 0, listing.stdout
     doc = json.loads(listing.stdout)
-    assert set(doc) == {"stream_id", "current_stream_id", "generations",
-                        "gaps"}
+    assert set(doc) == {"stream_id", "generations", "gaps"}
     assert [e["seq"] for e in doc["generations"]] == [1, 2]
     assert doc["gaps"] == []
     assert doc["stream_id"] == _stream_id(state_root)
-    # No rotation yet: the active stream is the origin stream.
-    assert doc["current_stream_id"] == _stream_id(state_root)
+    # One immutable stream per root: the single stream_id is the
+    # store stream, and every row carries it too.
+    assert all(row["stream_id"] == _stream_id(state_root)
+               for row in doc["generations"])
     for entry in doc["generations"]:
         assert set(entry) == {"seq", "generation_id", "stream_id",
                               "completed_at", "content_digest",
@@ -1835,11 +1836,12 @@ def test_reader_opens_mode_ro_uri(tmp_path: Path, monkeypatch):
 
 def test_commit_fsyncs_usage_dir_and_parent_on_creation(
         tmp_path, monkeypatch):
-    # Finding 4 ordering on a fresh root, traced through the real
-    # commit: fsync(state_root.parent) and fsync(state_root) BEFORE the
-    # generation INSERT when both dirs were created this run, and the
-    # schema DDL commits before fsync(usage_dir) before the generation
-    # transaction. Removing any barrier (the mutant) fails this pin.
+    # v8 Fix 3 ordering on a fresh root, traced through the real
+    # commit: the WHOLE ancestor chain innermost-first — fsync(usage_dir),
+    # fsync(state_root), then every ancestor to the filesystem root —
+    # BEFORE the generation INSERT (usage_dir is fsynced again after
+    # DB creation/DDL for the db/-wal/-shm entries). Removing any
+    # barrier (the mutant) fails this pin.
     usage_dir = tmp_path / "newroot" / "usage"
     state_root = tmp_path / "newroot"
     pool_map, staged = _fresh_staged(usage_dir)
@@ -1859,14 +1861,16 @@ def test_commit_fsyncs_usage_dir_and_parent_on_creation(
     monkeypatch.setattr(gen, "_insert_generation_row", spy_insert)
     entry = gen.commit(usage_dir, pool_map, gen.now(), staged)
     assert entry["seq"] == 1
-    assert calls.index(str(state_root.parent)) < calls.index(
+    assert calls.index(str(usage_dir)) < calls.index(
         "INSERT generation"), calls
     assert calls.index(str(state_root)) < calls.index(
         "INSERT generation"), calls
-    assert calls.index(str(usage_dir)) < calls.index(
-        "INSERT generation"), calls
     assert calls.index(str(state_root.parent)) < calls.index(
-        str(state_root)) < calls.index(str(usage_dir)), calls
+        "INSERT generation"), calls
+    assert calls.index(str(usage_dir)) < calls.index(
+        str(state_root)) < calls.index(str(state_root.parent)), calls
+    # The chain walks past the state root to the filesystem root.
+    assert str(tmp_path) in calls, calls
 
 
 def test_fsync_dir_really_fsyncs(tmp_path, monkeypatch):
@@ -1942,8 +1946,9 @@ def test_post_commit_checkpoint_failure_warns_and_stays_success(
 
 def test_post_commit_usage_fsync_failure_warns_and_stays_success(
         tmp_path, monkeypatch, capsys):
-    # Finding 5: the usage-dir fsync AFTER the durable COMMIT (the
-    # pre-commit barrier on a new DB is a hard rc 1 instead) stays a
+    # Finding 5: the usage-dir fsync AFTER the durable COMMIT (both
+    # pre-commit usage-dir fsyncs on a new DB — the chain barrier and
+    # the post-schema barrier — are a hard rc 1 instead) stays a
     # stderr warning — the entry still returns.
     usage_dir = tmp_path / "usage"
     usage_dir.mkdir(parents=True, exist_ok=True)
@@ -1951,14 +1956,14 @@ def test_post_commit_usage_fsync_failure_warns_and_stays_success(
     real_fsync_dir = gen._fsync_dir
     calls: list = []
 
-    def fail_second_usage_fsync(path):
+    def fail_third_usage_fsync(path):
         calls.append(str(path))
         if str(path) == str(usage_dir) and calls.count(
-                str(usage_dir)) > 1:
+                str(usage_dir)) > 2:
             raise OSError("injected post-commit usage-dir fsync failure")
         return real_fsync_dir(path)
 
-    monkeypatch.setattr(gen, "_fsync_dir", fail_second_usage_fsync)
+    monkeypatch.setattr(gen, "_fsync_dir", fail_third_usage_fsync)
     entry = gen.commit(usage_dir, pool_map, gen.now(), staged)
     assert entry["seq"] == 1
     assert "post-commit usage-dir fsync failed" in capsys.readouterr().err
@@ -2425,7 +2430,7 @@ def _crash_first_sync_db(state_root: Path, kind: str) -> None:
             conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, "
                          "value TEXT NOT NULL)")
             conn.execute("INSERT INTO meta(key, value) VALUES "
-                         "('schema_version', '2')")
+                         "('schema_version', '4')")
         elif kind == "all-tables-no-rows":
             conn.executescript(gen._SCHEMA_DDL)
         elif kind == "no-sqlite-sequence":
@@ -2528,9 +2533,7 @@ def test_bootstrap_established_lost_never_resets(tmp_path: Path):
         conn.execute("PRAGMA foreign_keys=OFF;")
         conn.execute("DELETE FROM generation_files")
         conn.execute("DELETE FROM generations")
-        conn.execute("DELETE FROM meta WHERE key IN"
-                     " ('stream_id', 'current_stream_id',"
-                     " 'previous_stream_id')")
+        conn.execute("DELETE FROM meta WHERE key='stream_id'")
         conn.commit()
         mark = conn.execute(
             "SELECT seq FROM sqlite_sequence"
@@ -2681,173 +2684,6 @@ def test_reader_sees_live_wal_consistently(tmp_path: Path, monkeypatch):
         holder.execute("COMMIT;")
     finally:
         holder.close()
-
-
-def _restore_mark(state_root: Path, home: Path):
-    return _cli("generation", "--restore-mark",
-                state_root=state_root, home=home)
-
-
-def _restore_rotate(state_root: Path, home: Path):
-    return _cli("generation", "--restore-rotate",
-                state_root=state_root, home=home)
-
-
-def _assert_restore_pending_everywhere(state_root: Path, home: Path,
-                                      sessions: Path) -> None:
-    view = _generation(state_root, home)
-    assert view.returncode == 2, view.stdout
-    assert "restore pending" in view.stderr, view.stderr
-    listing = _generation(state_root, home, "--list")
-    assert listing.returncode == 2, listing.stdout
-    assert "restore pending" in listing.stderr, listing.stderr
-    by_seq = _generation(state_root, home, "--seq", "1")
-    assert by_seq.returncode == 2, by_seq.stdout
-    assert "restore pending" in by_seq.stderr, by_seq.stderr
-    blocked = _sync(state_root, home, sessions, as_json=True)
-    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
-    assert not GEN_LINE.search(blocked.stdout), blocked.stdout
-    null_doc = json.loads(blocked.stdout.strip().splitlines()[-1])
-    assert null_doc == {"generation_id": None,
-                        "reason": "generation state corrupt"}, blocked.stdout
-    assert "restore pending" in blocked.stderr, blocked.stderr
-
-
-def test_restore_mark_blocks_everything_until_rotate(tmp_path: Path):
-    # Policy 6: --restore-mark refuses sync/view/list/--seq (rc 2
-    # "restore pending", one null JSON outcome on sync); a second mark
-    # refuses; the rotate admits the installed DB (here the live one)
-    # and the next sync commits max+1 under a fresh stream.
-    state_root, home = tmp_path / "state", tmp_path / "home"
-    home.mkdir()
-    usage_dir = state_root / "usage"
-    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
-    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
-    _write_openai(usage_dir, read_at, resets)
-    first = _sync(state_root, home, tmp_path / "nosessions")
-    assert first.returncode == 0, (first.stdout, first.stderr)
-    old_id = GEN_LINE.search(first.stdout).group(1)
-
-    marked = _restore_mark(state_root, home)
-    assert marked.returncode == 0, (marked.stdout, marked.stderr)
-    assert (usage_dir / "generations.restore-pending").is_file()
-    _assert_restore_pending_everywhere(state_root, home,
-                                       tmp_path / "nosessions")
-
-    again = _restore_mark(state_root, home)
-    assert again.returncode == 2, (again.stdout, again.stderr)
-    assert "already pending" in again.stderr, again.stderr
-
-    rotated = _restore_rotate(state_root, home)
-    assert rotated.returncode == 0, (rotated.stdout, rotated.stderr)
-    view = _generation(state_root, home, "--seq", "1")
-    assert view.returncode == 0, view.stderr
-    assert old_id in view.stdout, (old_id, view.stdout)
-
-    second = _sync(state_root, home, tmp_path / "nosessions")
-    assert second.returncode == 0, (second.stdout, second.stderr)
-    match = GEN_LINE.search(second.stdout)
-    assert match and int(match.group(2)) == 2, second.stdout
-    new_id = match.group(1)
-    assert new_id.partition(":")[0] != old_id.partition(":")[0]
-    assert new_id.endswith(":2")
-    listing = _generation(state_root, home, "--list")
-    assert listing.returncode == 0, listing.stderr
-    ids = [row["generation_id"]
-           for row in json.loads(listing.stdout)["generations"]]
-    assert ids == [old_id, new_id], ids
-
-
-def test_restore_marker_plus_earlier_backup_refuses_until_rotate(
-        tmp_path: Path):
-    # Policy 6: mark, then install a consistent backup of an EARLIER
-    # state out of band: everything stays rc 2 until the rotate, which
-    # admits it; restored rows keep their ORIGINAL ids and the next
-    # sync commits max+1 under the NEW stream.
-    state_root, home = tmp_path / "state", tmp_path / "home"
-    home.mkdir()
-    usage_dir = state_root / "usage"
-    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
-    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
-    _write_openai(usage_dir, read_at, resets)
-    first = _sync(state_root, home, tmp_path / "nosessions")
-    assert first.returncode == 0, (first.stdout, first.stderr)
-    first_id = GEN_LINE.search(first.stdout).group(1)
-    import shutil as _shutil
-    backup = tmp_path / "backup.db"
-    _shutil.copyfile(_db_path(state_root), backup)
-    second = _sync(state_root, home, tmp_path / "nosessions")
-    assert second.returncode == 0, (second.stdout, second.stderr)
-    assert _latest_seq(state_root) == 2
-
-    marked = _restore_mark(state_root, home)
-    assert marked.returncode == 0, (marked.stdout, marked.stderr)
-    # Out-of-band install of the earlier backup.
-    _shutil.copyfile(backup, _db_path(state_root))
-    _assert_restore_pending_everywhere(state_root, home,
-                                       tmp_path / "nosessions")
-
-    rotated = _restore_rotate(state_root, home)
-    assert rotated.returncode == 0, (rotated.stdout, rotated.stderr)
-    assert not (usage_dir / "generations.restore-pending").exists()
-    view = _generation(state_root, home, "--seq", "1")
-    assert view.returncode == 0, view.stderr
-    assert first_id in view.stdout, (first_id, view.stdout)
-
-    third = _sync(state_root, home, tmp_path / "nosessions")
-    assert third.returncode == 0, (third.stdout, third.stderr)
-    match = GEN_LINE.search(third.stdout)
-    assert match and int(match.group(2)) == 2, third.stdout
-    new_id = match.group(1)
-    assert new_id.partition(":")[0] != first_id.partition(":")[0]
-    listing = _generation(state_root, home, "--list")
-    assert listing.returncode == 0, listing.stderr
-    ids = [row["generation_id"]
-           for row in json.loads(listing.stdout)["generations"]]
-    assert ids == [first_id, new_id], ids
-
-
-def test_restore_rotate_on_corrupt_install_keeps_marker(tmp_path: Path):
-    # Policy 6: rotate on a corrupt installed DB refuses rc 2 and the
-    # marker STAYS (a retry refuses again); sync also stays refused.
-    state_root, home, _usage = _seeded_state(tmp_path)
-    marked = _restore_mark(state_root, home)
-    assert marked.returncode == 0, (marked.stdout, marked.stderr)
-    with open(_db_path(state_root), "r+b") as handle:
-        handle.truncate(64)
-    rotated = _restore_rotate(state_root, home)
-    assert rotated.returncode == 2, (rotated.stdout, rotated.stderr)
-    assert (state_root / "usage" / "generations.restore-pending").is_file()
-    again = _restore_rotate(state_root, home)
-    assert again.returncode == 2, (again.stdout, again.stderr)
-    blocked = _sync(state_root, home, tmp_path / "nosessions")
-    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
-
-
-def test_restore_rotate_without_installed_backup_refuses(tmp_path: Path):
-    # Policy 6: rotate with a pending mark but no installed backup
-    # refuses rc 2, and the marker STAYS.
-    state_root, home, _usage = _seeded_state(tmp_path)
-    marked = _restore_mark(state_root, home)
-    assert marked.returncode == 0, (marked.stdout, marked.stderr)
-    _db_path(state_root).unlink()
-    rotated = _restore_rotate(state_root, home)
-    assert rotated.returncode == 2, (rotated.stdout, rotated.stderr)
-    assert "no installed" in rotated.stderr, rotated.stderr
-    assert (state_root / "usage" / "generations.restore-pending").is_file()
-    view = _generation(state_root, home)
-    assert view.returncode == 2, view.stdout
-    assert "restore pending" in view.stderr, view.stderr
-
-
-def test_restore_rotate_without_marker_refuses(tmp_path: Path):
-    # Policy 6: rotate with no pending mark refuses rc 2.
-    state_root, home, _usage = _seeded_state(tmp_path)
-    rotated = _restore_rotate(state_root, home)
-    assert rotated.returncode == 2, (rotated.stdout, rotated.stderr)
-    assert "no generation restore is pending" in rotated.stderr
-    view = _generation(state_root, home)
-    assert view.returncode == 0, view.stderr
 
 
 # ── pin: finding B — strict derived values + map duplicates ──────────────
@@ -3040,145 +2876,11 @@ def test_same_second_microsecond_reads_both_advance(tmp_path: Path):
 
 # ── pin: finding D — one outcome after the lock, primary rc kept ─────────
 
-def _meta_value(state_root: Path, key: str):
-    with _db_connect_ro(state_root) as conn:
-        row = conn.execute("SELECT value FROM meta WHERE key=?",
-                           (key,)).fetchone()
-    return row[0] if row else None
-
-
-def _row_streams(state_root: Path) -> list:
-    with _db_connect_ro(state_root) as conn:
-        return [row[0] for row in conn.execute(
-            "SELECT stream_id FROM generations ORDER BY seq").fetchall()]
-
-
-# ── pin: v6 Fix 1 — rotate persists the ACTUAL head; retry idempotent ────
-
-def test_rotate_kill_then_retry_is_idempotent(tmp_path: Path, monkeypatch):
-    # Fix 1(a): kill after COMMIT before the marker clear, simulated at
-    # the exact seam (unlink fault-injected), then CLI --restore-rotate
-    # => rc 0 "already rotated", marker cleared, stream ids UNCHANGED
-    # (still B, previous A), view+sync work, next sync is B:max+1.
-    state_root, home, usage_dir = _seeded_state(tmp_path)
-    old_id = _latest_generation_id(state_root)
-    assert _restore_mark(state_root, home).returncode == 0
-
-    real_unlink = os.unlink
-
-    def fail_once(path):
-        if str(path).endswith(gen.RESTORE_MARKER):
-            raise OSError("injected kill before marker clear")
-        return real_unlink(path)
-
-    monkeypatch.setattr(os, "unlink", fail_once)
-    with pytest.raises(gen.CommitFailedError):
-        gen.rotate_restored(usage_dir)
-    assert (usage_dir / gen.RESTORE_MARKER).is_file()
-    stream_b = _meta_value(state_root, "current_stream_id")
-    assert stream_b != old_id.partition(":")[0]
-    assert _meta_value(state_root, "previous_stream_id") == (
-        old_id.partition(":")[0])
-
-    monkeypatch.undo()
-    rotated = _restore_rotate(state_root, home)
-    assert rotated.returncode == 0, (rotated.stdout, rotated.stderr)
-    assert "already rotated" in rotated.stdout, rotated.stdout
-    assert not (usage_dir / gen.RESTORE_MARKER).exists()
-    assert _meta_value(state_root, "current_stream_id") == stream_b
-    assert _meta_value(state_root, "previous_stream_id") == (
-        old_id.partition(":")[0])
-    view = _generation(state_root, home, "--seq", "1")
-    assert view.returncode == 0, view.stderr
-    assert old_id in view.stdout
-    second = _sync(state_root, home, tmp_path / "nosessions")
-    assert second.returncode == 0, (second.stdout, second.stderr)
-    match = GEN_LINE.search(second.stdout)
-    assert match and int(match.group(2)) == 2, second.stdout
-    assert match.group(1) == f"{stream_b}:2"
-
-
 def _latest_generation_id(state_root: Path) -> str:
     with _db_connect_ro(state_root) as conn:
         return conn.execute(
             "SELECT generation_id FROM generations ORDER BY seq DESC "
             "LIMIT 1").fetchone()[0]
-
-
-def test_rotate_mark_rotate_without_sync_is_idempotent(tmp_path: Path):
-    # Fix 1(b): CLI mark->rotate->mark->rotate with NO sync between =>
-    # the second rotate is the idempotent path: still B (never C),
-    # view/list/sync rc 0, next sync is B:max+1.
-    state_root, home, usage_dir = _seeded_state(tmp_path)
-    old_id = _latest_generation_id(state_root)
-    assert _restore_mark(state_root, home).returncode == 0
-    first = _restore_rotate(state_root, home)
-    assert first.returncode == 0, (first.stdout, first.stderr)
-    assert "already rotated" not in first.stdout
-    stream_b = _meta_value(state_root, "current_stream_id")
-    assert stream_b != old_id.partition(":")[0]
-
-    assert _restore_mark(state_root, home).returncode == 0
-    second = _restore_rotate(state_root, home)
-    assert second.returncode == 0, (second.stdout, second.stderr)
-    assert "already rotated" in second.stdout, second.stdout
-    assert _meta_value(state_root, "current_stream_id") == stream_b
-    assert _meta_value(state_root, "previous_stream_id") == (
-        old_id.partition(":")[0])
-
-    assert _generation(state_root, home).returncode == 0
-    assert _generation(state_root, home, "--list").returncode == 0
-    third = _sync(state_root, home, tmp_path / "nosessions")
-    assert third.returncode == 0, (third.stdout, third.stderr)
-    match = GEN_LINE.search(third.stdout)
-    assert match and match.group(1) == f"{stream_b}:2", third.stdout
-
-
-def test_list_exposes_origin_and_active_after_earlier_restore(
-        tmp_path: Path):
-    # V6 caveat + Fix 1(c) + A3 #2124 rebind: earlier-backup restore
-    # keeps ORIGINAL ids, --list shows origin=A + current=B, and the
-    # next sync commits B:max+1.
-    import shutil as _shutil
-    state_root, home = tmp_path / "state", tmp_path / "home"
-    home.mkdir()
-    usage_dir = state_root / "usage"
-    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
-    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
-    _write_openai(usage_dir, read_at, resets)
-    first = _sync(state_root, home, tmp_path / "nosessions")
-    assert first.returncode == 0, (first.stdout, first.stderr)
-    first_id = GEN_LINE.search(first.stdout).group(1)
-    stream_a = first_id.partition(":")[0]
-    backup = tmp_path / "backup.db"
-    _shutil.copyfile(_db_path(state_root), backup)
-    second = _sync(state_root, home, tmp_path / "nosessions")
-    assert second.returncode == 0, (second.stdout, second.stderr)
-
-    assert _restore_mark(state_root, home).returncode == 0
-    _shutil.copyfile(backup, _db_path(state_root))
-    rotated = _restore_rotate(state_root, home)
-    assert rotated.returncode == 0, (rotated.stdout, rotated.stderr)
-    stream_b = _meta_value(state_root, "current_stream_id")
-    assert stream_b != stream_a
-    assert _meta_value(state_root, "previous_stream_id") == stream_a
-
-    by_seq = _generation(state_root, home, "--seq", "1")
-    assert by_seq.returncode == 0, by_seq.stderr
-    assert first_id in by_seq.stdout
-    listing = _generation(state_root, home, "--list")
-    assert listing.returncode == 0, listing.stderr
-    doc = json.loads(listing.stdout)
-    assert doc["stream_id"] == stream_a
-    assert doc["current_stream_id"] == stream_b
-    assert [row["generation_id"] for row in doc["generations"]] == [
-        first_id]
-    assert [row["stream_id"] for row in doc["generations"]] == [stream_a]
-
-    third = _sync(state_root, home, tmp_path / "nosessions")
-    assert third.returncode == 0, (third.stdout, third.stderr)
-    match = GEN_LINE.search(third.stdout)
-    assert match and match.group(1) == f"{stream_b}:2", third.stdout
 
 
 def _in_process_sync(state_root: Path, monkeypatch, capsys,
@@ -3275,14 +2977,21 @@ def test_unborn_retry_reruns_full_barriers(tmp_path: Path, monkeypatch,
     assert _latest_seq(state_root) == 1
     # The retry ran the full barrier set again (not just usage),
     # before the generation INSERT, in barrier order.
-    assert trace.index(str(state_root.parent)) < trace.index(
+    # v8 Fix 3: the WHOLE ancestor chain, innermost first
+    # (usage_dir, state_root, then every ancestor to the filesystem
+    # root), re-proved on every attempt until the first durable
+    # generation — before the generation INSERT.
+    assert trace.index(str(usage_dir)) < trace.index(
         "INSERT generation"), trace
     assert trace.index(str(state_root)) < trace.index(
         "INSERT generation"), trace
-    assert trace.index(str(usage_dir)) < trace.index(
-        "INSERT generation"), trace
     assert trace.index(str(state_root.parent)) < trace.index(
-        str(state_root)) < trace.index(str(usage_dir)), trace
+        "INSERT generation"), trace
+    assert trace.index(str(usage_dir)) < trace.index(
+        str(state_root)) < trace.index(str(state_root.parent)), trace
+    # The chain walks past the state root to the filesystem root:
+    # the pytest tmp_path itself is fsynced too.
+    assert str(tmp_path) in trace, trace
 
 
 def _zero_generations(state_root: Path) -> bool:
@@ -3344,39 +3053,19 @@ def test_nested_state_root_barriers_cover_created_parents(
         "INSERT generation"), trace
 
 
-def test_restore_mark_barrier_failure_claims_no_mark(tmp_path: Path,
-                                                    monkeypatch):
-    # A5: EIO on the mark barriers => rc failure with no half-marked
-    # state claimed (the marker file is removed again).
-    state_root = tmp_path / "state"
-    home = tmp_path / "home"
-    home.mkdir()
-    usage_dir = state_root / "usage"
-
-    def fail_usage_dir(path):
-        if str(path) == str(usage_dir):
-            raise OSError("injected mark barrier EIO")
-
-    monkeypatch.setattr(gen, "_fsync_dir", fail_usage_dir)
-    with pytest.raises(gen.CommitFailedError):
-        gen.mark_restore_pending(usage_dir)
-    assert not (usage_dir / gen.RESTORE_MARKER).exists()
-    # Nothing is pending: the next sync admits normally.
-    proc = _sync(state_root, home, tmp_path / "nosessions")
-    assert proc.returncode == 0, (proc.stdout, proc.stderr)
-
-
 def _install_non_autoincrement_copy(state_root: Path, *,
                                      with_rows: bool) -> None:
     """Rebuild the store DDL without AUTOINCREMENT (hand-built shape).
 
     With rows: a consistent seq-1 backup that must refuse; without:
-    a proven-empty schema that must normalize.
+    a proven-empty schema that must normalize. The rebuilt table
+    keeps the retired per-row stream column, so the with-rows shape
+    exercises both the AUTOINCREMENT rule and the exact-shape rule.
     """
     db = _db_path(state_root)
     with _db_connect(state_root) as conn:
         rows = conn.execute(
-            "SELECT seq, generation_id, stream_id, started_at,"
+            "SELECT seq, generation_id, started_at,"
             " completed_at, content_digest, record_digest,"
             " prev_record_digest, pool_map_digest, pool_map_json"
             " FROM generations ORDER BY seq").fetchall()
@@ -3384,6 +3073,7 @@ def _install_non_autoincrement_copy(state_root: Path, *,
             "SELECT seq, name, kind, state, sha256, length, content,"
             " invalid_reason FROM generation_files").fetchall()
         meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+    stream = meta.get("stream_id", "")
     db.unlink()
     conn = sqlite3.connect(str(db))
     try:
@@ -3410,8 +3100,9 @@ def _install_non_autoincrement_copy(state_root: Path, *,
         if with_rows:
             for row in rows:
                 conn.execute(
-                    "INSERT INTO generations VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    tuple(row))
+                    "INSERT INTO generations VALUES "
+                    "(?,?,?,?,?,?,?,?,?,?)",
+                    (row[0], row[1], stream) + tuple(row[2:]))
             for file_row in files:
                 conn.execute("INSERT INTO generation_files VALUES "
                              "(?,?,?,?,?,?,?,?)", tuple(file_row))
@@ -3420,11 +3111,11 @@ def _install_non_autoincrement_copy(state_root: Path, *,
         conn.close()
 
 
-def test_non_autoincrement_backup_refuses_rotate_and_views(tmp_path: Path):
-    # Fix 3: a hand-built consistent seq-1 backup WITHOUT AUTOINCREMENT
-    # installed via --restore-mark + --restore-rotate => rotate rc 2
-    # (marker STAYS), view/list rc 2 — the reuse path from the audit
-    # is impossible because rotate itself refuses.
+def test_non_autoincrement_store_refuses_everywhere(tmp_path: Path):
+    # Fix 3 (v10 rewrite: no restore installation path anymore): a
+    # hand-built consistent seq-1 store WITHOUT AUTOINCREMENT refuses
+    # view/list/sync rc 2 — the reuse path from the audit is
+    # impossible because admission itself refuses.
     state_root, home, _usage = _seeded_state(tmp_path)
     first_id = _latest_generation_id(state_root)
     _install_non_autoincrement_copy(state_root, with_rows=True)
@@ -3433,21 +3124,11 @@ def test_non_autoincrement_backup_refuses_rotate_and_views(tmp_path: Path):
     assert direct.returncode == 2, direct.stdout
     assert "unsupported store DDL" in direct.stderr, direct.stderr
     assert _generation(state_root, home, "--list").returncode == 2
+    assert _generation(state_root, home, "--seq", "1").returncode == 2
     blocked = _sync(state_root, home, tmp_path / "nosessions")
     assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
     assert "unsupported store DDL" in blocked.stderr
-
-    assert _restore_mark(state_root, home).returncode == 0
-    rotated = _restore_rotate(state_root, home)
-    assert rotated.returncode == 2, (rotated.stdout, rotated.stderr)
-    assert "unsupported store DDL" in rotated.stderr, rotated.stderr
-    assert (state_root / "usage" / gen.RESTORE_MARKER).is_file()
-    again = _restore_rotate(state_root, home)
-    assert again.returncode == 2, (again.stdout, again.stderr)
-    view = _generation(state_root, home)
-    assert view.returncode == 2, view.stdout
-    assert "restore pending" in view.stderr
-    assert first_id not in (view.stdout + view.stderr)
+    assert first_id not in (direct.stdout + direct.stderr)
 
 
 def test_empty_non_autoincrement_schema_normalizes_to_seq1(tmp_path: Path):
@@ -3463,7 +3144,7 @@ def test_empty_non_autoincrement_schema_normalizes_to_seq1(tmp_path: Path):
         conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, "
                      "value TEXT NOT NULL)")
         conn.execute("INSERT INTO meta(key, value) VALUES "
-                     "('schema_version', '3')")
+                     "('schema_version', '4')")
         conn.execute(
             "CREATE TABLE generations(seq INTEGER PRIMARY KEY, "
             "generation_id TEXT NOT NULL UNIQUE, stream_id TEXT, "
@@ -3494,10 +3175,16 @@ def test_empty_non_autoincrement_schema_normalizes_to_seq1(tmp_path: Path):
 
 def test_unknown_meta_key_empty_db_refuses_everywhere(tmp_path: Path):
     # A2: UNKNOWN meta keys with no rows are NOT unborn => rc 2 on
-    # every surface (never sync 0 then corrupt-view).
-    for meta_rows in ([("schema_version", "3"), ("mystery", "x")],
-                      [("previous_stream_id", "deadbeef")]):
-        name = meta_rows[0][0]
+    # every surface (never sync 0 then corrupt-view). v10: the retired
+    # rotation keys are unknown keys too — a DB carrying rotation
+    # metadata is inconsistent/unsupported, never silently honoured.
+    cases = ([("schema_version", "4"), ("mystery", "x")],
+             [("previous_stream_id", "deadbeef")],
+             [("schema_version", "4"),
+              ("stream_id", "abc"),
+              ("current_stream_id", "abc")])
+    for index, meta_rows in enumerate(cases):
+        name = f"case{index}-{meta_rows[0][0]}"
         state_root = tmp_path / name / "state"
         home = tmp_path / name / "home"
         home.mkdir(parents=True)
@@ -3511,6 +3198,7 @@ def test_unknown_meta_key_empty_db_refuses_everywhere(tmp_path: Path):
             conn.commit()
         view = _generation(state_root, home)
         assert view.returncode == 2, (name, view.stdout)
+        assert "Traceback" not in view.stderr, (name, view.stderr)
         assert _generation(state_root, home, "--list").returncode == 2
         blocked = _sync(state_root, home, tmp_path / "nosessions",
                         as_json=True)
@@ -3628,63 +3316,6 @@ def test_present_row_with_reason_refuses_despite_resign(tmp_path: Path):
     assert "SNEAKY" not in blocked.stdout + blocked.stderr
 
 
-def test_two_full_rotations_yield_three_eras(tmp_path: Path):
-    # A3: mark/rotate, sync B:2, mark/rotate again => eras A,B,C; ids
-    # listed per era with origin=A + active=C; next sync is C:max+1.
-    # The fresh stream is UNUSED (distinct from A, B, previous, old).
-    state_root, home, _usage = _seeded_state(tmp_path)
-    id_a = _latest_generation_id(state_root)
-    stream_a = id_a.partition(":")[0]
-    assert _restore_mark(state_root, home).returncode == 0
-    first_rotate = _restore_rotate(state_root, home)
-    assert first_rotate.returncode == 0, (first_rotate.stdout,
-                                          first_rotate.stderr)
-    stream_b = _meta_value(state_root, "current_stream_id")
-    assert stream_b != stream_a
-    assert f"{stream_a} -> {stream_b}" in first_rotate.stdout
-    assert _meta_value(state_root, "previous_stream_id") == stream_a
-    proc = _sync(state_root, home, tmp_path / "nosessions")
-    assert proc.returncode == 0, (proc.stdout, proc.stderr)
-    id_b = GEN_LINE.search(proc.stdout).group(1)
-    assert id_b == f"{stream_b}:2"
-
-    assert _restore_mark(state_root, home).returncode == 0
-    assert _restore_rotate(state_root, home).returncode == 0
-    stream_c = _meta_value(state_root, "current_stream_id")
-    assert stream_c not in {stream_a, stream_b}
-    assert _meta_value(state_root, "previous_stream_id") == stream_b
-
-    proc = _sync(state_root, home, tmp_path / "nosessions")
-    assert proc.returncode == 0, (proc.stdout, proc.stderr)
-    match = GEN_LINE.search(proc.stdout)
-    assert match and match.group(1) == f"{stream_c}:3", proc.stdout
-    assert _row_streams(state_root) == [stream_a, stream_b, stream_c]
-    listing = _generation(state_root, home, "--list")
-    assert listing.returncode == 0, listing.stderr
-    doc = json.loads(listing.stdout)
-    assert doc["stream_id"] == stream_a
-    assert doc["current_stream_id"] == stream_c
-    assert [row["generation_id"] for row in doc["generations"]] == [
-        id_a, id_b, f"{stream_c}:3"]
-    assert [row["stream_id"] for row in doc["generations"]] == [
-        stream_a, stream_b, stream_c]
-    fourth = _sync(state_root, home, tmp_path / "nosessions")
-    assert fourth.returncode == 0, (fourth.stdout, fourth.stderr)
-    assert GEN_LINE.search(fourth.stdout).group(1) == f"{stream_c}:4"
-    # The view header reports BOTH origin and active: --json info and
-    # the text line.
-    view = _generation(state_root, home, "--json")
-    assert view.returncode == 0, view.stderr
-    info = json.loads(view.stdout)["generation"]
-    assert info["stream_id"] == stream_a
-    assert info["current_stream_id"] == stream_c
-    assert info["generation_id"] == f"{stream_c}:4"
-    text = _generation(state_root, home)
-    assert text.returncode == 0, text.stderr
-    assert f"origin {stream_a}" in text.stdout, text.stdout
-    assert f"current {stream_c}" in text.stdout, text.stdout
-
-
 def test_orphan_file_rows_without_generations_refuse(tmp_path: Path):
     # A2: file rows with zero generation rows are history evidence,
     # not an unborn store — DROP TABLE generations refuses everywhere.
@@ -3695,8 +3326,7 @@ def test_orphan_file_rows_without_generations_refuse(tmp_path: Path):
     with _db_connect(state_root) as conn:
         conn.execute("PRAGMA foreign_keys=OFF;")
         conn.execute("DELETE FROM generations")
-        conn.execute("DELETE FROM meta WHERE key IN ('stream_id',"
-                     " 'current_stream_id', 'previous_stream_id')")
+        conn.execute("DELETE FROM meta WHERE key='stream_id'")
         conn.execute("DELETE FROM sqlite_sequence WHERE name="
                      "'generations'")
         conn.commit()
@@ -3706,62 +3336,6 @@ def test_orphan_file_rows_without_generations_refuse(tmp_path: Path):
     blocked = _sync(state_root, home, tmp_path / "nosessions")
     assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
     assert "Traceback" not in blocked.stderr
-
-
-def test_current_set_back_to_earlier_era_refuses(tmp_path: Path):
-    # A3: the A,B,A case — current set back to an earlier era while
-    # rows span A,B — refuses verification rc 2 on every surface.
-    state_root, home, _usage = _seeded_state(tmp_path)
-    assert _restore_mark(state_root, home).returncode == 0
-    assert _restore_rotate(state_root, home).returncode == 0
-    proc = _sync(state_root, home, tmp_path / "nosessions")
-    assert proc.returncode == 0, (proc.stdout, proc.stderr)
-    assert _latest_seq(state_root) == 2
-    stream_a = _row_streams(state_root)[0]
-    _db_exec(state_root,
-             "UPDATE meta SET value=? WHERE key='current_stream_id'",
-             (stream_a,))
-    _assert_refuses_everywhere(state_root, home)
-
-
-def test_future_dated_backup_refuses_rotate_until_clock_passes(
-        tmp_path: Path):
-    # A3: rotate applies the zero-skew future check to the installed
-    # backup before rotating/clearing: a future-dated completed_at =>
-    # rc 2, marker STAYS; a retry after the clock passes completes.
-    now_t = "2026-06-01T00:00:00Z"
-    state_root, home = tmp_path / "state", tmp_path / "home"
-    home.mkdir()
-    usage_dir = state_root / "usage"
-    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
-    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
-    _write_openai(usage_dir, read_at, resets)
-    first = _sync(state_root, home, tmp_path / "nosessions", now=now_t)
-    assert first.returncode == 0, (first.stdout, first.stderr)
-    first_id = GEN_LINE.search(first.stdout).group(1)
-    # Move the stamp into the future AND re-sign around it, so only
-    # the zero-skew clock check (not the digest) fires on rotate.
-    _db_resign(state_root, 1, lambda bundle: {
-        **bundle, "completed_at": "2026-06-01T02:00:00.000000Z"})
-
-    assert _restore_mark(state_root, home).returncode == 0
-    # The rotate clock is SWARPH_USAGE_NOW: pinned at now_t, the
-    # tampered stamp is in the future and the rotate must refuse.
-    rotated = _cli("generation", "--restore-rotate",
-                   state_root=state_root, home=home,
-                   extra_env={"SWARPH_USAGE_NOW": now_t})
-    assert rotated.returncode == 2, (rotated.stdout, rotated.stderr)
-    assert "future" in rotated.stderr.lower(), rotated.stderr
-    assert (usage_dir / gen.RESTORE_MARKER).is_file()
-
-    later = _cli("generation", "--restore-rotate",
-                 state_root=state_root, home=home,
-                 extra_env={"SWARPH_USAGE_NOW": "2026-06-01T03:00:00Z"})
-    assert later.returncode == 0, (later.stdout, later.stderr)
-    assert not (usage_dir / gen.RESTORE_MARKER).exists()
-    by_seq = _generation(state_root, home, "--seq", "1")
-    assert by_seq.returncode == 0, by_seq.stderr
-    assert first_id in by_seq.stdout
 
 
 def test_marker_lstat_eio_refuses_everywhere(tmp_path: Path, monkeypatch,
@@ -3799,49 +3373,20 @@ def test_marker_lstat_eio_refuses_everywhere(tmp_path: Path, monkeypatch,
     assert _generation(state_root, home).returncode == 0
 
 
-def test_restore_mark_exclusive_create_single_winner(tmp_path: Path,
-                                                     monkeypatch):
-    # A4: --restore-mark creates with O_CREAT|O_EXCL — a raced second
-    # create against an existing marker refuses "already pending"
-    # instead of truncating it; a symlink counts as present.
-    state_root, home = tmp_path / "state", tmp_path / "home"
-    home.mkdir()
-    usage_dir = state_root / "usage"
-    usage_dir.mkdir(parents=True, exist_ok=True)
-    marker = usage_dir / gen.RESTORE_MARKER
-    marker.write_text("stale\n", encoding="utf-8")
-    monkeypatch.setattr(gen, "_marker_present", lambda directory: False)
-    with pytest.raises(gen.GenerationError, match="already pending"):
-        gen.mark_restore_pending(usage_dir)
-    assert marker.read_text(encoding="utf-8") == "stale\n"
-
-    # The symlink half uses the real presence check: a symlink counts
-    # as present for both mark and view.
-    monkeypatch.undo()
-    other = tmp_path / "linked" / "state"
-    other_home = tmp_path / "linked" / "home"
-    other_home.mkdir(parents=True)
-    other_usage = other / "usage"
-    other_usage.mkdir(parents=True, exist_ok=True)
-    (other_usage / "target").write_text("x\n", encoding="utf-8")
-    (other_usage / gen.RESTORE_MARKER).symlink_to("target")
-    with pytest.raises(gen.GenerationError, match="already pending"):
-        gen.mark_restore_pending(other_usage)
-    view = _generation(other, other_home)
-    assert view.returncode == 2, view.stdout
-    assert "restore pending" in view.stderr
-
-
-def test_restore_help_documents_supported_procedure(tmp_path: Path):
-    # A4: the generation --help names the supported procedure
-    # (whitespace-normalized: argparse reflows the help text).
+def test_generation_help_documents_unsupported_recovery(tmp_path: Path):
+    # v10: whole-store replacement/rewind is UNSUPPORTED — the
+    # generation --help names the recovery procedure instead
+    # (whitespace-normalized: argparse reflows the help text), and the
+    # retired --restore-mark/--restore-rotate flags are gone.
     proc = _cli("generation", "--help", state_root=tmp_path / "state",
                 home=tmp_path / "home")
     assert proc.returncode == 0, proc.stderr
     text = " ".join(proc.stdout.split())
-    assert "stop producers" in text, proc.stdout
-    assert "checkpointed" in text, proc.stdout
+    assert "UNSUPPORTED" in text, proc.stdout
+    assert "fresh" in text.lower(), proc.stdout
     assert "rebind" in text, proc.stdout
+    assert "--restore-mark" not in proc.stdout, proc.stdout
+    assert "--restore-rotate" not in proc.stdout, proc.stdout
 
 
 def _write_pool_override(usage_dir: Path, mutate) -> dict:
@@ -4115,3 +3660,507 @@ def test_corrupt_plus_release_failure_single_null_rc2(
     assert tuples[0] == {"generation_id": None,
                          "reason": "generation state corrupt"}, captured.out
     assert "cannot release lock" in captured.err, captured.err
+
+
+# ── pin: v8 Fix 3 + v9 B4 — whole chain re-proved on retry ────────────────
+
+def _in_process_sync_with_hook(state_root: Path, monkeypatch, capsys,
+                               hook):
+    """Like _in_process_sync, but hook(path, record, real_fsync) runs
+    on every barrier fsync (it may record and/or raise)."""
+    from swarph_cli.commands.usage import _build_parser, _run_sync
+    from swarph_cli.usage import muse as muse_reader
+    monkeypatch.undo()
+    monkeypatch.delenv("MESH_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("MESH_GATEWAY_TOKEN", raising=False)
+    monkeypatch.setenv("HOME", str(state_root.parent / "home"))
+    monkeypatch.setattr(muse_reader, "refresh",
+                        lambda directory: "Muse skipped (binary not found)")
+    record: list = []
+    real_fsync = gen._fsync_dir
+
+    def hooked(path):
+        record.append(str(path))
+        return hook(path, record, real_fsync)
+
+    monkeypatch.setattr(gen, "_fsync_dir", hooked)
+    parser = _build_parser()
+    args = parser.parse_args(
+        ["sync", "--codex-sessions", str(state_root.parent / "nosessions"),
+         "--as", "testcell", "--state-root", str(state_root), "--json"])
+    return _run_sync(args), capsys.readouterr(), record
+
+
+def test_whole_chain_reproved_despite_created_parents(
+        tmp_path: Path, monkeypatch, capsys):
+    # v8 Fix 3 + v9 B4 exact shape: fresh root/a/b/state (root EXISTS,
+    # nothing else does), persistent EIO ONLY at the highest existing
+    # ancestor (root), keyed by PATH. Attempt 1 rc 1, RETRY rc 1, zero
+    # generations — and both traces re-prove root AND a/ (not skipped
+    # because the failed attempt lock-created them). A clean run then
+    # commits seq 1. No fixture files: the sync stages explicit-absence
+    # evidence, so the lock creates the whole chain.
+    import os as _os
+    root = tmp_path
+    state_root = tmp_path / "a" / "b" / "state"
+    home = tmp_path / "home"
+    home.mkdir()
+    ancestor_a = tmp_path / "a"
+
+    def hook(path, record, real):
+        if str(path) == str(root):
+            raise OSError("injected persistent EIO at highest ancestor")
+        fd = _os.open(str(path),
+                      _os.O_RDONLY | getattr(_os, "O_DIRECTORY", 0))
+        try:
+            _os.fsync(fd)
+        finally:
+            _os.close(fd)
+
+    rc, captured, first = _in_process_sync_with_hook(
+        state_root, monkeypatch, capsys, hook)
+    assert rc == 1, (captured.out, captured.err)
+    assert "Traceback" not in captured.err, captured.err
+    assert _zero_generations(state_root)
+    assert str(root) in first, first
+    assert str(ancestor_a) in first, first
+
+    rc, captured, second = _in_process_sync_with_hook(
+        state_root, monkeypatch, capsys, hook)
+    assert rc == 1, (captured.out, captured.err)
+    assert "Traceback" not in captured.err, captured.err
+    assert _zero_generations(state_root)
+    assert str(root) in second, second
+    # The retry re-proves a/ even though the failed attempt created
+    # it — presence/existence is never the criterion.
+    assert str(ancestor_a) in second, second
+
+    rc, captured = _in_process_sync(state_root, monkeypatch, capsys)
+    assert rc == 0, (captured.out, captured.err)
+    assert _latest_seq(state_root) == 1
+
+
+# ── pin: v8 Fix 4 — exactly one integer sqlite_sequence mark ──────────────
+
+def test_second_sqlite_sequence_row_refuses(tmp_path: Path):
+    # A second mark row (any name) refuses rc 2 on every surface —
+    # the audit's shape is constructed exactly this way (a PK would
+    # forbid a second 'generations' row, so the extra row carries
+    # another name).
+    state_root, home, _usage = _seeded_state(tmp_path)
+    nxt = _sync(state_root, home, tmp_path / "nosessions")
+    assert nxt.returncode == 0, nxt.stderr
+    assert _latest_seq(state_root) == 2
+    _db_exec(state_root,
+             "INSERT INTO sqlite_sequence(name, seq) VALUES ('other', 1)")
+    _assert_refuses_everywhere(state_root, home,
+                               sync_message="exactly one row")
+
+
+def test_sqlite_sequence_value_mismatch_refuses(tmp_path: Path):
+    # The mark must equal max(seq) as a type-strict int: a replaced
+    # value (99 with max 2) and a non-int mark (TEXT) both refuse
+    # rc 2 everywhere.
+    state_root, home, _usage = _seeded_state(tmp_path)
+    nxt = _sync(state_root, home, tmp_path / "nosessions")
+    assert nxt.returncode == 0, nxt.stderr
+    assert _latest_seq(state_root) == 2
+    _db_exec(state_root,
+             "UPDATE sqlite_sequence SET seq=99 WHERE name='generations'")
+    _assert_refuses_everywhere(state_root, home,
+                               sync_message="deleted")
+
+    state_root, home = tmp_path / "text" / "state", tmp_path / "text" / "home"
+    home.mkdir(parents=True)
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+    proc = _sync(state_root, home, tmp_path / "nosessions")
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    _db_exec(state_root,
+             "UPDATE sqlite_sequence SET seq='xx' WHERE name='generations'")
+    _assert_refuses_everywhere(state_root, home,
+                               sync_message="not an integer")
+
+
+# ── pin: v8 Fix 5 — invalid_reason type-checked before digest ─────────────
+
+def test_blob_invalid_reason_refuses_cleanly(tmp_path: Path):
+    # A BLOB invalid_reason on an invalid row (digests then mismatch
+    # anyway — deliberately NOT re-signed) refuses rc 2 on every
+    # surface: no Traceback, and the refusal names invalid_reason.
+    state_root, home = tmp_path / "state", tmp_path / "home"
+    home.mkdir()
+    usage_dir = state_root / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    (usage_dir / "openai.json").write_text("{not json", encoding="utf-8")
+    seed = _sync(state_root, home, tmp_path / "nosessions")
+    assert seed.returncode == 0, (seed.stdout, seed.stderr)
+    record = _read_bundle(state_root, 1)["files"]["openai.json"]
+    assert record["state"] == "invalid"
+    _db_exec(state_root,
+             "UPDATE generation_files SET invalid_reason = "
+             "CAST(x'00ff' AS BLOB) "
+             "WHERE seq=1 AND kind='pool' AND name='openai.json'")
+    view = _generation(state_root, home, "--json")
+    assert view.returncode == 2, view.stdout
+    assert "Traceback" not in view.stderr, view.stderr
+    assert "invalid_reason" in view.stderr, view.stderr
+    listing = _generation(state_root, home, "--list")
+    assert listing.returncode == 2, listing.stdout
+    assert "Traceback" not in listing.stderr, listing.stderr
+    assert "invalid_reason" in listing.stderr, listing.stderr
+    blocked = _sync(state_root, home, tmp_path / "nosessions")
+    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
+    assert "Traceback" not in blocked.stderr, blocked.stderr
+    assert "invalid_reason" in blocked.stderr, blocked.stderr
+
+
+def test_canonical_rejects_non_json_cleanly():
+    # The canonicalizer raises GenerationError (never TypeError) on
+    # non-JSON values such as bytes read back from a tampered row.
+    with pytest.raises(gen.GenerationError):
+        gen._canonical({"a": b"\x00\xff"})
+    with pytest.raises(gen.GenerationError):
+        gen.record_digest_of({"stream_id": "s", "x": b"\x00"})
+
+
+# ── pin: v9 B1 — positivity before conversion ─────────────────────────────
+
+def test_negative_huge_stale_after_hours_refuses_cleanly(tmp_path: Path):
+    # -(10**400) refuses EXACTLY like -1 does (int comparison is
+    # exact at any magnitude — no float conversion happens first): a
+    # clean pool-map refusal, no traceback, nothing committed. Both
+    # the map default and a per-pool entry are pinned.
+    huge_neg = -(10 ** 400)
+    for scope in ("map", "pool"):
+        state_root = tmp_path / scope / "state"
+        home = tmp_path / scope / "home"
+        home.mkdir(parents=True)
+        usage_dir = state_root / "usage"
+        read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+        resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+        _write_openai(usage_dir, read_at, resets)
+
+        def mutate(mapping, _scope=scope, _huge=huge_neg):
+            if _scope == "map":
+                for pool in mapping["pools"]:
+                    pool.pop("stale_after_hours", None)
+                mapping["stale_after_hours"] = _huge
+            else:
+                pool = next(p for p in mapping["pools"]
+                            if "openai.json" in (p.get("files") or []))
+                pool["stale_after_hours"] = _huge
+
+        _write_pool_override(usage_dir, mutate)
+        proc = _sync(state_root, home, tmp_path / "nosessions",
+                     as_json=True)
+        assert proc.returncode == 1, (scope, proc.stdout, proc.stderr)
+        assert "pool map unreadable" in proc.stderr, (scope, proc.stderr)
+        assert "Traceback" not in proc.stdout + proc.stderr, scope
+        assert not _db_path(state_root).exists(), scope
+
+    # The float-overflow spelling (-1e400, a JSON float that parses to
+    # -inf) in a genuine pool-map file refuses with the same clean
+    # shape — never a traceback.
+    state_root = tmp_path / "strio" / "state"
+    home = tmp_path / "strio" / "home"
+    home.mkdir(parents=True)
+    usage_dir = state_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(usage_dir, read_at, resets)
+
+    def mutate_str(mapping):
+        for pool in mapping["pools"]:
+            pool.pop("stale_after_hours", None)
+        mapping["stale_after_hours"] = -123456789
+
+    _write_pool_override(usage_dir, mutate_str)
+    override = usage_dir / ".pools.local.json"
+    override.write_text(override.read_text(encoding="utf-8").replace(
+        "-123456789", "-1e400"), encoding="utf-8")
+    proc = _sync(state_root, home, tmp_path / "nosessions", as_json=True)
+    assert proc.returncode == 1, (proc.stdout, proc.stderr)
+    assert "pool map unreadable" in proc.stderr, proc.stderr
+    assert "Traceback" not in proc.stdout + proc.stderr
+    assert not _db_path(state_root).exists()
+
+
+# ── pin: v9 B2 — bootstrap admission is a closed set ───────────────────────
+
+def _write_schema_only(state_root: Path, meta_rows) -> Path:
+    """A schema-only DB: meta table only, no generations evidence."""
+    usage_dir = state_root / "usage"
+    usage_dir.mkdir(parents=True, exist_ok=True)
+    with _db_connect(state_root) as conn:
+        conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, "
+                     "value TEXT NOT NULL)")
+        conn.executemany("INSERT INTO meta(key, value) VALUES (?,?)",
+                         meta_rows)
+        conn.commit()
+    return usage_dir
+
+
+def test_bootstrap_closed_set_refuses(tmp_path: Path):
+    # Minting seq 1 requires meta schema_version ABSENT or exactly the
+    # supported version, and no stream_id key of ANY kind: a wrong
+    # version (999, or a non-string), an empty stream_id, or a BLOB
+    # stream_id — all with zero rows — is NOT unborn: sync/view/list
+    # refuse rc 2 and no seq 1 is ever minted over it.
+    cases = {
+        "bad-version": [("schema_version", "999")],
+        "blob-version": [("schema_version", b"junk")],
+        "empty-stream": [("schema_version", "4"), ("stream_id", "")],
+        "blob-stream": [("schema_version", "4"), ("stream_id", b"\x00")],
+        "stream-no-version": [("stream_id", "abc")],
+    }
+    for name, meta_rows in cases.items():
+        state_root = tmp_path / name / "state"
+        home = tmp_path / name / "home"
+        home.mkdir(parents=True)
+        read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+        resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+        usage_dir = _write_schema_only(state_root, meta_rows)
+        _write_openai(usage_dir, read_at, resets)
+        view = _generation(state_root, home)
+        assert view.returncode == 2, (name, view.stdout)
+        assert "Traceback" not in view.stderr, (name, view.stderr)
+        assert _generation(state_root, home, "--list").returncode == 2
+        blocked = _sync(state_root, home, tmp_path / "nosessions",
+                        as_json=True)
+        assert blocked.returncode == 2, (name, blocked.stdout,
+                                         blocked.stderr)
+        assert "Traceback" not in blocked.stderr, (name, blocked.stderr)
+        assert not GEN_LINE.search(blocked.stdout), (name, blocked.stdout)
+        assert _zero_generations(state_root), name
+
+
+# ── pin: v9 B3 — unknown probe runs barriers, writer decides ──────────────
+
+def _in_process_sync_flaky_reader(state_root: Path, monkeypatch, capsys,
+                                  fail_calls, fail_fsync=None,
+                                  record=None):
+    """_run_sync with a transient _connect_reader failure.
+
+    fail_calls is the set of 1-based _connect_reader call numbers that
+    raise (the sync gate consumes call 1; the zero-committed probe
+    consumes call 2). fail_fsync/record behave like _in_process_sync.
+    """
+    from swarph_cli.commands.usage import _build_parser, _run_sync
+    from swarph_cli.usage import muse as muse_reader
+    monkeypatch.undo()
+    monkeypatch.delenv("MESH_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("MESH_GATEWAY_TOKEN", raising=False)
+    monkeypatch.setenv("HOME", str(state_root.parent / "home"))
+    monkeypatch.setattr(muse_reader, "refresh",
+                        lambda directory: "Muse skipped (binary not found)")
+    real_reader = gen._connect_reader
+    calls = {"n": 0}
+
+    def flaky(path):
+        calls["n"] += 1
+        if calls["n"] in fail_calls:
+            raise gen.GenerationError("injected transient reader failure")
+        return real_reader(path)
+
+    monkeypatch.setattr(gen, "_connect_reader", flaky)
+    if fail_fsync is not None:
+        monkeypatch.setattr(gen, "_fsync_dir", fail_fsync)
+    if record is not None:
+        real_fsync = gen._fsync_dir
+        real_insert = gen._insert_generation_row
+
+        def spy_fsync(path):
+            record.append(str(path))
+            return real_fsync(path)
+
+        def spy_insert(conn, **kwargs):
+            record.append("INSERT generation")
+            return real_insert(conn, **kwargs)
+
+        monkeypatch.setattr(gen, "_fsync_dir", spy_fsync)
+        monkeypatch.setattr(gen, "_insert_generation_row", spy_insert)
+    parser = _build_parser()
+    args = parser.parse_args(
+        ["sync", "--codex-sessions", str(state_root.parent / "nosessions"),
+         "--as", "testcell", "--state-root", str(state_root), "--json"])
+    return _run_sync(args), capsys.readouterr(), record
+
+
+def test_unknown_probe_runs_full_barriers_then_writer_verdict(
+        tmp_path: Path, monkeypatch, capsys):
+    # v9 B3: a transient probe failure (the _zero_committed probe's
+    # connect raises once) makes the store state UNKNOWN — the FULL
+    # barrier set runs exactly like proven-zero, and the writer
+    # transaction then decides. With an injected barrier EIO the sync
+    # is rc 1 with no generation (NOT rc 0 with a generation); without
+    # the EIO the barriers are traced and the sync proceeds to seq 1.
+    state_root = tmp_path / "state"
+    home = tmp_path / "home"
+    home.mkdir()
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    usage_dir = _write_schema_only(
+        state_root, [("schema_version", "4")])
+    _write_openai(usage_dir, read_at, resets)
+
+    def always_fail(path):
+        raise OSError("injected barrier EIO on unknown store")
+
+    rc, captured, _record = _in_process_sync_flaky_reader(
+        state_root, monkeypatch, capsys, {2}, fail_fsync=always_fail)
+    assert rc == 1, (captured.out, captured.err)
+    assert "Traceback" not in captured.err, captured.err
+    assert _zero_generations(state_root)
+
+    trace: list = []
+    rc, captured, _record = _in_process_sync_flaky_reader(
+        state_root, monkeypatch, capsys, {2}, record=trace)
+    assert rc == 0, (captured.out, captured.err)
+    assert _latest_seq(state_root) == 1
+    # UNKNOWN ran the full chain — before the generation INSERT.
+    assert trace.index(str(usage_dir)) < trace.index(
+        "INSERT generation"), trace
+    assert trace.index(str(state_root)) < trace.index(
+        "INSERT generation"), trace
+
+
+
+# ── pin: v10 — supported restore is dropped ───────────────────────────────
+
+def test_retired_restore_flags_error_with_no_state_change(tmp_path: Path):
+    # Passing either retired flag is an argparse-level error
+    # (unknown argument, rc 2) with ZERO effects — the state tree is
+    # byte-identical before and after.
+    state_root, home, _usage = _seeded_state(tmp_path)
+    before = _tree_snapshot(state_root)
+    for flag in ("--restore-mark", "--restore-rotate"):
+        proc = _cli("generation", flag, state_root=state_root, home=home)
+        assert proc.returncode == 2, (flag, proc.stdout, proc.stderr)
+        assert "unrecognized arguments" in proc.stderr, (flag, proc.stderr)
+        assert _tree_snapshot(state_root) == before, flag
+
+
+def test_mixed_era_row_refuses_everywhere(tmp_path: Path):
+    # ONE immutable stream per root: a row whose generation_id binds
+    # a foreign stream (digests re-signed around it) refuses rc 2 on
+    # every surface — damaged history is NEVER converted to seq 1.
+    state_root, home, _usage = _seeded_state(tmp_path)
+    nxt = _sync(state_root, home, tmp_path / "nosessions")
+    assert nxt.returncode == 0, nxt.stderr
+    assert _latest_seq(state_root) == 2
+    foreign = "0" * 32 + ":2"
+
+    def to_foreign(bundle):
+        bundle["generation_id"] = foreign
+        return bundle
+
+    _db_resign(state_root, 2, to_foreign)
+    _db_exec(state_root,
+             "UPDATE generations SET generation_id=? WHERE seq=2",
+             (foreign,))
+    _assert_refuses_everywhere(state_root, home,
+                               sync_message="does not match")
+
+
+def test_established_rotation_key_refuses_everywhere(tmp_path: Path):
+    # A meta carrying a rotation key refuses rc 2 everywhere — even on
+    # an otherwise valid established store: rotation metadata is
+    # inconsistent/unsupported, never silently honoured.
+    state_root, home, _usage = _seeded_state(tmp_path)
+    stream = _stream_id(state_root)
+    _db_exec(state_root,
+             "INSERT INTO meta(key, value) VALUES "
+             "('current_stream_id', ?)", (stream,))
+    _assert_refuses_everywhere(state_root, home,
+                               sync_message="unknown keys")
+
+
+def test_extra_stream_column_refuses_as_unsupported_shape(tmp_path: Path):
+    # The retired per-row stream column is gone from the DDL: a stored
+    # DB carrying it refuses as an unsupported schema shape — even
+    # with uniform values on every row.
+    state_root, home, _usage = _seeded_state(tmp_path)
+    stream = _stream_id(state_root)
+    with _db_connect(state_root) as conn:
+        conn.execute("ALTER TABLE generations ADD COLUMN stream_id TEXT")
+        conn.execute("UPDATE generations SET stream_id=?", (stream,))
+        conn.commit()
+    _assert_refuses_everywhere(state_root, home,
+                               sync_message="unsupported shape")
+
+
+def test_restore_leftover_marker_refuses_until_manually_removed(
+        tmp_path: Path):
+    # A generations.restore-pending file left from the removed
+    # restore procedure refuses sync/view/list/--seq rc 2 NAMING it as
+    # a leftover (never "restore pending", never implicitly deleted):
+    # after the operator removes it manually, the SAME store admits
+    # normally.
+    state_root, home, _usage = _seeded_state(tmp_path)
+    marker = state_root / "usage" / gen.RESTORE_MARKER
+    marker.write_text("leftover from the removed restore procedure\n",
+                      encoding="utf-8")
+    view = _generation(state_root, home)
+    assert view.returncode == 2, view.stdout
+    assert "leftover" in view.stderr, view.stderr
+    assert gen.RESTORE_MARKER in view.stderr, view.stderr
+    listing = _generation(state_root, home, "--list")
+    assert listing.returncode == 2, listing.stdout
+    assert "leftover" in listing.stderr, listing.stderr
+    by_seq = _generation(state_root, home, "--seq", "1")
+    assert by_seq.returncode == 2, by_seq.stdout
+    assert "leftover" in by_seq.stderr, by_seq.stderr
+    blocked = _sync(state_root, home, tmp_path / "nosessions",
+                    as_json=True)
+    assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
+    assert not GEN_LINE.search(blocked.stdout), blocked.stdout
+    null_doc = json.loads(blocked.stdout.strip().splitlines()[-1])
+    assert null_doc == {"generation_id": None,
+                        "reason": "generation state corrupt"}, blocked.stdout
+    assert "leftover" in blocked.stderr, blocked.stderr
+    assert marker.is_file(), "the code never deletes the leftover"
+
+    marker.unlink()
+    assert _generation(state_root, home).returncode == 0
+    assert _generation(state_root, home, "--list").returncode == 0
+    proc = _sync(state_root, home, tmp_path / "nosessions")
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    assert GEN_LINE.search(proc.stdout), proc.stdout
+
+
+def test_fresh_root_recovery_mints_new_stream(tmp_path: Path):
+    # The v10 recovery story: the old root stays untouched and
+    # readable via its own root, while a sync on a DISTINCT genuinely
+    # fresh root mints a new stream at seq 1 — the two roots coexist.
+    old_root, old_home = tmp_path / "old" / "state", tmp_path / "old" / "home"
+    old_home.mkdir(parents=True)
+    old_usage = old_root / "usage"
+    read_at = _iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+    resets = _iso(datetime.now(timezone.utc) + timedelta(days=30))
+    _write_openai(old_usage, read_at, resets)
+    first = _sync(old_root, old_home, tmp_path / "nosessions")
+    assert first.returncode == 0, (first.stdout, first.stderr)
+    old_id = GEN_LINE.search(first.stdout).group(1)
+
+    new_root, new_home = tmp_path / "new" / "state", tmp_path / "new" / "home"
+    new_home.mkdir(parents=True)
+    new_usage = new_root / "usage"
+    _write_openai(new_usage, read_at, resets)
+    fresh = _sync(new_root, new_home, tmp_path / "nosessions")
+    assert fresh.returncode == 0, (fresh.stdout, fresh.stderr)
+    match = GEN_LINE.search(fresh.stdout)
+    assert match and int(match.group(2)) == 1, fresh.stdout
+    new_id = match.group(1)
+    assert new_id.partition(":")[0] != old_id.partition(":")[0]
+
+    # The old root's DB stays readable via its own root.
+    view = _generation(old_root, old_home, "--seq", "1")
+    assert view.returncode == 0, view.stderr
+    assert old_id in view.stdout, (old_id, view.stdout)
+    listing = _generation(new_root, new_home, "--list")
+    assert listing.returncode == 0, listing.stderr
+    assert [row["generation_id"]
+            for row in json.loads(listing.stdout)["generations"]] == [new_id]

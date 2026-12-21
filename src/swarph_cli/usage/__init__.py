@@ -136,9 +136,16 @@ def _validate_stale_after_hours(stale, label: str) -> None:
     # NaN and ±inf pass the isinstance check (they are floats) but
     # `age_h > nan` is never true, so a days-old reading stayed status ok.
     # Non-positive thresholds are not a duration.
-    # Card #2126 A6: a huge int (10**400) overflows float() — it is
-    # accepted here (never a traceback) and derivation degrades it to
-    # always-STALE (row non-ok).
+    # Card #2126 v9 B1: positivity is checked BEFORE any float()
+    # conversion (int comparison is exact at any magnitude), so
+    # -(10**400) refuses exactly like -1 does. NaN compares False to
+    # `<= 0`, so it still reaches the finite check and refuses there.
+    # Card #2126 A6: a huge positive int (10**400) overflows float() —
+    # it is accepted here (never a traceback) and derivation degrades
+    # it to always-STALE (row non-ok).
+    if stale <= 0:
+        raise ValueError(
+            f"{label}: stale_after_hours must be positive")
     try:
         finite = math.isfinite(float(stale))
     except (OverflowError, ValueError, ArithmeticError):
@@ -147,9 +154,6 @@ def _validate_stale_after_hours(stale, label: str) -> None:
         raise ValueError(
             f"{label}: stale_after_hours must be finite "
             f"(not NaN or infinite)")
-    if stale <= 0:
-        raise ValueError(
-            f"{label}: stale_after_hours must be positive")
 
 
 def _dup_hook(pairs):

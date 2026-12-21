@@ -154,11 +154,19 @@ def _build_parser() -> argparse.ArgumentParser:
                              "'generation' reads the committed generation "
                              "back (strictly read-only; --seq N or --id GENID "
                              "reads one bundle, --list lists commits, --json "
-                             "emits rows; --restore-mark/--restore-rotate run "
-                             "the SUPPORTED restore procedure — an "
-                             "out-of-band raw replacement of "
-                             "generations.db is UNSUPPORTED and can re-serve "
-                             "old stream:seq tuples); "
+                             "emits rows; one immutable stream per root — "
+                             "whole-store replacement or rewind is "
+                             "UNSUPPORTED. Recovery procedure: (1) stop "
+                             "producers AND consumers first; (2) KEEP the "
+                             "old root untouched for diagnosis; (3) choose "
+                             "a DISTINCT, genuinely FRESH state root (not "
+                             "a copied DB or WAL, not an in-place deletion "
+                             "of the old DB); (4) the first sync there "
+                             "mints a fresh stream at seq 1; (5) consumers "
+                             "rebind explicitly to the new root/stream "
+                             "before resuming; an out-of-band raw "
+                             "replacement of generations.db is UNSUPPORTED "
+                             "and can re-serve old stream:seq tuples); "
                              "'timeline' reads board-obligation history "
                              "(--card N, or --peer P --day YYYY-MM-DD); "
                              "'read-grok' ingests a local credential-free billing export; "
@@ -213,29 +221,6 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--list", action="store_true",
                         help="generation: list committed generations "
                              "(JSON; takes no --seq/--id).")
-    parser.add_argument("--restore-mark", action="store_true",
-                        help="generation: mark a supported restore "
-                             "(refuses sync/view/list until --restore-rotate "
-                             "admits the installed backup). Supported "
-                             "procedure: (1) stop producers AND consumers "
-                             "first; (2) --restore-mark on the SAME "
-                             "--state-root; (3) install a CONSISTENT "
-                             "backup generations.db out of band (a DB "
-                             "taken with WAL handled: a checkpointed "
-                             "copy, or the db+-wal+-shm set together, "
-                             "never a torn set); (4) --restore-rotate on "
-                             "the same root; (5) consumers reconcile + "
-                             "rebind to the new current stream before "
-                             "resuming. Raw out-of-band replacement is "
-                             "unsupported, no rollback detection promised.")
-    parser.add_argument("--restore-rotate", action="store_true",
-                        help="generation: admit the installed backup "
-                             "generations.db under a fresh stream "
-                             "(requires --restore-mark; same 5-step "
-                             "procedure, step 4: verifies the install, "
-                             "refuses future-dated evidence, mints a "
-                             "fresh current stream id, keeps restored "
-                             "rows under their original ids).")
     parser.add_argument("--team-id", help="read-xai: xAI API team UUID.")
     parser.add_argument("--export-file", help="read-grok: local billing export (default: <state-root>/usage-export/grok-billing.json).")
     parser.add_argument("--key-file", type=Path,
@@ -530,7 +515,8 @@ def _run_sync(args) -> int:
     The whole non-dry-run sync runs under the ``.sync.lock`` flock so
     refresh+push+commit serialize. A dry-run takes NO lock: it must
     perform zero writes of any kind, and creating a lock file would be
-    one. A corrupt store (or a pending restore) refuses fast (rc 2)
+    one. A corrupt store (or a restore leftover marker) refuses
+    fast (rc 2)
     before any refresh or push work. Producer failures are classified:
     NO_EVIDENCE (no rate_limits event, no mappable opencode usage,
     Muse genuinely unconfigured) still commits with explicit-absence
@@ -780,61 +766,6 @@ def _roster_push_status(args, usage_dir, *, dry_run, pool_map=None,
     return _PushStatus.PUSH_OK
 
 
-def _run_generation_restore(args, usage_dir) -> int:
-    """The SUPPORTED restore procedure (policy 6): mark, then rotate.
-
-    (1) stop producers AND consumers first; (2) ``--restore-mark`` on
-    the SAME ``--state-root`` creates the marker (rc 0; sync/view/list
-    refuse rc 2 "restore pending" until the rotate); (3) install a
-    CONSISTENT backup generations.db out of band (WAL handled:
-    checkpointed copy or db+-wal+-shm together, never a torn set);
-    (4) ``--restore-rotate`` on the same root fully verifies the
-    install (future-dated evidence refuses rc 2, marker stays) and
-    admits it under a FRESH ``current_stream_id`` (rc 0; a corrupt
-    install refuses rc 2 and the marker STAYS; an already-applied
-    rotation verifies and only clears the marker); (5) consumers
-    reconcile + rebind to the new current stream before resuming.
-    Both steps run under the sync flock. Restored rows keep their
-    ORIGINAL ids; the next sync commits max+1 under the new stream.
-    """
-    try:
-        with _generation.locked(usage_dir):
-            if args.restore_mark:
-                marker = _generation.mark_restore_pending(usage_dir)
-            else:
-                result = _generation.rotate_restored(usage_dir)
-    except _generation.CorruptStateError as exc:
-        print(f"swarph usage generation: {exc}", file=sys.stderr)
-        return 2
-    except _generation.CommitFailedError as exc:
-        print(f"swarph usage generation: {exc}", file=sys.stderr)
-        return 1
-    except _generation.GenerationError as exc:
-        # Includes the double-mark and rotate-without-marker refusals.
-        print(f"swarph usage generation: {exc}", file=sys.stderr)
-        return 2
-    if args.restore_mark:
-        print(f"swarph usage generation: restore marked ({marker}); "
-              f"sync, view and list now refuse until the rotate.")
-        print("swarph usage generation: next: stop everything, install "
-              "the consistent backup generations.db out of band, then run: "
-              "swarph usage generation --restore-rotate")
-        return 0
-    if result.get("already_rotated"):
-        print(f"swarph usage generation: restore rotated: "
-              f"already rotated (stream {result['stream_id']} -> "
-              f"{result['current_stream_id']}, "
-              f"latest seq {result['latest_seq']} "
-              f"unchanged)")
-        return 0
-    print(f"swarph usage generation: restore rotated: "
-          f"stream {result['stream_id']} -> "
-          f"{result['current_stream_id']}, "
-          f"latest seq {result['latest_seq']} "
-          f"(restored rows keep their original ids)")
-    return 0
-
-
 def _run_generation(args) -> int:
     """Card #2126: strictly read-only view of the committed generation.
 
@@ -843,24 +774,20 @@ def _run_generation(args) -> int:
     state), runs FULL history verification, and derives rows as a pure
     function of the selected generation. Any validation failure
     returns rc 2 with NOTHING partially emitted (whole-read --list).
+    One immutable stream per root (card #2126 v10): whole-store
+    replacement or rewind is UNSUPPORTED. Recovery procedure: (1)
+    stop producers AND consumers first; (2) KEEP the old root
+    untouched for diagnosis; (3) choose a DISTINCT, genuinely FRESH
+    state root (not a copied DB or WAL, not an in-place deletion of
+    the old DB); (4) the first sync there mints a fresh stream at seq
+    1; (5) consumers rebind explicitly to the new root/stream before
+    resuming (the #2124 note).
     """
     usage_dir = _usage_dir(args.state_root)
-    if ((args.restore_mark or args.restore_rotate)
-            and (args.list or args.seq is not None
-                 or args.generation_id is not None)):
-        print("swarph usage generation: --restore-mark/--restore-rotate "
-              "take no --list/--seq/--id", file=sys.stderr)
-        return 2
-    if args.restore_mark and args.restore_rotate:
-        print("swarph usage generation: --restore-mark and "
-              "--restore-rotate are mutually exclusive", file=sys.stderr)
-        return 2
     if not _generation.generations_supported():
         print("swarph usage generation: no committed generation "
               "(unsupported platform)", file=sys.stderr)
         return 2
-    if args.restore_mark or args.restore_rotate:
-        return _run_generation_restore(args, usage_dir)
     if args.list and (args.seq is not None or args.generation_id is not None):
         print("swarph usage generation: --list takes no --seq/--id",
               file=sys.stderr)
@@ -881,13 +808,11 @@ def _run_generation(args) -> int:
         # controlled rc 2, never an Infinity/NaN token or a traceback.
         print(f"swarph usage generation: {exc}", file=sys.stderr)
         return 2
-    # Card #2126 A3: the view header names BOTH the origin stream
-    # (first era — "stream_id" stays the origin for compat) and the
-    # active stream new generations will carry.
+    # Card #2126 v10: one immutable stream per root — the header
+    # names the single stream_id (origin/active distinction is gone).
     info = {"generation_id": bundle["generation_id"],
             "seq": bundle["seq"],
-            "stream_id": bundle["origin_stream_id"],
-            "current_stream_id": bundle["current_stream_id"],
+            "stream_id": bundle["stream_id"],
             "started_at": bundle["started_at"],
             "completed_at": bundle["completed_at"],
             "digest": bundle["content_digest"],
@@ -908,8 +833,7 @@ def _run_generation(args) -> int:
         print(f"swarph usage generation {bundle['generation_id']} "
               f"seq {bundle['seq']} completed_at {bundle['completed_at']} "
               f"digest {bundle['content_digest']} "
-              f"origin {bundle['origin_stream_id']} "
-              f"current {bundle['current_stream_id']}")
+              f"stream {bundle['stream_id']}")
         print(render_table(rows), end="")
     return 0
 
