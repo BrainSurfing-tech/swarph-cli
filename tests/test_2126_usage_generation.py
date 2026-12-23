@@ -39,6 +39,35 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from swarph_cli.usage import generation as gen  # noqa: E402
 
+# These tests do not commit a generation, so they still run where the
+# directory-fsync primitive is missing (Windows). Everything else in this
+# file is the generation commit, which that system does not provide.
+_RUNS_WITHOUT_GENERATIONS = {
+    "test_dry_run_writes_no_generation_files",
+    "test_sync_loads_pool_map_once",
+    "test_record_shapes_reject_unknown_and_mixed_fields",
+    "test_unsupported_platform_legacy_sync_and_view_refuse",
+    "test_collect_rows_in_memory_performs_no_usage_file_io",
+    "test_generation_help_documents_unsupported_recovery",
+    "test_reserved_and_hidden_pool_names_refused",
+    "test_canonical_rejects_non_json_cleanly",
+    "test_negative_huge_stale_after_hours_refuses_cleanly",
+    "test_retired_restore_flags_error_with_no_state_change",
+}
+
+
+@pytest.fixture(autouse=True)
+def _skip_where_generations_are_not_provided(request):
+    if gen.generations_supported():
+        return
+    base = getattr(request.node, "originalname", None) or request.node.name.split("[", 1)[0]
+    if base in _RUNS_WITHOUT_GENERATIONS:
+        return
+    pytest.skip(
+        "usage generation commit needs POSIX directory fsync; "
+        "on this system swarph usage sync keeps the pre-generation refresh and push and commits nothing"
+    )
+
 SRC = str(Path(__file__).resolve().parents[1] / "src")
 GEN_LINE = re.compile(
     r"swarph usage sync: generation (\S+) seq (\d+) "
