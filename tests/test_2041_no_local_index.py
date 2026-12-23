@@ -44,16 +44,30 @@ def _sources(tmp_path):
 def test_missing_home_index_names_the_cause(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))  # expanduser on Windows (#2047)
-    path = str(tmp_path / ".swarph" / "codegraph" / "index.db")
     ex = de.build_extract(tokens=["chat_sync"], **_sources(tmp_path))
     status = ex["index"]["status"]
     text = de.render(ex)
     for blob in (status, text):
         assert _CAUSE in blob
-        assert _slashes(path) in _slashes(blob)
         assert _RELAY in blob
         assert _SQLITE not in blob
     assert "## codegraph half" not in text
+
+
+def test_no_source_status_names_a_local_path(tmp_path, monkeypatch):
+    """The extract is posted on cards; a home path carries an account name."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    docs = tmp_path / "fed-docs.db"
+    docs.write_bytes(b"")
+    ex = de.build_extract(tokens=["chat_sync"], **{**_sources(tmp_path), "fed_docs_db": str(docs)})
+    assert ex["fed_docs"].startswith("present")
+    texts = [ex["index"]["status"], ex["fed_docs"], de.render(ex),
+             de.read_structurizr(str(tmp_path / "no-ws"), [])["status"],
+             de.read_fed_report(str(tmp_path / "no-report"))["status"]]
+    for text in texts:
+        assert _slashes(tmp_path) not in _slashes(text)
+        assert tmp_path.name not in text
 
 
 def test_home_index_present_still_renders_the_codegraph_half(tmp_path, monkeypatch):

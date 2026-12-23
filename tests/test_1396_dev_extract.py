@@ -618,7 +618,7 @@ def test_fed_docs_present_but_empty_says_present_not_absent(idx, fed, tmp_path):
                           fed_docs_db=str(present),
                           merged_lookup=lambda p: None)
     text = de.render(ex)
-    assert f"present ({present})" in text
+    assert "present — citation lookup" in text
     assert "not linked yet" in text
     assert "not present on this box" not in text
     assert "absent on this box" not in text
@@ -925,7 +925,7 @@ def test_unavailable_index_keeps_true_fed_docs_state(tmp_path, fed):
                            fed_report=str(rep), structurizr_ws=str(wsp),
                            fed_docs_db=str(present),
                            merged_lookup=lambda p: None)
-    assert f"present ({present})" in de.render(ex2)
+    assert "present — citation lookup" in de.render(ex2)
 
 
 def _col_drop_db(tmp_path, name, repos_ddl, symbols_ddl,
