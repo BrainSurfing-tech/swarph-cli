@@ -183,6 +183,12 @@ _STANDALONE_CANDIDATE_RE = re.compile(
     r"(?<![A-Za-z0-9/+\-_/.])([A-Za-z0-9/+\-_]{24,}=*)(?![A-Za-z0-9/+\-_/.])"
 )
 
+# A 43-character url-safe value with up to 20 characters glued to it. Longer runs and
+# "+", "/" or "=" are base64 data, "SHA256:" is an SSH fingerprint, "_Z" a C++ symbol.
+_URLSAFE_RUN_RE = re.compile(r"(?<!SHA256:)(?!_Z)[A-Za-z0-9_-]{43,63}")
+# The pieces of a run: a hex id, a word, capitals or a number, with the separators before it.
+_RUN_PIECE_RE = re.compile(r"([-_]*)(?:[0-9a-fA-F]{7,}|[A-Z]?[a-z]+|[A-Z]+|[0-9]+)")
+
 # A new start follows a word character. Check the left context after the
 # literal prefix so the regex can skip to a possible prefix first.
 _GLUED_PROVIDER_RE = re.compile(
@@ -403,6 +409,27 @@ def _replace_scheme_credentials(text: str) -> str:
     return "".join(out_parts)
 
 
+def _holds_urlsafe_token(text: str, start: int, end: int) -> bool:
+    """True if text[start:end] holds a bare 43-character secrets.token_urlsafe(32) value.
+
+    :func:`_is_standalone_secret` refuses about 21% of these values: 14% have more
+    than two ``-``/``_`` and 8% fewer than four digits (its entropy limit refuses
+    almost none). Names need those two limits, so this counts pieces instead: a name
+    is made of whole words, while a random value changes between lower case, capitals
+    and digits about every two characters.
+
+    About 0.4% of the values have fewer than 14 pieces and stay. Asking for 13 would
+    leave 0.15%, but ordinary names reach 13, for example
+    ``TestIPv6WriteMsgUDPAddrPortTargetAddrIPVersion``.
+    """
+    run = text[start:end]
+    if not _URLSAFE_RUN_RE.fullmatch(text, start, end) or run in (run.lower(), run.upper()):
+        return False
+    # A piece after a separator is ordinary in a slug, so only the others count.
+    starts = [p.start() for p in _RUN_PIECE_RE.finditer(run) if not p.group(1)]
+    return any(last - first < 43 for first, last in zip(starts, starts[13:]))
+
+
 def _replace_standalone_tokens(text: str) -> str:
     parts = []
     copied_until = 0
@@ -419,7 +446,9 @@ def _replace_standalone_tokens(text: str) -> str:
                 next_marker = -1
             else:
                 next_marker = text.find(marker, marker_end + 1)
-        if start > marker_end and _is_standalone_secret(m.group(1)):
+        if start > marker_end and (
+            _is_standalone_secret(m.group(1)) or _holds_urlsafe_token(text, start, end)
+        ):
             parts.extend((text[copied_until:start], "[REDACTED:HIGH_ENTROPY]"))
             copied_until = end
     if not parts:
@@ -526,6 +555,13 @@ def redact_text(
     opt_out_reason: str = "",
 ) -> str | None:
     """Redact secret shapes from text, replacing them with typed markers.
+
+    Known limits for a random value that has no provider prefix, "Bearer" or key name
+    before it: about 0.4% of secrets.token_urlsafe(32) values stay, because they look
+    like ordinary names (see :func:`_holds_urlsafe_token`). About 21% stay after a "/",
+    and every one stays when a "." touches its run, as at the end of a sentence or in
+    the path of a URL with a dotted host name. A run that is not 43 to 63 characters
+    long gets only the older check, which keeps more than 20% of random values.
 
     Returns the redacted string, or None if text is None.
     If opt_out is True or SWARPH_REDACT_OPTOUT is set, records an audit event and returns text unchanged.
