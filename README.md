@@ -309,6 +309,8 @@ swarph timeline since <date>                 # entries on/after a date
 
 Dates are `YYYY-MM-DD` (or a full ISO timestamp). Source is `~/swarph-timeline/TIMELINE.md` (override with `SWARPH_TIMELINE`). Add `--json` for the OKF node/edge payload (each entry is a dated node with `[[link]]` edges into knowledge). Also exposed to any MCP host as `swarph_timeline_navigate`.
 
+An empty answer says which kind it is, on stderr. Exit 0: the range was read and has no entries (the number of entries read is printed). Exit 1: the range could not be seen, because the file is missing, has no entries, or its newest entry is older than the range (`--json` prints `[]`). A timeline repo without an `origin` remote and entry lines that cannot be read are warnings on stderr and do not change the exit code.
+
 ### `swarph brain serve`
 
 `brain-ask` *searches* a running brain; **`brain serve`** *runs* one. gbrain (the sovereign $0 semantic-memory server) is an external binary — this verb is a thin launcher that applies the swarph-blessed defaults and replaces itself with `gbrain serve`:
@@ -480,7 +482,7 @@ $ swarph highlight "shipped the gateway verb" "[[some-memory]]"
 $ swarph highlight "fixed the flaky test" --no-push          # local-only timeline
 ```
 
-Defaults the timeline to `~/.swarph/timeline` (auto-`git init` + a `merge=union` `.gitattributes` if absent, so concurrent appends from different cells auto-merge — never a lost highlight). Cell identity = `--cell` > `SWARPH_CELL` > git user > hostname. It pushes only when an `origin` remote exists (a shared mesh timeline); otherwise it commits locally. `--when ISO8601` backfills a past highlight.
+Defaults the timeline to `~/swarph-timeline` (auto-`git init` + a `merge=union` `.gitattributes` if absent, so concurrent appends from different cells auto-merge — never a lost highlight). Cell identity = `--cell` > `SWARPH_CELL` > git user > hostname. It pushes only when an `origin` remote exists (a shared mesh timeline); otherwise it commits locally and says that the commit stays on this machine. `--when ISO8601` backfills a past highlight.
 
 ### `swarph spawn` (Phase 7 — v0.6.0)
 

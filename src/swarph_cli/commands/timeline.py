@@ -12,6 +12,10 @@ Filters by each entry's EMBEDDED ISO timestamp (the line format: ``- <ISO-ts> ·
 never the git commit date — the entry's own date is canonical. Read-only;
 stdlib-only; fail-safe (a missing/unreadable file → stderr note + non-zero, never
 a traceback).
+
+"No entries" and "cannot see" are different answers (card #135). Exit 0: the range was
+read, with or without entries in it. Exit 1: it could not be read — no file, or every
+entry in the file is older than the range. Everything but the entries goes to stderr.
 """
 from __future__ import annotations
 
@@ -21,6 +25,7 @@ import json
 import re
 import sys
 from collections import namedtuple
+from pathlib import Path
 
 from swarph_cli.commands.okf_links import parse_okf_links
 from swarph_cli.timeline_paths import timeline_file
@@ -87,22 +92,27 @@ def _parse_entry_ts(s: str) -> dt.datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
 
 
-def load_entries(path: str) -> list:
-    """Parse TIMELINE.md into Entry tuples. Raises OSError if unreadable (caller
-    is fail-safe). Malformed lines (no match / bad ts) are skipped, not fatal."""
-    entries = []
+def _read_entries(path: str) -> tuple[list, int]:
+    """Parse TIMELINE.md into (Entry tuples, number of unreadable entry lines).
+    Raises OSError if unreadable (caller is fail-safe). Malformed lines (no match /
+    bad ts) are counted, not fatal. Same count as ``parse_skipped`` in the gateway's
+    GET /highlights: only a ``- `` line is a lost entry, headings and prose are not."""
+    entries, skipped = [], 0
     with open(path, encoding="utf-8") as f:
         for line in f:
             m = _LINE.match(line.rstrip("\n"))
-            if not m:
-                continue
-            ts = _parse_entry_ts(m.group("ts"))
+            ts = _parse_entry_ts(m.group("ts")) if m else None
             if ts is None:
+                skipped += line.startswith("- ")
                 continue
             rest = m.group("rest")
             entries.append(Entry(ts=ts, cell=m.group("cell").strip(),
                                  text=rest, links=parse_okf_links(rest)))
-    return entries
+    return entries, skipped
+
+
+def load_entries(path: str) -> list:
+    return _read_entries(path)[0]
 
 
 def _parse_arg_date(s: str) -> dt.datetime:
@@ -131,6 +141,34 @@ def _fmt_human(e: Entry) -> str:
     return f"{ts} · {e.cell} · {e.text}"
 
 
+def _note(msg: str) -> None:
+    print(f"swarph timeline: {msg}", file=sys.stderr)
+
+
+def _blind(args, why: str) -> int:
+    """``[]`` keeps ``--json`` stdout valid; the exit code tells it from an empty range."""
+    if args.json:
+        print("[]")
+    _note(why)
+    return 1
+
+
+def _warn_without_origin(path: str) -> None:
+    """A repo without ``origin`` never receives what other machines log. git's own reason is
+    shown, because it also fails here on a plain folder or on another user's repo."""
+    from swarph_cli.commands.highlight import _git
+    repo = Path(path).resolve().parent
+    try:
+        r = _git(repo, "remote", "get-url", "origin")
+        if r.returncode == 0:
+            return
+        why = r.stderr.strip().partition("\n")[0]
+    except OSError as e:  # no git on this machine
+        why = str(e)
+    _note(f"warning: no origin remote seen in {repo} ({why}); "
+          "entries from other machines may be missing")
+
+
 def run_timeline(argv: list) -> int:
     p = argparse.ArgumentParser(
         prog="swarph timeline",
@@ -139,7 +177,10 @@ def run_timeline(argv: list) -> int:
                     "(range/around/since). $0, no model, no network.\n"
                     "Default file: ~/swarph-timeline/TIMELINE.md "
                     "(SWARPH_TIMELINE / SWARPH_TIMELINE_DIR; same default "
-                    "swarph highlight writes; #716).")
+                    "swarph highlight writes; #716).\n"
+                    "Exit 0: the range was read, even if it has no entries. Exit 1: it "
+                    "could not be read\n(no file, or every entry is older than the range); "
+                    "the reason is on stderr.")
     sub = p.add_subparsers(dest="subcommand")
     pr = sub.add_parser("range", help="entries between two dates (inclusive)")
     pr.add_argument("start"); pr.add_argument("end")
@@ -153,17 +194,27 @@ def run_timeline(argv: list) -> int:
     if not args.subcommand:
         p.print_help(); return 0
 
+    path = _timeline_path()
     try:
-        entries = load_entries(_timeline_path())
+        entries, skipped = _read_entries(path)
     except OSError as e:
-        print(f"swarph timeline: cannot read {_timeline_path()} ({e})", file=sys.stderr)
-        return 1
+        return _blind(args, f"cannot read {path} ({e})")
 
     try:
         lo, hi = _bounds(args)
     except ValueError as e:
-        print(f"swarph timeline: {e}", file=sys.stderr)
-        return 1
+        return _blind(args, str(e))
+
+    _warn_without_origin(path)
+    if skipped:
+        _note(f"warning: {skipped} unreadable entry line(s) skipped in {path}")
+    if not entries:
+        return _blind(args, f"no entries in {path}")
+    newest = max(e.ts for e in entries)
+    if newest < lo:
+        newest = newest.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+        return _blind(args, f"cannot see this range: the newest entry is {newest} in {path}")
+
     hits = [e for e in entries if (lo is None or e.ts >= lo) and (hi is None or e.ts <= hi)]
 
     if getattr(args, "json", False):
@@ -171,6 +222,8 @@ def run_timeline(argv: list) -> int:
     else:
         for e in hits:
             print(_fmt_human(e))
+    if not hits:
+        _note(f"no entries in this range ({len(entries)} entries read from {path})")
     return 0
 
 

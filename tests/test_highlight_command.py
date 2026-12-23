@@ -421,6 +421,23 @@ def test_local_flag_forces_git_even_with_gateway(tmp_path, monkeypatch):
     assert "local please" in body and "**c**" in body             # git path ran
 
 
+@pytest.mark.parametrize("flags", [["--local"], []])
+def test_135_commit_without_origin_says_it_stays_here(flags, tmp_path, monkeypatch, capsys):
+    """No gateway fallback involved: --local, or no gateway configured at all."""
+    d = tmp_path / "tl"
+    monkeypatch.setenv("SWARPH_TIMELINE_DIR", str(d))
+    monkeypatch.setenv("SWARPH_CELL", "c")
+    assert hl.run_highlight(["marooned", *flags]) == 0
+    got = capsys.readouterr()
+    assert "no origin remote" in got.err and "stays on this machine" in got.err
+    assert str(d) in got.err
+    assert got.out.startswith("logged -> TIMELINE.md @ ") and len(got.out.splitlines()) == 1
+
+    subprocess.run(["git", "-C", str(d), "remote", "add", "origin", "x"], check=True)
+    assert hl.run_highlight(["with origin", *flags, "--no-push"]) == 0
+    assert "stays on this machine" not in capsys.readouterr().err
+
+
 # --- #657 cell identity house order -----------------------------------------
 
 def test_resolve_cell_swarph_self_outranks_cell_and_hostname(tmp_path, monkeypatch):
