@@ -258,6 +258,10 @@ def test_135_unreadable_entries_are_counted(tmp_path, monkeypatch, capsys):
     ("TIMELINE.md", QUIET, 0, 0),
     ("TIMELINE.md", ["since", "2026-07-16"], 1, 0),
     ("TIMELINE.md", ["since", "nonsense"], 1, 0),
+    ("TIMELINE.md", ["around", "2026-07-14", "--window", "900000d"], 1, 0),
+    ("TIMELINE.md", ["around", "2026-07-14", "--window", "9999999999d"], 1, 0),
+    ("TIMELINE.md", ["around", "0001-01-02"], 1, 0),
+    ("TIMELINE.md", ["around", "9999-12-30"], 1, 0),
     ("nope.md", ["since", "2026-07-14"], 1, 0),
 ])
 def test_135_json_stdout_is_json_in_every_case(name, argv, rc, count, tmp_path,
@@ -271,3 +275,24 @@ def test_135_json_stdout_is_json_in_every_case(name, argv, rc, count, tmp_path,
     assert err.startswith("swarph timeline: ")
     if name == "nope.md":
         assert path in err
+
+
+def test_135_bytes_that_are_not_utf8_cost_at_most_their_own_line(tmp_path, monkeypatch, capsys):
+    """An entry with one bad byte is still shown; a last line cut inside a character is counted."""
+    p = tmp_path / "TIMELINE.md"
+    p.write_bytes((SAMPLE + "- 2026-07-16 · **c** · caf").encode() + b"\xe9\n- 2026-07-17 \xc2")
+    monkeypatch.setenv("SWARPH_TIMELINE", str(p))
+    rc, out, err = _run(["since", "2026-07-15", "--json"], capsys)
+    assert rc == 0
+    assert [e["text"] for e in json.loads(out)] == [
+        "reaper operational · → [[feedback_y]]", "caf\ufffd"]
+    assert f"1 unreadable entry line(s) skipped in {p}" in err
+
+
+def test_135_newest_entry_without_a_utc_equivalent_is_still_named(tmp_path, monkeypatch, capsys):
+    p = tmp_path / "TIMELINE.md"
+    p.write_text("- 0001-01-01T00:00+05:00 · **c** · typo\n", encoding="utf-8")
+    monkeypatch.setenv("SWARPH_TIMELINE", str(p))
+    rc, out, err = _run(["since", "2026-07-14", "--json"], capsys)
+    assert rc == 1 and json.loads(out) == []
+    assert f"the newest entry is 0001-01-01T00:00+05:00 in {p}" in err

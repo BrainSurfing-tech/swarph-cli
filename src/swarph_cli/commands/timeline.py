@@ -98,7 +98,8 @@ def _read_entries(path: str) -> tuple[list, int]:
     bad ts) are counted, not fatal. Same count as ``parse_skipped`` in the gateway's
     GET /highlights: only a ``- `` line is a lost entry, headings and prose are not."""
     entries, skipped = [], 0
-    with open(path, encoding="utf-8") as f:
+    # replace: a byte that is not UTF-8 costs at most its own line, not the whole file
+    with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
             m = _LINE.match(line.rstrip("\n"))
             ts = _parse_entry_ts(m.group("ts")) if m else None
@@ -204,6 +205,8 @@ def run_timeline(argv: list) -> int:
         lo, hi = _bounds(args)
     except ValueError as e:
         return _blind(args, str(e))
+    except OverflowError as e:
+        return _blind(args, f"date or --window out of range ({e})")
 
     _warn_without_origin(path)
     if skipped:
@@ -212,7 +215,8 @@ def run_timeline(argv: list) -> int:
         return _blind(args, f"no entries in {path}")
     newest = max(e.ts for e in entries)
     if newest < lo:
-        newest = newest.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+        # not astimezone: that overflows on a year-1 typo with an offset
+        newest = newest.isoformat(timespec="minutes").replace("+00:00", "Z")
         return _blind(args, f"cannot see this range: the newest entry is {newest} in {path}")
 
     hits = [e for e in entries if (lo is None or e.ts >= lo) and (hi is None or e.ts <= hi)]
