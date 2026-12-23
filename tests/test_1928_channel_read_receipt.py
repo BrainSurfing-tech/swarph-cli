@@ -185,7 +185,8 @@ class _Gateway(BaseHTTPRequestHandler):
     """The bulk route as mesh-gateway main serves it: marks ids whose read_at is
     NULL, returns them in `ids`, everything else in `skipped`."""
     posts: list = []
-    down = False
+    down = 0                                  # the error status every POST gets, or 0
+    commit = False                            # the ids are marked read before that error
     drop = False
     read: set = set()
 
@@ -202,7 +203,9 @@ class _Gateway(BaseHTTPRequestHandler):
             self.connection.shutdown(2)
             return
         if type(self).down or self.path != "/messages/read":
-            code = 503 if type(self).down else 404
+            code = type(self).down or 404
+            if type(self).commit:
+                type(self).read.update(ids)
             # Even the failure echoes the ids: only the status says it failed.
             body = json.dumps({"ids": ids, "detail": "down"}).encode()
         else:
@@ -223,7 +226,8 @@ class _Gateway(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def gateway():
-    _Gateway.posts, _Gateway.down, _Gateway.drop, _Gateway.read = [], False, False, set()
+    _Gateway.posts, _Gateway.down, _Gateway.commit = [], 0, False
+    _Gateway.drop, _Gateway.read = False, set()
     srv = HTTPServer(("127.0.0.1", 0), _Gateway)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
@@ -266,11 +270,12 @@ def test_serve_end_to_end_marks_only_pushed_informational_dms(tmp_path, monkeypa
 
 
 def test_serve_end_to_end_gateway_down_marks_nothing_and_does_not_retry(tmp_path, monkeypatch, gateway, capsys):
-    _Gateway.down = True
+    _Gateway.down = 503
     c = _serve(tmp_path, monkeypatch, gateway, [_row(711, "fyi"), _row(712, "status")], Host())
     assert [(p, ids) for p, ids, _ in _Gateway.posts] == [("/messages/read", [711, 712])]
-    assert "0 marked read, 2 not marked (left unread)" in capsys.readouterr().err
-    _Gateway.down = False
+    assert "0 marked read, 0 not marked (left unread), 2 without an answer (counted self-receipted)" \
+        in capsys.readouterr().err
+    _Gateway.down = 0
     ch.push(c, c.poll(now=1_000_010.0))
     assert len(_Gateway.posts) == 1, "a failed batch is never re-posted"
     assert _Gateway.read == set()
@@ -450,10 +455,22 @@ def test_make_receipt_transport_error_is_no_answer(monkeypatch):
     assert marked == set() and answered == set()
 
 
-def test_make_receipt_http_error_is_an_answer(monkeypatch, gateway):
-    _Gateway.down = True
-    monkeypatch.setenv("MESH_GATEWAY_URL", gateway)
-    from swarph_cli.commands import mesh as _mesh
-    monkeypatch.setattr(_mesh, "_resolve_token", lambda cell, tf, **k: "t")
-    marked, answered = ch.make_receipt(CELL)([5, 6])
-    assert marked == set() and answered == {5, 6}
+@pytest.mark.parametrize("code", [500, 502, 503, 504, 599])
+def test_serve_end_to_end_5xx_after_the_commit_never_confirms(tmp_path, monkeypatch, gateway, code):
+    """Drop's O5 (post 115093): a proxy can write a 5xx after the gateway committed."""
+    _Gateway.down, _Gateway.commit = code, True
+    c = _serve(tmp_path, monkeypatch, gateway, [_row(995, "fyi")], Host())
+    assert _Gateway.read == {995}, "the gateway committed the read"
+    cursor = json.loads(c.cursor_path.read_text())
+    assert 995 not in cursor.get("pending_read_ids", []) and cursor["self_receipted_count"] == 1
+    _drain(c, [995])
+    ch.push(c, c.poll(now=1_000_001.0 + ch.HEARTBEAT_S + 1))
+    assert _hb(c)["status"] == "unconfirmed"
+
+
+@pytest.mark.parametrize("code", [400, 401, 403, 404])
+def test_serve_end_to_end_4xx_goes_back_under_watch(tmp_path, monkeypatch, gateway, code):
+    _Gateway.down = code
+    c = _serve(tmp_path, monkeypatch, gateway, [_row(996, "fyi")], Host())
+    cursor = json.loads(c.cursor_path.read_text())
+    assert cursor["pending_read_ids"] == [996] and "self_receipted_count" not in cursor

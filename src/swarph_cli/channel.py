@@ -25,7 +25,7 @@ a separate `self_receipted` count and stays "unconfirmed" with the reason
 "N pushed, self-receipted, not session-confirmed" until a read the channel did
 not send (a question answered or acked) confirms a later push. A receipt
 the gateway answered without marking goes back under watch; a receipt with no
-answer (timeout, dropped connection, transport error) may still have committed,
+answer (timeout, dropped connection, transport error, 5xx) may have committed,
 so it counts as self-receipted, like a crash during the request.
 """
 from __future__ import annotations
@@ -753,10 +753,11 @@ def make_receipt(cell: str):
     base = gateway.rstrip("/")
 
     def receipt(ids: list[int]) -> tuple[set[int], set[int]]:
-        """(marked, answered). A chunk is ANSWERED only when the gateway gave an
-        HTTP error status, or a 2xx whose body lists the marked ids. A timeout,
-        a dropped connection or an unreadable 2xx is no answer: the update may
-        have committed, so the caller must not treat those ids as unread."""
+        """(marked, answered). A chunk is ANSWERED only when the gateway gave a
+        4xx, or a 2xx whose body lists the marked ids. A timeout, a dropped
+        connection, a 5xx (a proxy can write one after the commit) or an
+        unreadable 2xx is no answer: the update may have committed, so the
+        caller must not treat those ids as unread."""
         marked: set[int] = set()
         answered: set[int] = set()
         for start in range(0, len(ids), _mesh._BULK_READ_MAX):
@@ -769,7 +770,7 @@ def make_receipt(cell: str):
                 if isinstance(body, dict) and isinstance(body.get("ids"), list):
                     marked.update(i for i in body["ids"] if type(i) is int and i in chunk)
                     answered.update(chunk)
-            elif status >= 100:   # 0 = transport error from _post_json: no answer
+            elif 400 <= status < 500:   # 0 = transport error from _post_json: no answer
                 answered.update(chunk)
         return marked, answered
     return receipt

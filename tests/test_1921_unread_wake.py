@@ -8,6 +8,7 @@ boundary. They never need to launch the Linux systemd commands.
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import stat
@@ -24,7 +25,8 @@ CELL = "gpt-ops"
 H = 3600.0
 T0 = 1_700_000_000.0
 UNIT = f"swarph-monitor@{CELL}.service"
-WAKER = f"codex-waker-{CELL}.timer"
+WAKER = f"swarph-codex-waker@{CELL}.timer"
+REAL_PEERS = w.enabled_peer_names
 
 
 def _allowlist_mode(path, mode, monkeypatch):
@@ -231,6 +233,8 @@ def test_a_group_or_other_writable_allowlist_allows_nothing(tmp_path, monkeypatc
 def test_a_pattern_cell_key_selects_no_cell(tmp_path, monkeypatch):
     rig = Rig(tmp_path, monkeypatch, allow={"cells": {"gpt-*": ["swarph-monitor@gpt-*.service"],
                                                          "*": [UNIT]}})
+    allowed, refused = w.load_restart_allowlist(rig.allow_path)
+    assert allowed == {"gpt-*": [], "*": []} and len(refused) == 2
     _flat_for(rig, [0, 3.1])
     assert rig.restarts() == [], "keys match cell names exactly"
     assert rig.alerts()
@@ -312,7 +316,7 @@ def test_the_shipped_example_allowlist_loads_cleanly(tmp_path, monkeypatch):
     _allowlist_mode(copy, 0o600, monkeypatch)
     allowed, refused = w.load_restart_allowlist(copy)
     assert refused == []
-    assert allowed == {CELL: [UNIT, WAKER]}
+    assert allowed == {CELL: [UNIT, WAKER], "sec-daybreak": []}
 
 
 
@@ -328,16 +332,24 @@ def test_a_duplicated_unit_line_gets_one_restart_per_outage(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("cell,unit,ok", [
     ("mistral", "swarph-monitor@mistral-probe.service", False),
-    ("mistral", "mistral-probe-waker.timer", False),
-    ("mistral", "codex-waker-mistralx.timer", False),
-    ("mistral", "xmistral.service", False),
+    ("mistral", "swarph-codex-waker@mistralx.timer", False),
+    # post 114724: the left bound is a known wake-unit prefix, never any '@' or '-'
+    ("ops", "swarph-monitor@gpt-ops.service", False),
+    ("ops", "swarph-monitor-gpt-ops.service", False),
+    ("probe", "swarph-monitor@mistral-probe.service", False),
+    ("mistral", "swarph-dreaming@mistral.service", False),
+    ("mistral", "x-swarph-monitor@mistral.service", False),
+    ("mistral", "codex-waker-mistral.timer", False),
+    ("mistral", "mistral.service", False),
+    ("mistral", "swarph-monitor@mistral.wake.service", False),
     ("mistral-probe", "swarph-monitor@mistral-probe.service", True),
     ("mistral", "swarph-monitor@mistral.service", True),
-    ("mistral", "codex-waker-mistral.timer", True),
-    ("mistral", "mistral.service", True),
-    ("mistral", "mistral.wake.service", True),
+    ("mistral", "swarph-monitor-mistral.service", True),
+    ("mistral", "swarph-monitor-go@mistral.service", True),
+    ("mistral", "swarph-codex-waker@mistral.timer", True),
+    ("mistral", "swarph-codex-outbox@mistral.timer", True),
 ])
-def test_a_cell_name_must_be_bounded_in_the_unit(tmp_path, monkeypatch, cell, unit, ok):
+def test_a_unit_is_a_known_prefix_plus_the_exact_cell_name(tmp_path, monkeypatch, cell, unit, ok):
     f = tmp_path / "allow.json"
     f.write_text(json.dumps({"cells": {cell: [unit]}}))
     _allowlist_mode(f, 0o600, monkeypatch)
@@ -345,11 +357,69 @@ def test_a_cell_name_must_be_bounded_in_the_unit(tmp_path, monkeypatch, cell, un
     assert (allowed == {cell: [unit]}) is ok and (refused == []) is ok, (allowed, refused)
 
 
-def test_mistral_listing_mistral_probes_unit_restarts_nothing(tmp_path, monkeypatch, capsys):
-    rig = Rig(tmp_path, monkeypatch, cells=("mistral", "mistral-probe"), watched=("mistral",),
-              allow={"cells": {"mistral": ["swarph-monitor@mistral-probe.service"]}})
-    rig.counts["mistral"] = 3
+@pytest.mark.parametrize("cell,other", [("mistral", "mistral-probe"), ("ops", CELL)])
+def test_a_cell_listing_another_cells_unit_restarts_nothing(tmp_path, monkeypatch, capsys, cell, other):
+    rig = Rig(tmp_path, monkeypatch, cells=(cell, other), watched=(cell,),
+              allow={"cells": {cell: [f"swarph-monitor@{other}.service"]}})
+    rig.counts[cell] = 3
     for h in (0, 3.1, 3.7):
         rig.run(h)
     assert rig.restarts() == []
     assert "refused" in capsys.readouterr().err
+
+
+# -- one legacy peer name must not blind the whole watchdog ---------------------------------
+
+LEGACY = "ABCDE123456789"                             # the shape of an old machine name
+
+
+def _serve_peers(monkeypatch, rows):
+    monkeypatch.setattr(w, "enabled_peer_names", REAL_PEERS)
+    monkeypatch.setattr(w.urllib.request, "urlopen",
+                        lambda req, timeout=None: io.BytesIO(json.dumps({"peers": rows}).encode()))
+
+
+def test_a_legacy_peer_name_does_not_skip_the_pass(tmp_path, monkeypatch, capsys):
+    rig = Rig(tmp_path, monkeypatch)
+    _serve_peers(monkeypatch, [{"name": LEGACY, "enabled": 1}, {"name": CELL, "enabled": 1}])
+    assert w.enabled_peer_names("http://gw.invalid", "") == {LEGACY, CELL}
+    _flat_for(rig, [0, 3.1])
+    assert "peers unreadable" not in capsys.readouterr().out
+    assert rig.alerts(), "the pass runs and names the stuck cell"
+
+
+@pytest.mark.parametrize("bad", [
+    "", " ", f" {LEGACY}", f"{LEGACY} ", f"{LEGACY}\n", "ABCDE 123", "-ABCDE", "ABCDE-",
+    "ABCDE_123", "Abcde123", "A", "A" * 65, None, 7,
+])
+def test_a_malformed_name_beside_a_legacy_name_still_skips_the_pass(tmp_path, monkeypatch, capsys, bad):
+    rig = Rig(tmp_path, monkeypatch)
+    _serve_peers(monkeypatch, [{"name": LEGACY}, {"name": CELL}, {"name": bad}])
+    rig.run(0)
+    assert "wake_watchdog: peers unreadable; pass skipped" in capsys.readouterr().out
+    assert rig.count_calls == [] and not rig.state_path.exists()
+
+
+# -- cells that run as their own Unix user: listed in the file, no local directory -----------
+
+def test_listed_cells_without_a_state_directory_get_only_the_unread_leg(tmp_path, monkeypatch, capsys):
+    rig = Rig(tmp_path, monkeypatch, cells=("lab-ovh",), watched=("lab-ovh",),
+              allow={"cells": {CELL: [UNIT], "sec-daybreak": []}})
+    monkeypatch.setattr(w, "enabled_peer_names", lambda *_: {"lab-ovh", CELL, "sec-daybreak"})
+    rig.counts.update({CELL: 5, "sec-daybreak": 2})
+    for h in (0, 3.1, 3.7):
+        rig.run(h)
+    assert rig.restarts() == [f"systemctl --user restart {UNIT}"], "an empty list restarts nothing"
+    for cell in (CELL, "sec-daybreak"):
+        assert any(f"--to {cell} " in a and "nothing consumed" in a for a in rig.alerts()), rig.argv()
+    out = capsys.readouterr().out.splitlines()
+    assert not any(line.startswith(("outage ", "writer-down ")) for line in out), out
+    assert not any("DM wake is dead" in a for a in rig.argv()), "no local inbox, so no reader verdict"
+
+
+def test_a_listed_cell_that_is_retired_or_not_an_enabled_peer_is_not_counted(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch, cells=("lab-ovh",), watched=("lab-ovh",),
+              allow={"cells": {"cursor-lin": [], "gone-cell": [], CELL: []}})
+    monkeypatch.setattr(w, "enabled_peer_names", lambda *_: {"lab-ovh", "cursor-lin", CELL})
+    rig.run(0)
+    assert sorted(p for p, _ in rig.count_calls) == [CELL, "lab-ovh"]
