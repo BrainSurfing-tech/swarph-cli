@@ -171,6 +171,242 @@ def _empty_export(root):
     return path
 
 
+# Card #2181: per-pool isolation for `usage record` and the narrow snapshot
+# symlink allowance. All end-to-end through run_usage; no capacity imports,
+# so these also run (and fail) against the base code.
+
+def _doc2181(directory, filename, percent=42):
+    (directory / filename).write_text(json.dumps({
+        "provider": "fixture", "plan": "fixture",
+        "read_at": "2026-01-01T04:00:00Z",
+        "windows": {"5h": {"used_percentage": percent,
+                           "resets_at": "2026-01-01T05:00:00Z"}},
+    }))
+
+
+def _link2181(link, target):
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
+
+
+def _hist2181(root, pool):
+    return root / "usage/history" / (pool + ".jsonl")
+
+
+def _record2181(root):
+    return run_usage(["record", "--state-root", str(root)])
+
+
+def test_2181_refused_before_good_still_records_good(tmp_path, capsys):
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    _link2181(directory / "claude.json", "2181-no-such-target.json")
+    _doc2181(directory, "openai.json")
+    assert _record2181(tmp_path) == 1
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert result.err == "swarph usage record: pools failed: Claude\n"
+    assert not _hist2181(tmp_path, "Claude").exists()
+    assert json.loads(_hist2181(tmp_path, "OpenAI").read_text())["used_pct"] == 42
+
+
+def test_2181_refused_after_good_still_records_good(tmp_path, capsys):
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    _doc2181(directory, "openai.json")
+    _link2181(directory / "opencode.json", "2181-no-such-target.json")
+    assert _record2181(tmp_path) == 1
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert result.err == "swarph usage record: pools failed: opencode\n"
+    assert json.loads(_hist2181(tmp_path, "OpenAI").read_text())["used_pct"] == 42
+    assert not _hist2181(tmp_path, "opencode").exists()
+
+
+def test_2181_two_refused_pools_both_named(tmp_path, capsys):
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    _link2181(directory / "claude.json", "2181-no-such-target.json")
+    _link2181(directory / "openai.json", "2181-no-such-target.json")
+    _doc2181(directory, "opencode.json")
+    assert _record2181(tmp_path) == 1
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert result.err == "swarph usage record: pools failed: Claude, OpenAI\n"
+    assert _hist2181(tmp_path, "opencode").exists()
+
+
+def test_2181_good_symlink_records(tmp_path, capsys):
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    target = tmp_path / "target-2181.json"
+    target.write_text(json.dumps({
+        "provider": "openai", "plan": "fixture",
+        "read_at": "2026-01-01T04:00:00Z",
+        "windows": {"5h": {"used_percentage": 82,
+                           "resets_at": "2026-01-01T05:00:00Z"}},
+    }))
+    target.chmod(0o644)
+    _link2181(directory / "openai.json", str(target))
+    assert _record2181(tmp_path) == 0
+    assert capsys.readouterr().out == "1 readings added\n"
+    assert json.loads(_hist2181(tmp_path, "OpenAI").read_text())["used_pct"] == 82
+
+
+def test_2181_other_user_link_refused(tmp_path, monkeypatch, capsys):
+    if os.name != "posix" or not hasattr(os, "geteuid"):
+        pytest.skip("link-ownership check is posix-only")
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    target = tmp_path / "target-2181.json"
+    target.write_text(json.dumps({
+        "provider": "openai", "plan": "fixture",
+        "read_at": "2026-01-01T04:00:00Z",
+        "windows": {"5h": {"used_percentage": 82,
+                           "resets_at": "2026-01-01T05:00:00Z"}},
+    }))
+    target.chmod(0o644)
+    _link2181(directory / "openai.json", str(target))
+    # Simulated: no chown is performed; the link only looks owned by
+    # another user because geteuid is patched.
+    monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)
+    assert _record2181(tmp_path) == 1
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert result.err == "swarph usage record: pools failed: OpenAI\n"
+
+
+def test_2181_link_to_link_refused(tmp_path, capsys):
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    target = tmp_path / "target-2181.json"
+    target.write_text(json.dumps({
+        "provider": "openai", "plan": "fixture",
+        "read_at": "2026-01-01T04:00:00Z",
+        "windows": {"5h": {"used_percentage": 82,
+                           "resets_at": "2026-01-01T05:00:00Z"}},
+    }))
+    target.chmod(0o644)
+    _link2181(tmp_path / "mid-2181.json", str(target))
+    _link2181(directory / "openai.json", str(tmp_path / "mid-2181.json"))
+    _doc2181(directory, "claude.json")
+    assert _record2181(tmp_path) == 1
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert result.err == "swarph usage record: pools failed: OpenAI\n"
+    assert _hist2181(tmp_path, "Claude").exists()
+
+
+@pytest.mark.parametrize("mode", [0o664, 0o602], ids=["group-writable", "other-writable"])
+def test_2181_writable_target_refused(tmp_path, capsys, mode):
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    target = tmp_path / "target-2181.json"
+    target.write_text(json.dumps({
+        "provider": "openai", "plan": "fixture",
+        "read_at": "2026-01-01T04:00:00Z",
+        "windows": {"5h": {"used_percentage": 82,
+                           "resets_at": "2026-01-01T05:00:00Z"}},
+    }))
+    target.chmod(mode)
+    _link2181(directory / "openai.json", str(target))
+    assert _record2181(tmp_path) == 1
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert result.err == "swarph usage record: pools failed: OpenAI\n"
+
+
+def _padded2181(size):
+    base = {"provider": "fixture", "plan": "fixture",
+            "read_at": "2026-01-01T04:00:00Z",
+            "windows": {"5h": {"used_percentage": 55,
+                               "resets_at": "2026-01-01T05:00:00Z"}},
+            "pad": ""}
+    base["pad"] = "x" * (size - len(json.dumps(base).encode()))
+    raw = json.dumps(base)
+    assert len(raw.encode()) == size
+    return raw
+
+
+def test_2181_oversize_target_refused(tmp_path, capsys):
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    target = tmp_path / "target-2181.json"
+    target.write_text(_padded2181(65537))
+    target.chmod(0o644)
+    _link2181(directory / "openai.json", str(target))
+    _doc2181(directory, "claude.json")
+    assert _record2181(tmp_path) == 1
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert result.err == "swarph usage record: pools failed: OpenAI\n"
+    assert _hist2181(tmp_path, "Claude").exists()
+
+
+def test_2181_at_cap_target_reads(tmp_path, capsys):
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    target = tmp_path / "target-2181.json"
+    target.write_text(_padded2181(65536))
+    target.chmod(0o644)
+    _link2181(directory / "openai.json", str(target))
+    assert _record2181(tmp_path) == 0
+    assert capsys.readouterr().out == "1 readings added\n"
+    assert json.loads(_hist2181(tmp_path, "OpenAI").read_text())["used_pct"] == 55
+
+
+def test_2181_fifo_target_refused_without_hang(tmp_path, capsys):
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    fifo = tmp_path / "fifo-2181"
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("FIFO creation unavailable: no os.mkfifo")
+    try:
+        os.mkfifo(fifo)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"FIFO creation unavailable: {exc}")
+    _link2181(directory / "openai.json", str(fifo))
+    _doc2181(directory, "claude.json")
+    assert _record2181(tmp_path) == 1
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert result.err == "swarph usage record: pools failed: OpenAI\n"
+    assert _hist2181(tmp_path, "Claude").exists()
+
+
+def test_2181_symlinked_history_file_refused(tmp_path, capsys):
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    _doc2181(directory, "openai.json")
+    _doc2181(directory, "claude.json")
+    history = directory / "history"
+    history.mkdir()
+    outside = tmp_path / "outside-2181.jsonl"
+    outside.write_text("")
+    _link2181(history / "OpenAI.jsonl", str(outside))
+    assert _record2181(tmp_path) == 1
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert result.err == "swarph usage record: pools failed: OpenAI\n"
+    assert _hist2181(tmp_path, "Claude").exists()
+
+
+def test_2181_symlinked_history_dir_still_fatal(tmp_path, capsys):
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    _doc2181(directory, "openai.json")
+    real = tmp_path / "real-history-2181"
+    real.mkdir()
+    _link2181(directory / "history", str(real))
+    assert _record2181(tmp_path) == 1
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert "pools failed" not in result.err
+    assert "invalid or unreadable" in result.err
+
+
 def test_large_holder_fetch_keeps_work_without_a_limit(tmp_path, monkeypatch, capsys):
     from urllib.parse import parse_qs, urlsplit
     from swarph_cli.commands import usage

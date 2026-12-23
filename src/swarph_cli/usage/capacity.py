@@ -1,4 +1,5 @@
 """Observed quota history; no provider credentials or producer invocations."""
+import io
 import json
 import math
 import os
@@ -15,6 +16,18 @@ def _name(value):
     if not value or value in {".", ".."} or any(c in value for c in "/\\:\0"):
         raise ValueError("invalid pool or snapshot basename")
     return value
+
+
+class RecordError(ValueError):
+    """One or more pools failed while recording readings.
+
+    ``pools`` is the tuple of failed pool names, in mapping order.
+    Pools that succeeded kept their written rows.
+    """
+
+    def __init__(self, pools):
+        self.pools = tuple(pools)
+        super().__init__("one or more usage pools failed")
 
 
 def _regular(path, mode):
@@ -34,6 +47,71 @@ def _regular(path, mode):
     except BaseException:
         os.close(fd)
         raise
+
+
+# Hard cap for a snapshot read through a symlink (card #2181). The on-disk
+# target may be larger, but only the first byte past the cap is read, to
+# tell "at cap" from "over cap" without loading an unbounded file.
+_SNAPSHOT_LIMIT = 65536
+
+
+def _snapshot(path):
+    """Open a record() snapshot for reading, allowing one narrow symlink case.
+
+    The link-directly-in-the-usage-folder condition holds by construction:
+    record() only ever passes ``directory / <basename>`` here, never a path
+    from outside the usage folder. History reads and muse.py keep _regular
+    untouched.
+
+    A non-symlink delegates to _regular unchanged. A symlink is allowed on
+    posix only, when the LINK itself is owned by the effective uid; the link
+    is resolved exactly once, the resolved target is opened with
+    O_RDONLY|O_NOFOLLOW|O_NONBLOCK, and the open fd must be a regular file
+    with no group/other write bit and a size within the cap. Target
+    ownership is not required. Every refusal is a ValueError with a constant
+    message naming no path or content.
+    """
+    if not path.is_symlink():
+        return _regular(path, "r")
+    if os.name != "posix":
+        raise ValueError("symlink is not a usage file")
+    try:
+        if os.lstat(path).st_uid != os.geteuid():
+            raise ValueError("unsafe usage symlink")
+        resolved = path.parent / os.readlink(path)
+        fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except ValueError:
+        raise
+    except OSError as exc:
+        raise ValueError("unsafe usage symlink") from exc
+    try:
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("unsafe usage symlink")
+            if info.st_mode & 0o022:
+                raise ValueError("unsafe usage symlink")
+            if info.st_size > _SNAPSHOT_LIMIT:
+                raise ValueError("unsafe usage symlink")
+            data = b""
+            while len(data) <= _SNAPSHOT_LIMIT:
+                chunk = os.read(fd, _SNAPSHOT_LIMIT + 1 - len(data))
+                if not chunk:
+                    break
+                data += chunk
+            if len(data) > _SNAPSHOT_LIMIT:
+                raise ValueError("unsafe usage symlink")
+            try:
+                text = data.decode("utf-8")
+            except ValueError as exc:
+                raise ValueError("unsafe usage symlink") from exc
+        except ValueError:
+            raise
+        except OSError as exc:
+            raise ValueError("unsafe usage symlink") from exc
+    finally:
+        os.close(fd)
+    return io.StringIO(text)
 
 
 def _lock(handle, write):
@@ -105,41 +183,49 @@ def record(directory, mapping, now):
         raise ValueError("symlinked history directory")
     history.mkdir(parents=True, mode=0o700, exist_ok=True)
     added = 0
+    failed = []
     for pool in mapping["pools"]:
         name = _name(pool["pool"])
-        pending = []
-        for filename in pool.get("files", []):
-            try:
-                with _regular(directory / _name(filename), "r") as source:
-                    doc = json.load(source)
-            except FileNotFoundError:
-                continue
-            if not isinstance(doc, dict):
-                raise ValueError("invalid usage snapshot")
-            read = parse_time(doc.get("read_at"))
-            if not read or read > now:
-                continue
-            for window, pct, end, limited in _readings(doc):
-                pending.append(dict(ts=now.isoformat(), pool=name, window=window,
-                                    used_pct=pct, resets_at=end, read_at=read.isoformat(),
-                                    plan=plan_from_document(doc), limited=limited))
-        if not pending:
-            continue
-        with _regular(history / (name + ".jsonl"), "a+") as out:
-            _lock(out, True)
-            out.seek(0)
-            rows, _, _, terminated = _history(out, name)
-            seen = {(r["window"], parse_time(r["read_at"])) for r in rows}
-            for row in pending:
-                key = (row["window"], parse_time(row["read_at"]))
-                if key in seen:
+        try:
+            pending = []
+            for filename in pool.get("files", []):
+                try:
+                    with _snapshot(directory / _name(filename)) as source:
+                        doc = json.load(source)
+                except FileNotFoundError:
                     continue
-                if not terminated:
-                    out.write("\n")
-                    terminated = True
-                out.write(json.dumps(row, allow_nan=False) + "\n")
-                seen.add(key)
-                added += 1
+                if not isinstance(doc, dict):
+                    raise ValueError("invalid usage snapshot")
+                read = parse_time(doc.get("read_at"))
+                if not read or read > now:
+                    continue
+                for window, pct, end, limited in _readings(doc):
+                    pending.append(dict(ts=now.isoformat(), pool=name, window=window,
+                                        used_pct=pct, resets_at=end, read_at=read.isoformat(),
+                                        plan=plan_from_document(doc), limited=limited))
+            if not pending:
+                continue
+            with _regular(history / (name + ".jsonl"), "a+") as out:
+                _lock(out, True)
+                out.seek(0)
+                rows, _, _, terminated = _history(out, name)
+                seen = {(r["window"], parse_time(r["read_at"])) for r in rows}
+                for row in pending:
+                    key = (row["window"], parse_time(row["read_at"]))
+                    if key in seen:
+                        continue
+                    if not terminated:
+                        out.write("\n")
+                        terminated = True
+                    out.write(json.dumps(row, allow_nan=False) + "\n")
+                    seen.add(key)
+                    added += 1
+        except FileNotFoundError:
+            raise
+        except (ValueError, OSError, OverflowError, RecursionError):
+            failed.append(name)
+    if failed:
+        raise RecordError(failed)
     return added
 
 
