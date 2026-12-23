@@ -479,7 +479,7 @@ def read_structurizr(path: str, repos: list) -> dict:
         with open(path, encoding="utf-8") as fh:
             ws = json.load(fh)
     except (OSError, ValueError) as exc:
-        return {"status": f"unavailable: {exc}"}
+        return {"status": f"unavailable: {getattr(exc, 'strerror', None) or exc}"}
     model = ws.get("model", {}) if isinstance(ws, dict) else {}
     by_name = {}
     for s in model.get("softwareSystems", []) or []:
@@ -828,10 +828,10 @@ def redact_for_json(ex: dict, post_safe: bool = False) -> dict:
 
 
 def fed_docs_state(fed_docs_db: str) -> str:
-    """fed-docs.db presence wording, independent of every other source."""
+    """fed-docs.db presence wording; no path, since the text is posted on cards."""
     if not os.path.exists(fed_docs_db or ""):
         return "unavailable: fed-docs.db not present on this box"
-    return (f"present ({fed_docs_db}) — citation lookup not linked yet")
+    return "present — citation lookup not linked yet"
 
 
 def build_extract(*, tokens: list, index_path: str | None = None,
@@ -863,8 +863,8 @@ def build_extract(*, tokens: list, index_path: str | None = None,
     # present and unreadable still surfaces the sqlite error below.
     if not os.path.isfile(index_path):
         return {"index": {"status": (
-            "unavailable: no local codegraph index on this box"
-            f" ({index_path}); the codegraph relay exists")},
+            "unavailable: no local codegraph index on this box;"
+            " the codegraph relay exists")},
             "tokens": tokens, "fed_docs": fed_docs}
     try:
         con = open_ro_index(index_path)
