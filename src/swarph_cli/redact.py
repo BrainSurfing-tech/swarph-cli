@@ -180,7 +180,9 @@ _SECRET_ASSIGN_RE = re.compile(
 
 # Standalone high-entropy secret token candidates: '=' only at trailing padding
 _STANDALONE_CANDIDATE_RE = re.compile(
-    r"(?<![A-Za-z0-9/+\-_/.])([A-Za-z0-9/+\-_]{24,}=*)(?![A-Za-z0-9/+\-_/.])"
+    r"(?<![A-Za-z0-9/+\-_/.])(?:([A-Za-z0-9/+\-_]{24,}=*)(?![A-Za-z0-9/+\-_/.])"
+    # Before a full stop that ends a sentence, only what _holds_urlsafe_token can accept.
+    r"|[A-Za-z0-9_-]{43,63}(?=\.(?:\s|\Z|[\"'`”’»)\]}>]|\\+[nr\"'])))"
 )
 
 # A 43-character url-safe value with up to 20 characters glued to it. Longer runs and
@@ -437,7 +439,7 @@ def _replace_standalone_tokens(text: str) -> str:
     next_marker = text.find(marker)
     marker_end = -1
     for m in _STANDALONE_CANDIDATE_RE.finditer(text):
-        start, end = m.start(1), m.end(1)
+        start, end = m.span()
         # Walk existing markers once, including any nested opens before the same close.
         while next_marker >= 0 and next_marker + len(marker) <= start:
             marker_end = text.find("]", next_marker)
@@ -447,7 +449,7 @@ def _replace_standalone_tokens(text: str) -> str:
             else:
                 next_marker = text.find(marker, marker_end + 1)
         if start > marker_end and (
-            _is_standalone_secret(m.group(1)) or _holds_urlsafe_token(text, start, end)
+            _is_standalone_secret(m.group(1) or "") or _holds_urlsafe_token(text, start, end)
         ):
             parts.extend((text[copied_until:start], "[REDACTED:HIGH_ENTROPY]"))
             copied_until = end
@@ -557,11 +559,15 @@ def redact_text(
     """Redact secret shapes from text, replacing them with typed markers.
 
     Known limits for a random value that has no provider prefix, "Bearer" or key name
-    before it: about 0.4% of secrets.token_urlsafe(32) values stay, because they look
-    like ordinary names (see :func:`_holds_urlsafe_token`). About 21% stay after a "/",
-    and every one stays when a "." touches its run, as at the end of a sentence or in
-    the path of a URL with a dotted host name. A run that is not 43 to 63 characters
-    long gets only the older check, which keeps more than 20% of random values.
+    before it:
+
+    - 0.4% to 0.5% of secrets.token_urlsafe(32) values stay, because they look like
+      ordinary names (see :func:`_holds_urlsafe_token`);
+    - after a "/", and in a run that is not 43 to 63 characters long, only the older
+      check looks: 21% or more stay, and all of them in front of a full stop;
+    - every value stays in the path of a URL with a dotted host name, and before a "."
+      that is followed by anything but white space, the end of the text, a closing
+      quote or bracket, or an escaped newline ("X.json", "X...", "**X.**").
 
     Returns the redacted string, or None if text is None.
     If opt_out is True or SWARPH_REDACT_OPTOUT is set, records an audit event and returns text unchanged.

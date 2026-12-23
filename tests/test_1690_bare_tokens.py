@@ -43,6 +43,21 @@ def test_nearly_every_bare_value_is_cut_and_the_text_around_it_stays(before, aft
     assert good >= N * 0.985
 
 
+@pytest.mark.parametrize(
+    "tail",
+    [". Next", ".", ".\nNext", '." Next', ".' Next", ".` Next", ".” Next", ".’ Next", ".» Next", ".) Next",
+     ".] Next", ".} Next", ".> Next", ".\\nNext", ".\\r\\nNext", '.\\" Next', ".\\' Next", ".\\\\nNext", "=. Next"],
+)
+def test_a_value_that_ends_a_sentence_is_cut_and_the_full_stop_stays(tail):
+    good = sum(redact_text(f"the token is {v}{tail}") == f"the token is {MASK}{tail}" for v in _values())
+    assert good >= N * 0.985
+
+
+@pytest.mark.parametrize("tail", [".json here", ".example.com/x", ".5 here", ".. Next", "./x", ".-x", "._x"])
+def test_a_dot_that_does_not_end_a_sentence_is_left_as_it_is(tail):
+    assert sum(redact_text(f"see {v}{tail}") != f"see {v}{tail}" for v in _values()) == 0
+
+
 def test_the_stated_remaining_rate_holds():
     left = sum(redact_text(v) == v for v in _values(count=20_000))
     assert 0 < left < 20_000 * 0.006
@@ -65,7 +80,8 @@ def test_the_stated_remaining_rate_holds():
     ],
 )
 def test_long_names_ids_and_paths_are_kept(text):
-    assert redact_text(f"see {text} here") == f"see {text} here"
+    for tail in (" here", ". Next", ".", '."', ".)"):
+        assert redact_text(f"see {text}{tail}") == f"see {text}{tail}"
 
 
 @pytest.mark.parametrize(
@@ -80,8 +96,19 @@ def test_base64_checksums_and_data_that_were_kept_are_still_kept(size, line):
     assert sum(redact_text(t) != t for t in kept_before) == 0
 
 
-def test_a_value_inside_an_existing_marker_is_left_alone():
-    assert sum(redact_text(f"[REDACTED:CUSTOM:{v}]") != f"[REDACTED:CUSTOM:{v}]" for v in _values()) == 0
+@pytest.mark.parametrize(
+    ("size", "line"),
+    [(32, "SHA256:%s."), (32, "key is SHA256:%s. Next"), (48, "%s."), (57, "%s. Next")],
+    ids=["ssh-fingerprint", "ssh-fingerprint-prose", "base64-line-64", "base64-line-76"],
+)
+def test_the_older_check_does_not_start_to_cut_before_a_full_stop(size, line):
+    values = (v.replace("-", "+").replace("_", "/") for v in _values(size, 10_000))
+    assert sum(redact_text(line % v) != line % v for v in values) == 0
+
+
+@pytest.mark.parametrize("tail", ["]", ".]", ". x]"])
+def test_a_value_inside_an_existing_marker_is_left_alone(tail):
+    assert sum(redact_text(f"[REDACTED:CUSTOM:{v}{tail}") != f"[REDACTED:CUSTOM:{v}{tail}" for v in _values()) == 0
 
 
 def test_one_megabyte_runs_do_not_hang():
@@ -90,7 +117,7 @@ def test_one_megabyte_runs_do_not_hang():
             sys.executable,
             "-c",
             "from swarph_cli.redact import redact_text\n"
-            "for unit in ('a', '-', 'aB', 'aB3', 'aB3-_', 'a' * 62 + 'B '):\n"
+            "for unit in ('a', '-', '.', 'aB', 'aB3', 'aB3-_', 'aB3.', 'a' * 62 + 'B ', 'a' * 62 + 'B. ', 'aB3' * 20 + '.' + '\\\\' * 999):\n"
             "    redact_text(unit * (1_000_000 // len(unit)))",
         ],
         cwd=Path(__file__).resolve().parents[1] / "src",
