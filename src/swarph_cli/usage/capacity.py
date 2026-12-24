@@ -1,8 +1,12 @@
-"""Observed quota history; no provider credentials or producer invocations."""
+"""Observed quota history; no provider credentials or producer invocations.
+
+A short label (window or plan name) is stored as the reader wrote it.
+"""
 import io
 import json
 import math
 import os
+import re
 import stat
 import sys
 from collections import defaultdict
@@ -55,6 +59,30 @@ def _regular(path, mode):
 _SNAPSHOT_LIMIT = 65536
 
 
+#: Short history labels (card #2181, lab ruling post 133579). A window or
+#: plan name is stored as the reader wrote it, but only when it is a short
+#: label: at most 64 characters, one line, starting with a letter or digit,
+#: using only the signs the readers really write. Windows: 5h/week
+#: (codex.py WINDOW_NAMES, also muse.py), rolling/weekly/monthly
+#: (opencode.py WINDOW_NAMES), weekly/additional/balance (grok.py _windows),
+#: day/month (xai.py read_xai), seven_day (claude.json pool file,
+#: tests/test_1806_usage_plans.py), gemini-weekly (google.json quota key,
+#: tests/test_1806_usage_plans.py), included/old-only/new-only (cursor.json
+#: pool file, tests/test_1806_usage_plans.py), {N}m fallback (codex.py).
+#: Plans: Go (opencode.py), pro/plus/ignored-plan under [A-Za-z0-9._-]
+#: (codex.py _PLAN_RE, tests/test_2090_codex_app_server_usage.py),
+#: "Muse fixture"/"Muse Code Power Usage" (muse.py tier,
+#: tests/test_1984_muse_usage.py, tests/test_1806_usage_plans.py),
+#: "Google fixture" (google.json plan_tier), Super/"New plan" (cursor.json
+#: plan). Union: letters, digits, space, dot, underscore, hyphen.
+_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}")
+
+
+def _short_label(value):
+    """A short history label as the reader wrote it, or None."""
+    return value if isinstance(value, str) and _LABEL_RE.fullmatch(value) else None
+
+
 def _snapshot(path):
     """Open a record() snapshot for reading, allowing one narrow symlink case.
 
@@ -64,14 +92,17 @@ def _snapshot(path):
     untouched.
 
     A non-symlink delegates to _regular unchanged. A symlink is allowed on
-    posix only, when the LINK itself is owned by the effective uid; the link
-    is resolved exactly once, the resolved target is opened with
-    O_RDONLY|O_NOFOLLOW|O_NONBLOCK, and the open fd must be a regular file
-    with no group/other write bit and a size within the cap. Target
-    ownership is not required. No-follow covers only the last path
-    component: a target reached through a linked parent folder is still
-    read (lab ruling, card post 133061). Every refusal is a ValueError
-    with a constant message naming no path or content.
+    posix only, when the LINK itself is owned by the effective uid and the
+    folder the link lies in is also owned by the effective uid and carries
+    no group/other write bit (no 0o022 bits); the link is resolved exactly
+    once, the resolved target is opened with O_RDONLY|O_NOFOLLOW|O_NONBLOCK,
+    and the open fd must be a regular file with no group/other write bit
+    and a size within the cap. Target ownership is not required. No-follow
+    covers only the last path component: a target reached through a linked
+    parent folder is still read (lab ruling, card post 133061). Folders
+    above the folder the link lies in are trusted (lab ruling, card post
+    133579). Every refusal is a ValueError with a constant message naming
+    no path or content.
     """
     if not path.is_symlink():
         return _regular(path, "r")
@@ -79,6 +110,11 @@ def _snapshot(path):
         raise ValueError("symlink is not a usage file")
     try:
         if os.lstat(path).st_uid != os.geteuid():
+            raise ValueError("unsafe usage symlink")
+        folder = os.stat(path.parent)
+        if folder.st_uid != os.geteuid():
+            raise ValueError("unsafe usage symlink")
+        if folder.st_mode & 0o022:
             raise ValueError("unsafe usage symlink")
         resolved = path.parent / os.readlink(path)
         fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -202,9 +238,15 @@ def record(directory, mapping, now):
                 if not read or read > now:
                     continue
                 for window, pct, end, limited in _readings(doc):
+                    if not _short_label(window):
+                        continue
+                    moment = parse_time(end)
+                    plan = plan_from_document(doc)
+                    if plan is not None and not _short_label(plan):
+                        plan = "unknown"
                     pending.append(dict(ts=now.isoformat(), pool=name, window=window,
-                                        used_pct=pct, resets_at=end, read_at=read.isoformat(),
-                                        plan=plan_from_document(doc), limited=limited))
+                                        used_pct=pct, resets_at=_iso(moment) if moment else None,
+                                        read_at=read.isoformat(), plan=plan, limited=limited))
             if not pending:
                 continue
             with _regular(history / (name + ".jsonl"), "a+") as out:
