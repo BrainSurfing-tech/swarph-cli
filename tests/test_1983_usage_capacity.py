@@ -172,8 +172,9 @@ def _empty_export(root):
 
 
 # Card #2181: per-pool isolation for `usage record` and the narrow snapshot
-# symlink allowance. All end-to-end through run_usage; no capacity imports,
-# so these also run (and fail) against the base code.
+# symlink allowance. End-to-end tests go through run_usage; the rule-level
+# tests call capacity._snapshot directly. Refusal tests that also hold on
+# Windows run everywhere; only tests whose PASSING needs posix skip there.
 
 def _doc2181(directory, filename, percent=42):
     (directory / filename).write_text(json.dumps({
@@ -239,6 +240,8 @@ def test_2181_two_refused_pools_both_named(tmp_path, capsys):
 
 
 def test_2181_good_symlink_records(tmp_path, capsys):
+    if os.name != "posix":
+        pytest.skip("posix symlink snapshot rule: product refuses every link off-posix")
     directory = tmp_path / "usage"
     directory.mkdir()
     target = tmp_path / "target-2181.json"
@@ -255,9 +258,11 @@ def test_2181_good_symlink_records(tmp_path, capsys):
     assert json.loads(_hist2181(tmp_path, "OpenAI").read_text())["used_pct"] == 82
 
 
-def test_2181_other_user_link_refused(tmp_path, monkeypatch, capsys):
-    if os.name != "posix" or not hasattr(os, "geteuid"):
-        pytest.skip("link-ownership check is posix-only")
+def test_2181_symlink_refused_when_not_posix(tmp_path, monkeypatch):
+    # Runs everywhere: only os.name is simulated ("nt"); the link and the
+    # target are real, on posix machinery. The product refuses every link
+    # off-posix before any ownership check.
+    from swarph_cli.usage import capacity as capacity2181
     directory = tmp_path / "usage"
     directory.mkdir()
     target = tmp_path / "target-2181.json"
@@ -268,14 +273,80 @@ def test_2181_other_user_link_refused(tmp_path, monkeypatch, capsys):
                            "resets_at": "2026-01-01T05:00:00Z"}},
     }))
     target.chmod(0o644)
-    _link2181(directory / "openai.json", str(target))
-    # Simulated: no chown is performed; the link only looks owned by
-    # another user because geteuid is patched.
-    monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)
-    assert _record2181(tmp_path) == 1
-    result = capsys.readouterr()
-    assert result.out == ""
-    assert result.err == "swarph usage record: pools failed: OpenAI\n"
+    link = directory / "openai.json"
+    try:
+        os.symlink(str(target), link)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
+    monkeypatch.setattr(capacity2181.os, "name", "nt")
+    with pytest.raises(ValueError):
+        capacity2181._snapshot(link)
+    # Control under the same simulation: a non-link still reads.
+    regular = directory / "claude.json"
+    _doc2181(directory, "claude.json")
+    with capacity2181._snapshot(regular) as source:
+        assert json.load(source)["windows"]["5h"]["used_percentage"] == 42
+
+
+def _foreign_link_owner2181(monkeypatch, link):
+    # Only the LINK path reports a foreign uid; the real target stays
+    # owned by the runner. geteuid itself is never patched.
+    real_lstat = os.lstat
+    foreign = os.geteuid() + 1
+    link_fs = os.fspath(link)
+
+    def fake_lstat(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        if os.fspath(path) == link_fs:
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev,
+                                   st.st_nlink, foreign, st.st_gid,
+                                   st.st_size, st.st_atime, st.st_mtime,
+                                   st.st_ctime))
+        return st
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+
+
+def test_2181_foreign_owned_link_refused_at_snapshot(tmp_path, monkeypatch):
+    if os.name != "posix" or not hasattr(os, "geteuid"):
+        pytest.skip("link-ownership check is posix-only")
+    from swarph_cli.usage import capacity as capacity2181
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    target = tmp_path / "target-2181.json"
+    target.write_text(json.dumps({
+        "provider": "openai", "plan": "fixture",
+        "read_at": "2026-01-01T04:00:00Z",
+        "windows": {"5h": {"used_percentage": 82,
+                           "resets_at": "2026-01-01T05:00:00Z"}},
+    }))
+    target.chmod(0o644)
+    link = directory / "openai.json"
+    _link2181(link, str(target))
+    _foreign_link_owner2181(monkeypatch, link)
+    with pytest.raises(ValueError):
+        capacity2181._snapshot(link)
+
+
+def test_2181_own_link_reads_at_snapshot(tmp_path):
+    if os.name != "posix" or not hasattr(os, "geteuid"):
+        pytest.skip("link-ownership check is posix-only")
+    from swarph_cli.usage import capacity as capacity2181
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    target = tmp_path / "target-2181.json"
+    target.write_text(json.dumps({
+        "provider": "openai", "plan": "fixture",
+        "read_at": "2026-01-01T04:00:00Z",
+        "windows": {"5h": {"used_percentage": 82,
+                           "resets_at": "2026-01-01T05:00:00Z"}},
+    }))
+    target.chmod(0o644)
+    link = directory / "openai.json"
+    _link2181(link, str(target))
+    assert os.lstat(link).st_uid == os.geteuid()
+    with capacity2181._snapshot(link) as source:
+        assert json.load(source)["windows"]["5h"]["used_percentage"] == 82
 
 
 def test_2181_link_to_link_refused(tmp_path, capsys):
@@ -346,6 +417,8 @@ def test_2181_oversize_target_refused(tmp_path, capsys):
 
 
 def test_2181_at_cap_target_reads(tmp_path, capsys):
+    if os.name != "posix":
+        pytest.skip("posix symlink snapshot rule: product refuses every link off-posix")
     directory = tmp_path / "usage"
     directory.mkdir()
     target = tmp_path / "target-2181.json"
@@ -355,6 +428,59 @@ def test_2181_at_cap_target_reads(tmp_path, capsys):
     assert _record2181(tmp_path) == 0
     assert capsys.readouterr().out == "1 readings added\n"
     assert json.loads(_hist2181(tmp_path, "OpenAI").read_text())["used_pct"] == 55
+
+
+def test_2181_grown_target_refused_at_snapshot(tmp_path, monkeypatch):
+    # Size-on-read matters: fstat reports a small size but the read yields
+    # more than the cap, so the snapshot must still refuse. Deterministic:
+    # only st_size is faked; the bytes come from the real file.
+    if os.name != "posix":
+        pytest.skip("posix symlink snapshot rule: product refuses every link off-posix")
+    from swarph_cli.usage import capacity as capacity2181
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    target = tmp_path / "target-2181.json"
+    target.write_text(_padded2181(65537))
+    target.chmod(0o644)
+    link = directory / "openai.json"
+    _link2181(link, str(target))
+    real_fstat = os.fstat
+
+    def fake_fstat(fd, *args, **kwargs):
+        st = real_fstat(fd, *args, **kwargs)
+        return os.stat_result((st.st_mode, st.st_ino, st.st_dev,
+                               st.st_nlink, st.st_uid, st.st_gid, 100,
+                               st.st_atime, st.st_mtime, st.st_ctime))
+
+    monkeypatch.setattr(os, "fstat", fake_fstat)
+    with pytest.raises(ValueError):
+        capacity2181._snapshot(link)
+
+
+def test_2181_oversize_target_refused_despite_small_reads(tmp_path, monkeypatch):
+    # Size-at-open matters: the real file is over the cap but reads return
+    # only a small valid prefix, so only the fstat size check can refuse.
+    if os.name != "posix":
+        pytest.skip("posix symlink snapshot rule: product refuses every link off-posix")
+    from swarph_cli.usage import capacity as capacity2181
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    target = tmp_path / "target-2181.json"
+    target.write_text(_padded2181(65537))
+    target.chmod(0o644)
+    link = directory / "openai.json"
+    _link2181(link, str(target))
+    calls = []
+
+    def fake_read(fd, n):
+        calls.append(n)
+        if len(calls) == 1:
+            return b'{"provider": "fixture"}'
+        return b""
+
+    monkeypatch.setattr(os, "read", fake_read)
+    with pytest.raises(ValueError):
+        capacity2181._snapshot(link)
 
 
 def test_2181_fifo_target_refused_without_hang(tmp_path, capsys):
@@ -374,6 +500,114 @@ def test_2181_fifo_target_refused_without_hang(tmp_path, capsys):
     assert result.out == ""
     assert result.err == "swarph usage record: pools failed: OpenAI\n"
     assert _hist2181(tmp_path, "Claude").exists()
+
+
+def test_2181_fifo_with_valid_json_still_refused(tmp_path, capsys):
+    # A FIFO fed valid snapshot JSON must still refuse: without the
+    # S_ISREG check the staged bytes would read cleanly to EOF and
+    # record. The writer stages the bytes and closes before record runs,
+    # so the read is deterministic; O_NONBLOCK plus a join timeout keep
+    # a failure from hanging.
+    import threading
+    if os.name != "posix":
+        pytest.skip("posix symlink snapshot rule: FIFO snapshot case needs posix")
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("FIFO creation unavailable: no os.mkfifo")
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    fifo = tmp_path / "fifo-valid-2181"
+    try:
+        os.mkfifo(fifo)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"FIFO creation unavailable: {exc}")
+    os.chmod(fifo, 0o644)
+    try:
+        os.symlink(str(fifo), directory / "openai.json")
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
+    doc = json.dumps({
+        "provider": "fixture", "plan": "fixture",
+        "read_at": "2026-01-01T04:00:00Z",
+        "windows": {"5h": {"used_percentage": 82,
+                           "resets_at": "2026-01-01T05:00:00Z"}},
+    }).encode()
+    staged = threading.Event()
+    release = threading.Event()
+
+    def feed():
+        # Stage the bytes, then close the write end while holding a read
+        # end: the reader sees data followed by clean EOF (a second read
+        # with a writer still open would raise EAGAIN instead). Nothing
+        # here blocks: O_NONBLOCK opens, one small write, close.
+        try:
+            wfd = os.open(str(fifo), os.O_RDWR | os.O_NONBLOCK)
+        except OSError:
+            return
+        try:
+            os.write(wfd, doc)
+            holder = os.open(str(fifo), os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            try:
+                os.close(wfd)
+            except OSError:
+                pass
+            return
+        try:
+            os.close(wfd)
+            staged.set()
+            release.wait(timeout=30)
+        finally:
+            try:
+                os.close(holder)
+            except OSError:
+                pass
+
+    worker = threading.Thread(target=feed, daemon=True)
+    worker.start()
+    assert staged.wait(timeout=30), "FIFO writer did not stage snapshot JSON"
+    try:
+        _doc2181(directory, "claude.json")
+        assert _record2181(tmp_path) == 1
+        result = capsys.readouterr()
+        assert result.out == ""
+        assert result.err == "swarph usage record: pools failed: OpenAI\n"
+        assert _hist2181(tmp_path, "Claude").exists()
+    finally:
+        release.set()
+        worker.join(timeout=30)
+        assert not worker.is_alive(), "FIFO writer thread hung"
+
+
+def test_2181_unreadable_pool_isolates_neighbors(tmp_path, capsys):
+    # A mode-000 snapshot fails with OSError (not ValueError); the good
+    # pools before (Claude) and after (opencode) it in mapping order still
+    # record, and only OpenAI is named.
+    if os.name != "posix":
+        pytest.skip("posix file-mode snapshot case: mode-000 refusal needs posix")
+    directory = tmp_path / "usage"
+    directory.mkdir()
+    _doc2181(directory, "claude.json")
+    blocked = directory / "openai.json"
+    _doc2181(directory, "openai.json")
+    blocked.chmod(0o000)
+    try:
+        with open(blocked, "rb"):
+            pass
+    except OSError:
+        pass
+    else:
+        pytest.skip("unreadable-file simulation unavailable: mode 000 still opens (root?)")
+    try:
+        _doc2181(directory, "opencode.json")
+        assert _record2181(tmp_path) == 1
+        result = capsys.readouterr()
+        assert result.out == ""
+        assert result.err == "swarph usage record: pools failed: OpenAI\n"
+        assert json.loads(_hist2181(tmp_path, "Claude").read_text())["used_pct"] == 42
+        assert json.loads(_hist2181(tmp_path, "opencode").read_text())["used_pct"] == 42
+        assert not _hist2181(tmp_path, "OpenAI").exists()
+    finally:
+        blocked.chmod(0o644)
 
 
 def test_2181_symlinked_history_file_refused(tmp_path, capsys):

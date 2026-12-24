@@ -68,8 +68,10 @@ def _snapshot(path):
     is resolved exactly once, the resolved target is opened with
     O_RDONLY|O_NOFOLLOW|O_NONBLOCK, and the open fd must be a regular file
     with no group/other write bit and a size within the cap. Target
-    ownership is not required. Every refusal is a ValueError with a constant
-    message naming no path or content.
+    ownership is not required. No-follow covers only the last path
+    component: a target reached through a linked parent folder is still
+    read (lab ruling, card post 133061). Every refusal is a ValueError
+    with a constant message naming no path or content.
     """
     if not path.is_symlink():
         return _regular(path, "r")
