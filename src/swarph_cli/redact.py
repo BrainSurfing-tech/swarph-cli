@@ -185,14 +185,17 @@ _SECRET_ASSIGN_RE = re.compile(
 
 # Standalone high-entropy secret token candidates: '=' only at trailing padding
 _STANDALONE_CANDIDATE_RE = re.compile(
-    r"(?<![A-Za-z0-9/+\-_/.])(?:([A-Za-z0-9/+\-_]{24,}=*)(?![A-Za-z0-9/+\-_/.])"
-    # Before a full stop that ends a sentence, only what _holds_urlsafe_token can accept.
-    r"|[A-Za-z0-9_-]{43,63}(?=\.(?:\s|\Z|[\"'`”’»)\]}>]|\\+[nr\"'])))"
+    r"(?<![A-Za-z0-9/+\-_/.])([A-Za-z0-9/+\-_]{24,}=*)(?![A-Za-z0-9/+\-_/.])"
 )
 
 # A 43-character url-safe value with up to 20 characters glued to it. Longer runs and
 # "+", "/" or "=" are base64 data, "SHA256:" is an SSH fingerprint, "_Z" a C++ symbol.
-_URLSAFE_RUN_RE = re.compile(r"(?<!SHA256:)(?!_Z)[A-Za-z0-9_-]{43,63}")
+_URLSAFE_RUN_RE = re.compile(
+    r"(?<![A-Za-z0-9/+\-_/.])(?<!SHA256:)(?!_Z)([A-Za-z0-9_-]{43,63})"
+    r"(?:(?![A-Za-z0-9/+\-_/.=])|(?==[A-Za-z0-9/+\-_])"
+    # A full stop that ends a sentence, not a dot in a path, host name or file name.
+    r"|(?=\.(?:\s|\Z|[\"'`”’»)\]}>]|\\+[nr\"'])))"
+)
 # The pieces of a run: a hex id, a word, capitals or a number, with the separators before it.
 _RUN_PIECE_RE = re.compile(r"([-_]*)(?:[0-9a-fA-F]{7,}|[A-Z]?[a-z]+|[A-Z]+|[0-9]+)")
 
@@ -417,8 +420,8 @@ def _replace_scheme_credentials(text: str) -> str:
     return "".join(out_parts)
 
 
-def _holds_urlsafe_token(text: str, start: int, end: int) -> bool:
-    """True if text[start:end] holds a bare 43-character secrets.token_urlsafe(32) value.
+def _holds_urlsafe_token(run: str) -> bool:
+    """True if run holds a bare 43-character secrets.token_urlsafe(32) value.
 
     :func:`_is_standalone_secret` refuses about 21% of these values: 14% have more
     than two ``-``/``_`` and 8% fewer than four digits (its entropy limit refuses
@@ -430,22 +433,23 @@ def _holds_urlsafe_token(text: str, start: int, end: int) -> bool:
     leave 0.15%, but ordinary names reach 13, for example
     ``TestIPv6WriteMsgUDPAddrPortTargetAddrIPVersion``.
     """
-    run = text[start:end]
-    if not _URLSAFE_RUN_RE.fullmatch(text, start, end) or run in (run.lower(), run.upper()):
+    if run in (run.lower(), run.upper()):
         return False
     # A piece after a separator is ordinary in a slug, so only the others count.
     starts = [p.start() for p in _RUN_PIECE_RE.finditer(run) if not p.group(1)]
     return any(last - first < 43 for first, last in zip(starts, starts[13:]))
 
 
-def _replace_standalone_tokens(text: str) -> str:
+def _replace_standalone_tokens(
+    text: str, candidates=_STANDALONE_CANDIDATE_RE, is_secret=_is_standalone_secret
+) -> str:
     parts = []
     copied_until = 0
     marker = "[REDACTED:"
     next_marker = text.find(marker)
     marker_end = -1
-    for m in _STANDALONE_CANDIDATE_RE.finditer(text):
-        start, end = m.span()
+    for m in candidates.finditer(text):
+        start, end = m.start(1), m.end(1)
         # Walk existing markers once, including any nested opens before the same close.
         while next_marker >= 0 and next_marker + len(marker) <= start:
             marker_end = text.find("]", next_marker)
@@ -454,9 +458,7 @@ def _replace_standalone_tokens(text: str) -> str:
                 next_marker = -1
             else:
                 next_marker = text.find(marker, marker_end + 1)
-        if start > marker_end and (
-            _is_standalone_secret(m.group(1) or "") or _holds_urlsafe_token(text, start, end)
-        ):
+        if start > marker_end and is_secret(m.group(1)):
             parts.extend((text[copied_until:start], "[REDACTED:HIGH_ENTROPY]"))
             copied_until = end
     if not parts:
@@ -533,7 +535,10 @@ def _apply_redaction_layers(text: str, *, custom_rules=None) -> str:
     # The extra passes only replace literal text between main's redaction
     # markers. They cannot preempt, overlap or relabel an earlier replacement.
     out = _replace_glued_provider_keys(out)
-    return _JWT_AFTER_ESCAPE_RE.sub("[REDACTED:JWT]", out)
+    out = _JWT_AFTER_ESCAPE_RE.sub("[REDACTED:JWT]", out)
+    # Last, so that every known class keeps its marker: callers may decide by the class,
+    # not only by the text. secret_guard lets an id pass if HIGH_ENTROPY is all it finds.
+    return _replace_standalone_tokens(out, _URLSAFE_RUN_RE, _holds_urlsafe_token)
 
 
 def redact_text_forced(
@@ -571,7 +576,8 @@ def redact_text(
     - 0.4% to 0.5% of secrets.token_urlsafe(32) values stay, because they look like
       ordinary names (see :func:`_holds_urlsafe_token`);
     - after a "/", and in a run that is not 43 to 63 characters long, only the older
-      check looks: 21% or more stay, and all of them in front of a full stop;
+      check looks: 21% or more stay, and all of them in front of a full stop. With a
+      padding "=" behind the value, as in a base64 checksum, 21% stay;
     - every value stays in the path of a URL with a dotted host name, and before a "."
       that is followed by anything but white space, the end of the text, a closing
       quote or bracket, or an escaped newline ("X.json", "X...", "**X.**").
