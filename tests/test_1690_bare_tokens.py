@@ -246,6 +246,58 @@ def _glued_texts(count: int) -> list[str]:
     return texts
 
 
+def _blocked_before(prompt: str) -> bool:
+    """The guard's rule before card #1690, for a prompt of one chunk: an id is dropped or it stays.
+
+    Call it with the added passes switched off, then it decides like the two old files.
+    """
+    def strip(m: re.Match) -> str:
+        return "ID" if classes_of(m.group(0)) in ([], ["high-entropy secret"]) else m.group(0)
+
+    classes_of = secret_guard._classes_of
+    return bool(classes_of(prompt)) and bool(classes_of(secret_guard._ID_SHAPE_RE.sub(strip, prompt)))
+
+
+@pytest.mark.parametrize("edge", ["é", "я", "中", "ß"])
+@pytest.mark.parametrize("form", ["api01", "api02", "oat01", "ort01", "apst01", "sid02", "admin02"])
+def test_the_prompt_guard_blocks_a_key_in_an_id_next_to_an_ordinary_id(form, edge, capsys):
+    rng = random.Random(form)
+    for id_prefix in ("req_", "msg_", "toolu_"):
+        ordinary = id_prefix
+        while redact_text(ordinary) != MASK:  # an id that the redactor cuts, as it does most of them
+            ordinary = id_prefix + "".join(rng.choices(_ALNUM, k=36))
+        keyed = f"{id_prefix}fieldsk-ant-{form}-" + "m" * 12 + "-" + "".join(rng.choices(_ALNUM, k=36)) + edge
+        assert _hook(f"voici {ordinary} merci", capsys) == ""
+        for prompt in (f"voici {ordinary} et {keyed} merci", f"voici {keyed} et {ordinary} merci"):
+            assert "Anthropic" in _hook(prompt, capsys)
+
+
+def test_no_prompt_with_several_ids_passes_that_was_blocked_before(monkeypatch, capsys):
+    rng = random.Random(10341)
+    url_safe = _ALNUM + "-_"
+
+    def text(alphabet: str, low: int, high: int) -> str:
+        return "".join(rng.choices(alphabet, k=rng.randint(low, high)))
+
+    def one_id() -> str:
+        prefix = rng.choice(["req_", "msg_", "toolu_"])
+        if rng.random() < 0.45:
+            return prefix + text(_ALNUM, 24, 57)
+        lead = rng.choice(["field", "x", "word_", "", "7"])
+        if rng.random() < 0.25:
+            name = rng.choice(list(_KEYS))
+            return prefix + lead + _keys(name, 9)[rng.randrange(9)] + rng.choice(["é", "-é", "я", "", "."])
+        form = rng.choice(["api01-", "api02-", "oat01-", "ort01-", "apst01-", "sid02-", "api03-", ""])
+        return prefix + lead + "sk-ant-" + form + text(url_safe, 8, 40) + "-" + text(_ALNUM, 20, 57) + rng.choice(["é", "я", "中", "ß", "", "."])
+
+    prompts = ["voici " + " et ".join(one_id() for _ in range(rng.choice([2, 2, 3]))) + " merci" for _ in range(3_000)]
+    now = [bool(_hook(p, capsys)) for p in prompts]
+    monkeypatch.setattr(redact, "_apply_added_passes", lambda text: text)
+    before = [_blocked_before(p) for p in prompts]
+    assert sum(before) > 1_000
+    assert sum(b and not n for b, n in zip(before, now)) == 0
+
+
 def test_the_added_passes_only_add(monkeypatch, capsys):
     """What the passes of main cut stays cut, with its class, in the text and in the prompt guard."""
     texts = _glued_texts(8_000)
@@ -264,7 +316,7 @@ def test_the_added_passes_only_add(monkeypatch, capsys):
     blocked_now = [bool(_hook(t, capsys)) for t in texts[:2_000]]
     monkeypatch.setattr(redact, "_apply_added_passes", lambda text: text)
     main = [redact_text(t) for t in texts]
-    blocked_main = [bool(_hook(t, capsys)) for t in texts[:2_000]]
+    blocked_main = [_blocked_before(t) for t in texts[:2_000]]
 
     assert sum(a != t for a, t in zip(main, texts)) > 4_000 and sum(a != b for a, b in zip(main, now)) > 400
     assert sum(bool(markers(a) - markers(b)) for a, b in zip(main, now)) == 0
