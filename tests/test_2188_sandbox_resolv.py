@@ -202,85 +202,136 @@ def test_allowlist_has_no_new_resolver_entry():
 
 
 _SANDBOX_RESOLV = b"nameserver 127.0.0.53\n"
+_SEE_SHIM = (
+    "import os, sys\n"
+    "seen = sys.argv[1]\n"
+    "try:\n"
+    "    data = open('/etc/resolv.conf', 'rb').read()\n"
+    "    fd = os.open(seen, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)\n"
+    "    os.write(fd, data)\n"
+    "    os.close(fd)\n"
+    "except OSError:\n"
+    "    pass\n"
+    "os.execvp(sys.argv[2], sys.argv[2:])\n"
+)
+_BWRAP_FLAGS = {"--unshare-user", "--unshare-net", "--die-with-parent"}
+_BWRAP_VALUED = {
+    "--ro-bind": 2,
+    "--bind": 2,
+    "--dev": 1,
+    "--proc": 1,
+    "--tmpfs": 1,
+    "--setenv": 2,
+    "--unsetenv": 1,
+    "--chdir": 1,
+}
 
 
-def _install_bwrap_log(tmp_path: Path, monkeypatch) -> Path:
-    """Record each bwrap argv's resolv bind, then exec the real bwrap."""
-    log = tmp_path / "bwrap-log.txt"
+def _install_seen_log(tmp_path: Path, monkeypatch) -> Path:
+    """Record /etc/resolv.conf as each sandboxed command sees it."""
+    log = tmp_path / "seen-log.txt"
     real = shutil.which("bwrap")
     assert real, "bwrap missing"
     wrapper = tmp_path / "bwrap-wrap"
     wrapper.write_text(
         "#!/usr/bin/env python3\n"
-        "import base64, os, sys\n"
+        "import base64, os, subprocess, sys\n"
         f"LOG = {str(log)!r}\n"
         f"REAL = {real!r}\n"
+        f"FLAGS = {sorted(_BWRAP_FLAGS)!r}\n"
+        f"VALUED = {_BWRAP_VALUED!r}\n"
+        f"SHIM_BODY = {_SEE_SHIM!r}\n"
         "args = sys.argv[1:]\n"
-        "bind = 'missing'\n"
-        "if '/etc/resolv.conf' in args:\n"
-        "    i = args.index('/etc/resolv.conf')\n"
-        "    prev = args[i - 1] if i else ''\n"
-        "    if prev and os.path.isfile(prev):\n"
-        "        bind = base64.b64encode(open(prev, 'rb').read()).decode()\n"
         "kind = 'pytest' if '-m' in args and 'pytest' in args else 'other'\n"
+        "index = 0\n"
+        "while index < len(args):\n"
+        "    arg = args[index]\n"
+        "    if arg in FLAGS:\n"
+        "        index += 1\n"
+        "        continue\n"
+        "    width = VALUED.get(arg)\n"
+        "    if width is not None:\n"
+        "        index += 1 + width\n"
+        "        continue\n"
+        "    if arg == '--':\n"
+        "        index += 1\n"
+        "    break\n"
+        "work = None\n"
+        "scan = 0\n"
+        "while scan < len(args):\n"
+        "    if args[scan] == '--bind' and scan + 2 < len(args):\n"
+        "        src, dst = args[scan + 1], args[scan + 2]\n"
+        "        if src == dst and 'egress-probe-' in src:\n"
+        "            work = src\n"
+        "            break\n"
+        "    scan += 1\n"
+        "cmd = [REAL, *args]\n"
+        "seen = None\n"
+        "if work:\n"
+        "    shim = os.path.join(work, 'see_resolv.py')\n"
+        "    seen = os.path.join(work, 'seen-resolv.bin')\n"
+        "    with open(shim, 'w', encoding='utf-8') as fh:\n"
+        "        fh.write(SHIM_BODY)\n"
+        "    os.chmod(shim, 0o700)\n"
+        "    cmd = [REAL, *args[:index], sys.executable, shim, seen, *args[index:]]\n"
+        "proc = subprocess.run(cmd)\n"
+        "recorded = 'missing'\n"
+        "if seen and os.path.isfile(seen):\n"
+        "    recorded = base64.b64encode(open(seen, 'rb').read()).decode()\n"
         "with open(LOG, 'a', encoding='utf-8') as fh:\n"
-        "    fh.write(kind + '\\t' + bind + '\\n')\n"
-        "os.execv(REAL, [REAL, *args])\n",
+        "    fh.write(kind + '\\t' + recorded + '\\n')\n"
+        "raise SystemExit(proc.returncode)\n",
         encoding="utf-8")
     wrapper.chmod(0o700)
     monkeypatch.setenv("EGRESS_PROBE_BWRAP", str(wrapper))
     return log
 
 
-def _assert_kind_binds_sandbox_resolv(log: Path, kind: str) -> None:
+def _assert_kind_sees_sandbox_resolv(log: Path, kind: str) -> None:
     wanted = base64.b64encode(_SANDBOX_RESOLV).decode()
     rows = []
     if log.is_file():
         for line in log.read_text(encoding="utf-8").splitlines():
             if "\t" not in line:
                 continue
-            got_kind, bind = line.split("\t", 1)
+            got_kind, seen = line.split("\t", 1)
             if got_kind == kind:
-                rows.append(bind)
-    assert rows, "no bwrap invocation of kind " + kind
+                rows.append(seen)
+    assert rows, "no sandbox read of kind " + kind
     assert wanted in rows, rows
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="bwrap --unshare-net is Linux")
-def test_run_script_places_its_own_resolv_bind(tmp_path, monkeypatch):
-    """run_script's own argv carries the bind.
-
-    A machine file that already names 127.0.0.53 still leaves this red
-    when that line is removed, because the recorded file is missing.
-    """
-    log = _install_bwrap_log(tmp_path, monkeypatch)
+def test_run_script_sees_the_sandbox_resolv_conf(tmp_path, monkeypatch):
+    """run_script's program reads the sandbox file, not the machine file."""
+    log = _install_seen_log(tmp_path, monkeypatch)
     code, found = egress_probe.run_script("print('ok')\n", set())
     assert code == 0, found
     assert found == []
-    _assert_kind_binds_sandbox_resolv(log, "other")
+    _assert_kind_sees_sandbox_resolv(log, "other")
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="bwrap --unshare-net is Linux")
-def test_prove_isolation_places_its_own_resolv_bind(tmp_path, monkeypatch):
-    """prove_isolation's own argv carries the bind, separate from run_script."""
-    log = _install_bwrap_log(tmp_path, monkeypatch)
+def test_prove_isolation_sees_the_sandbox_resolv_conf(tmp_path, monkeypatch):
+    """prove_isolation's own sandbox reads the sandbox file."""
+    log = _install_seen_log(tmp_path, monkeypatch)
     code = egress_probe.prove_isolation()
     assert code == 0
-    _assert_kind_binds_sandbox_resolv(log, "other")
+    _assert_kind_sees_sandbox_resolv(log, "other")
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="bwrap --unshare-net is Linux")
-def test_run_pytest_places_its_own_resolv_bind(tmp_path, monkeypatch):
-    """The pytest invocation inside run_pytest carries its own bind.
+def test_run_pytest_sees_the_sandbox_resolv_conf(tmp_path, monkeypatch):
+    """The pytest process inside run_pytest reads its own sandbox file.
 
-    prove_isolation runs first and has a bind of its own; this checks the
-    later argv, the one that launches pytest.
+    prove_isolation runs first. This checks the later sandbox, the one
+    that launches pytest.
     """
-    log = _install_bwrap_log(tmp_path, monkeypatch)
-    with tempfile.TemporaryDirectory(prefix="probe-10358-", dir="/var/tmp") as raw:
+    log = _install_seen_log(tmp_path, monkeypatch)
+    with tempfile.TemporaryDirectory(prefix="probe-10361-", dir="/var/tmp") as raw:
         tiny_dir = Path(raw)
         (tiny_dir / "tiny_test.py").write_text(
             "def test_quiet():\n    pass\n", encoding="utf-8")
         code = egress_probe.run_pytest(tiny_dir, ["tiny_test.py"], set())
     assert code == 0
-    _assert_kind_binds_sandbox_resolv(log, "pytest")
+    _assert_kind_sees_sandbox_resolv(log, "pytest")
