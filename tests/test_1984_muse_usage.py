@@ -7,7 +7,20 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from swarph_cli.commands.usage import run_usage
-from tests.system_generations import system_provides_generations
+
+
+def _system_provides_generations() -> bool:
+    """Load the probe by path. CI collects tests without a ``tests`` package."""
+    fn = getattr(_system_provides_generations, "_fn", None)
+    if fn is None:
+        import importlib.util
+        path = os.path.join(os.path.dirname(__file__), "system_generations.py")
+        spec = importlib.util.spec_from_file_location("_system_generations_probe", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fn = module.system_provides_generations
+        _system_provides_generations._fn = fn
+    return fn()
 
 
 @pytest.fixture
@@ -100,7 +113,7 @@ def test_failed_read_keeps_prior_bytes(command, case, reason, monkeypatch, capsy
     # rc 1 is the generation-commit contract. Where this system cannot
     # fsync a directory and take a file lock, the pre-generation sync
     # still leaves the prior bytes and commits nothing; its rc stays 0.
-    supported = system_provides_generations()
+    supported = _system_provides_generations()
     assert sync() == (0 if case == "absent" or not supported else 1)
     assert reason in capsys.readouterr().out
     assert out.read_bytes() == b"untouched\n"
@@ -169,7 +182,7 @@ def test_malformed_idle_keeps_good_bytes(command, change, tmp_path):
     stub(f"print({json.dumps(idle)!r})")
     # rc 1 only where this system can fsync a directory and take a file lock.
     # The prior bytes stay either way. The product's own answer is not consulted.
-    supported = system_provides_generations()
+    supported = _system_provides_generations()
     assert sync() == (1 if supported else 0)
     assert out.read_bytes() == prior
     if not supported:
@@ -191,7 +204,7 @@ def test_idle_keeps_unusable_prior_bytes(command, bad_prior, tmp_path):
     out.parent.mkdir()
     out.write_bytes(bad_prior)
     stub('print(\'{"schemaVersion":1,"allowance":null,"reason":"idle","hint":null}\')')
-    supported = system_provides_generations()
+    supported = _system_provides_generations()
     assert sync() == (1 if supported else 0)
     assert out.read_bytes() == bad_prior
     assert not (tmp_path / "usage" / "generations.db").exists()

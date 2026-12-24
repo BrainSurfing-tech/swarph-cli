@@ -38,7 +38,20 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from swarph_cli.usage import generation as gen  # noqa: E402
-from tests.system_generations import system_provides_generations  # noqa: E402
+
+
+def _system_provides_generations() -> bool:
+    """Load the probe by path. CI collects tests without a ``tests`` package."""
+    fn = getattr(_system_provides_generations, "_fn", None)
+    if fn is None:
+        import importlib.util
+        path = Path(__file__).resolve().parent / "system_generations.py"
+        spec = importlib.util.spec_from_file_location("_system_generations_probe", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fn = module.system_provides_generations
+        _system_provides_generations._fn = fn
+    return fn()
 
 # These tests do not commit a generation, so they still run where this
 # system cannot open and fsync a directory and take a file lock. Everything
@@ -61,7 +74,7 @@ _RUNS_WITHOUT_GENERATIONS = {
 
 @pytest.fixture(autouse=True)
 def _skip_where_generations_are_not_provided(request):
-    if system_provides_generations():
+    if _system_provides_generations():
         return
     base = getattr(request.node, "originalname", None) or request.node.name.split("[", 1)[0]
     if base in _RUNS_WITHOUT_GENERATIONS:
@@ -75,7 +88,7 @@ def _skip_where_generations_are_not_provided(request):
 
 def test_product_generation_support_matches_the_system():
     """Never skipped. A false product answer fails where the system can commit."""
-    assert gen.generations_supported() is system_provides_generations()
+    assert gen.generations_supported() is _system_provides_generations()
 
 SRC = str(Path(__file__).resolve().parents[1] / "src")
 GEN_LINE = re.compile(
