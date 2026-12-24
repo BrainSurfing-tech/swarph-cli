@@ -502,14 +502,8 @@ def _read_json_line(stream, buf: bytearray, deadline: float) -> "dict | None":
         del buf[: nl + 1]
         return _decode_json_dict_line(raw_line)
 
-    # Non-POSIX fallback: bounded readline on binary stream.
-    try:
-        raw = stream.readline(_MAX_APP_SERVER_LINE_BYTES + 1)
-    except OSError:
+    if os.name != "posix":
         return None
-    if time.monotonic() >= deadline or not raw or not raw.endswith(b"\n"):
-        return None
-    return _decode_json_dict_line(raw[:-1])
 
 
 def _windows_from_app_server_snapshot(snapshot: dict) -> dict:
@@ -598,6 +592,10 @@ def read_app_server_rate_limits(
         or not math.isfinite(float(timeout))
         or float(timeout) <= 0
     ):
+        return None
+    if os.name != "posix":
+        # The direct app-server reading is POSIX-only for now; callers fall
+        # back to the rollout reading with its source named.
         return None
     deadline = time.monotonic() + float(timeout)
     spawn_kwargs: dict = {

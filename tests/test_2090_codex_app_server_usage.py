@@ -63,6 +63,9 @@ def _assert_pid_reaped(pidfile: Path) -> None:
         os.kill(pid, 0)
 
 
+@pytest.mark.skipif(
+    os.name != "posix", reason="direct app-server reading is POSIX-only"
+)
 def test_app_server_happy_path_privacy_and_protocol(tmp_path: Path, capsys) -> None:
     log_path = tmp_path / "rpc.log"
     pid_path = tmp_path / "codex.pid"
@@ -181,6 +184,9 @@ def test_app_server_happy_path_privacy_and_protocol(tmp_path: Path, capsys) -> N
     _assert_pid_reaped(pid_path)
 
 
+@pytest.mark.skipif(
+    os.name != "posix", reason="direct app-server reading is POSIX-only"
+)
 def test_app_server_rate_limits_by_limit_id_codex_fallback(tmp_path: Path) -> None:
     fake_codex = _make_fake_codex(
         tmp_path,
@@ -291,6 +297,9 @@ def test_method_allowlist_enforcement() -> None:
     assert notif_bytes == b'{"method":"initialized"}\n'
 
 
+@pytest.mark.skipif(
+    os.name != "posix", reason="direct app-server reading is POSIX-only"
+)
 @pytest.mark.parametrize(
     ("mode", "timeout"),
     [
@@ -574,6 +583,9 @@ def test_app_server_failure_with_empty_sessions_writes_nothing(tmp_path: Path) -
     assert not usage_dir.exists()
 
 
+@pytest.mark.skipif(
+    os.name != "posix", reason="direct app-server reading is POSIX-only"
+)
 def test_child_reaped_when_sigterm_ignored_on_timeout(tmp_path: Path) -> None:
     pid_path = tmp_path / "stubborn.pid"
     fake_codex = _make_fake_codex(
@@ -598,6 +610,9 @@ def test_child_reaped_when_sigterm_ignored_on_timeout(tmp_path: Path) -> None:
     _assert_pid_reaped(pid_path)
 
 
+@pytest.mark.skipif(
+    os.name != "posix", reason="direct app-server reading is POSIX-only"
+)
 def test_child_reaped_on_malformed_json_even_if_sleeping(tmp_path: Path) -> None:
     pid_path = tmp_path / "bad-sleeper.pid"
     fake_codex = _make_fake_codex(
@@ -624,6 +639,9 @@ def test_child_reaped_on_malformed_json_even_if_sleeping(tmp_path: Path) -> None
     _assert_pid_reaped(pid_path)
 
 
+@pytest.mark.skipif(
+    os.name != "posix", reason="direct app-server reading is POSIX-only"
+)
 def test_oserror_strict_propagates_and_wrapper_returns_none(tmp_path: Path) -> None:
     sessions_dir = tmp_path / "sessions"
     _write_stale_rollout(sessions_dir)
@@ -689,6 +707,43 @@ def test_oserror_strict_propagates_and_wrapper_returns_none(tmp_path: Path) -> N
             usage_dir=blocked_usage_dir,
             codex_bin=missing_bin,
             timeout=1.0,
+            now=NOW,
+        )
+        is None
+    )
+
+
+def test_app_server_reading_returns_none_without_spawn_off_posix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Off POSIX no process starts and the reading returns None at once.
+
+    Runs everywhere: on POSIX the module under test alone sees a stand-in
+    ``os`` with ``name == "nt"`` (the real ``os`` module is never mutated),
+    while a tripwire ``subprocess`` stand-in fails the test if anything
+    tries to spawn.
+    """
+    import subprocess as real_subprocess
+    import types
+
+    if os.name == "posix":
+        fake_os = types.ModuleType("fake_os_for_codex_reader")
+        fake_os.__dict__.update(os.__dict__)
+        fake_os.name = "nt"
+        monkeypatch.setattr(codex_reader, "os", fake_os)
+    tripwire_subprocess = types.ModuleType("tripwire_subprocess_for_codex_reader")
+    tripwire_subprocess.__dict__.update(real_subprocess.__dict__)
+
+    def _must_not_spawn(*args, **kwargs):
+        raise AssertionError("read_app_server_rate_limits must not spawn off POSIX")
+
+    tripwire_subprocess.Popen = _must_not_spawn
+    monkeypatch.setattr(codex_reader, "subprocess", tripwire_subprocess)
+
+    assert (
+        codex_reader.read_app_server_rate_limits(
+            codex_bin=tmp_path / "unused-codex-bin",
+            timeout=5.0,
             now=NOW,
         )
         is None
