@@ -259,9 +259,10 @@ def test_2181_good_symlink_records(tmp_path, capsys):
 
 
 def test_2181_symlink_refused_when_not_posix(tmp_path, monkeypatch):
-    # Runs everywhere: only os.name is simulated ("nt"); the link and the
-    # target are real, on posix machinery. The product refuses every link
-    # off-posix before any ownership check.
+    # Runs everywhere. On a real non-posix runner the link and the refusal
+    # are the real case (no simulation); the simulated os.name stands in
+    # only where the runner may not be one (posix), per lab after #10256.
+    # The product refuses every link off-posix before any ownership check.
     from swarph_cli.usage import capacity as capacity2181
     directory = tmp_path / "usage"
     directory.mkdir()
@@ -278,10 +279,11 @@ def test_2181_symlink_refused_when_not_posix(tmp_path, monkeypatch):
         os.symlink(str(target), link)
     except (OSError, NotImplementedError) as exc:
         pytest.skip(f"symlink creation unavailable: {exc}")
-    monkeypatch.setattr(capacity2181.os, "name", "nt")
+    if os.name == "posix":
+        monkeypatch.setattr(capacity2181.os, "name", "nt")
     with pytest.raises(ValueError):
         capacity2181._snapshot(link)
-    # Control under the same simulation: a non-link still reads.
+    # Control under the same conditions: a non-link still reads.
     regular = directory / "claude.json"
     _doc2181(directory, "claude.json")
     with capacity2181._snapshot(regular) as source:
