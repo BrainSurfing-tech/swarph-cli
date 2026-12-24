@@ -148,6 +148,11 @@ _JWT_ONCE_RE = re.compile(
     r"(?<![A-Za-z0-9_\-])(?=([A-Za-z0-9_\-]*?)\beyJ)\1"
     r"eyJ[A-Za-z0-9_\-]{4,}\.eyJ[A-Za-z0-9_\-]{4,}(?:\.[A-Za-z0-9_\-]{4,})?\b"
 )
+# A JWT after a written-out \n, \r or \t. Each start needs a backslash, which no JWT
+# contains, so no character is scanned from two starts.
+_JWT_AFTER_ESCAPE_RE = re.compile(
+    r"eyJ(?<=\\[nrt]eyJ)[A-Za-z0-9_\-]{4,}\.eyJ[A-Za-z0-9_\-]{4,}(?:\.[A-Za-z0-9_\-]{4,})?"
+)
 _BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)(?!\[REDACTED)[A-Za-z0-9\-._~+/]{12,}=*")
 
 # URI & DSN credentials
@@ -199,7 +204,8 @@ _GLUED_PROVIDER_RE = re.compile(
     r"|g(?:(?<=\wg)ithub_pat_|h(?:(?<=\wgh)(?<![a-zA-Z]gh)|(?<=\\[nrt]gh))[opusr]_)"
     r"(?P<GITHUB_TOKEN>[A-Za-z0-9_]{20,})"
     r"|sk-(?<=\wsk-)(?:"
-    r"ant-(?:(?=(?:api03|admin01|sid01)-)|(?<![a-zA-Z]sk-ant-)|(?<=\\[nrt]sk-ant-))"
+    # Versioned forms named in Anthropic's documentation or in its Claude Code client.
+    r"ant-(?:(?=(?:api|admin|sid|oat|ort|apst)[0-9]{2}-)|(?<![a-zA-Z]sk-ant-)|(?<=\\[nrt]sk-ant-))"
     r"(?P<ANTHROPIC_KEY>[A-Za-z0-9_-]{8,})"
     r"|(?:(?:proj-|svcacct-)|(?<![a-zA-Z0-9]sk-)|(?<=\\[nrt]sk-))(?!ant-)(?P<API_KEY>[A-Za-z0-9_-]{16,}))"
     r"|xai-(?:(?<=\wxai-)(?<![a-zA-Z]xai-)|(?<=\\[nrt]xai-))(?P<XAI_KEY>[A-Za-z0-9_-]{16,})"
@@ -524,9 +530,10 @@ def _apply_redaction_layers(text: str, *, custom_rules=None) -> str:
     out = _replace_standalone_tokens(out)
     out = _GCP_FINAL_RE.sub("[REDACTED:GCP_API_KEY]", out)
 
-    # The extra pass only replaces literal text between main's redaction
-    # markers. It cannot preempt, overlap or relabel an earlier replacement.
-    return _replace_glued_provider_keys(out)
+    # The extra passes only replace literal text between main's redaction
+    # markers. They cannot preempt, overlap or relabel an earlier replacement.
+    out = _replace_glued_provider_keys(out)
+    return _JWT_AFTER_ESCAPE_RE.sub("[REDACTED:JWT]", out)
 
 
 def redact_text_forced(
@@ -568,6 +575,9 @@ def redact_text(
     - every value stays in the path of a URL with a dotted host name, and before a "."
       that is followed by anything but white space, the end of the text, a closing
       quote or bracket, or an escaped newline ("X.json", "X...", "**X.**").
+
+    A JWT stays when a letter, digit or "_" stands directly before it; a written-out
+    ``\\n``, ``\\r`` or ``\\t`` before it is fine.
 
     Returns the redacted string, or None if text is None.
     If opt_out is True or SWARPH_REDACT_OPTOUT is set, records an audit event and returns text unchanged.
