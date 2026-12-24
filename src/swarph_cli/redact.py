@@ -207,8 +207,7 @@ _GLUED_PROVIDER_RE = re.compile(
     r"|g(?:(?<=\wg)ithub_pat_|h(?:(?<=\wgh)(?<![a-zA-Z]gh)|(?<=\\[nrt]gh))[opusr]_)"
     r"(?P<GITHUB_TOKEN>[A-Za-z0-9_]{20,})"
     r"|sk-(?<=\wsk-)(?:"
-    # Versioned forms named in Anthropic's documentation or in its Claude Code client.
-    r"ant-(?:(?=(?:api|admin|sid|oat|ort|apst)[0-9]{2}-)|(?<![a-zA-Z]sk-ant-)|(?<=\\[nrt]sk-ant-))"
+    r"ant-(?:(?=(?:api03|admin01|sid01)-)|(?<![a-zA-Z]sk-ant-)|(?<=\\[nrt]sk-ant-))"
     r"(?P<ANTHROPIC_KEY>[A-Za-z0-9_-]{8,})"
     r"|(?:(?:proj-|svcacct-)|(?<![a-zA-Z0-9]sk-)|(?<=\\[nrt]sk-))(?!ant-)(?P<API_KEY>[A-Za-z0-9_-]{16,}))"
     r"|xai-(?:(?<=\wxai-)(?<![a-zA-Z]xai-)|(?<=\\[nrt]xai-))(?P<XAI_KEY>[A-Za-z0-9_-]{16,})"
@@ -216,18 +215,24 @@ _GLUED_PROVIDER_RE = re.compile(
     r"|xox(?:(?<=\wxox)(?<![a-zA-Z]xox)|(?<=\\[nrt]xox))[baprs]-(?P<SLACK_TOKEN>[A-Za-z0-9-]{8,})"
     r"|A[KS]IA(?:(?<=\wA[KS]IA)(?<![a-zA-Z]A[KS]IA)|(?<=\\[nrt]A[KS]IA))(?P<AWS_KEY>[A-Z0-9]{16})"
 )
+# Every versioned form named in Anthropic's documentation or in its Claude Code client.
+# A pattern of its own: in the one above, its body could take in a key that is cut today.
+_GLUED_ANTHROPIC_RE = re.compile(
+    r"\[REDACTED:[^\[\]\s]*\]"
+    r"|sk-(?<=\wsk-)ant-(?=(?:api|admin|sid|oat|ort|apst)[0-9]{2}-)(?P<ANTHROPIC_KEY>[A-Za-z0-9_-]{8,})"
+)
 _GLUED_PROVIDER_PREFIXES = (
     "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "xai-", "AIza", "xox", "AKIA", "ASIA",
 )
 
 
-def _replace_glued_provider_keys(text: str) -> str:
+def _replace_glued_provider_keys(text: str, pattern=_GLUED_PROVIDER_RE) -> str:
     if not any(prefix in text for prefix in _GLUED_PROVIDER_PREFIXES):
         return text
 
     parts: list[str] = []
     copied_until = 0
-    for match in _GLUED_PROVIDER_RE.finditer(text):
+    for match in pattern.finditer(text):
         label = match.lastgroup
         if label is None:  # An existing marker, not a key.
             continue
@@ -532,13 +537,22 @@ def _apply_redaction_layers(text: str, *, custom_rules=None) -> str:
     out = _replace_standalone_tokens(out)
     out = _GCP_FINAL_RE.sub("[REDACTED:GCP_API_KEY]", out)
 
-    # The extra passes only replace literal text between main's redaction
-    # markers. They cannot preempt, overlap or relabel an earlier replacement.
-    out = _replace_glued_provider_keys(out)
-    out = _JWT_AFTER_ESCAPE_RE.sub("[REDACTED:JWT]", out)
-    # Last, so that every known class keeps its marker: callers may decide by the class,
-    # not only by the text. secret_guard lets an id pass if HIGH_ENTROPY is all it finds.
-    return _replace_standalone_tokens(out, _URLSAFE_RUN_RE, _holds_urlsafe_token)
+    # The extra pass only replaces literal text between main's redaction
+    # markers. It cannot preempt, overlap or relabel an earlier replacement.
+    return _apply_added_passes(_replace_glued_provider_keys(out))
+
+
+def _apply_added_passes(text: str) -> str:
+    """Passes added by card #1690. They see only what the passes above left.
+
+    A new pattern goes here, not into one of those above, so that nothing they cut is
+    kept and no class is lost. Callers may decide by the class, not only by the text:
+    secret_guard lets an id pass if HIGH_ENTROPY is all it finds. So the check that
+    gives this class comes last.
+    """
+    text = _replace_glued_provider_keys(text, _GLUED_ANTHROPIC_RE)
+    text = _JWT_AFTER_ESCAPE_RE.sub("[REDACTED:JWT]", text)
+    return _replace_standalone_tokens(text, _URLSAFE_RUN_RE, _holds_urlsafe_token)
 
 
 def redact_text_forced(
@@ -583,7 +597,8 @@ def redact_text(
       quote or bracket, or an escaped newline ("X.json", "X...", "**X.**").
 
     A JWT stays when a letter, digit or "_" stands directly before it; a written-out
-    ``\\n``, ``\\r`` or ``\\t`` before it is fine.
+    ``\\n``, ``\\r`` or ``\\t`` before it is fine. A known key can stay, whole or in part,
+    when a letter outside ASCII, such as "é", stands directly behind it.
 
     Returns the redacted string, or None if text is None.
     If opt_out is True or SWARPH_REDACT_OPTOUT is set, records an audit event and returns text unchanged.

@@ -6,6 +6,7 @@ failing test prints no value.
 from __future__ import annotations
 
 import base64
+from collections import Counter
 import json
 from pathlib import Path
 import random
@@ -183,6 +184,93 @@ def test_the_url_safe_check_never_takes_the_class_of_a_known_key(name, monkeypat
     before = [known(t) for t in texts]
     assert sum(map(len, before)) > 0
     assert sum(a != b for a, b in zip(before, now)) == 0
+
+
+# A second key glued behind a first one, in the ways the passes of main find it.
+_SECOND = {
+    "GITHUB_TOKEN": [("0", "gh" + "p_" + "m" * 36), ("_", "github" + "_pat_" + "m" * 40)],
+    "GCP_API_KEY": [("0", "AI" + "za" + "m" * 35), ("_", "AI" + "za" + "m" * 35)],
+    "AWS_KEY": [("0", "AK" + "IA" + "M" * 16), ("_", "AS" + "IA" + "M" * 16)],
+    "API_KEY": [("-", "sk-" + "proj-" + "m" * 20), ("-", "x" + "ai-" + "m" * 20)],
+    "SLACK_TOKEN": [("-", "xox" + "b-" + "m" * 20)],
+    "JWT": [("-", "ey" + "J" + "m" * 9 + ".ey" + "J" + "m" * 9 + "." + "m" * 9)],
+}
+
+
+@pytest.mark.parametrize("marker", _SECOND)
+@pytest.mark.parametrize("form", ["api01", "api02", "oat01", "ort01", "apst01", "sid02", "admin02"])
+def test_a_new_form_never_swallows_the_key_glued_behind_it(form, marker, capsys):
+    label = secret_guard._CLASS_BY_MARKER[marker]
+    for joint, second in _SECOND[marker]:
+        for edge in ("-é", "-я", "-中", "-ß", "-é."):
+            text = f"look at fieldsk-ant-{form}-" + "m" * 12 + joint + second + edge
+            left = edge if joint != "-" else edge[1:]  # these keys may hold a "-" and take it along
+            assert redact_text(text) == f"look at field[REDACTED:ANTHROPIC_KEY][REDACTED:{marker}]{left}"
+            assert label in _hook(text, capsys)
+
+
+def test_a_key_inside_a_jwt_shape_keeps_its_class():
+    text = "log\\ney" + "J" + "m" * 9 + ".ey" + "J" + "m" * 9 + "7gh" + "p_" + "m" * 36
+    assert redact_text(text) == "log\\n[REDACTED:JWT][REDACTED:GITHUB_TOKEN]"
+
+
+def _glued_texts(count: int) -> list[str]:
+    """Invented keys glued to each other, to words, ids and letters outside ASCII."""
+    rng = random.Random(10322)
+    url_safe = _ALNUM + "-_"
+
+    def body(alphabet: str, low: int, high: int) -> str:
+        size = rng.randint(low, high)
+        return rng.choice("mQ7") * size if rng.random() < 0.3 else "".join(rng.choices(alphabet, k=size))
+
+    def key() -> str:
+        return rng.choice([
+            lambda: "sk-ant-" + rng.choice(["api01-", "api03-", "oat01-", "ort01-", "sid02-", ""]) + body(url_safe, 6, 60),
+            lambda: "sk-ant-" + rng.choice(["api02-", "apst01-", "admin02-"]) + body(url_safe, 6, 60),
+            lambda: rng.choice(["gh" + "p_", "github" + "_pat_"]) + body(_ALNUM, 18, 40),
+            lambda: rng.choice(["sk-", "sk-" + "proj-", "x" + "ai-"]) + body(url_safe, 14, 50),
+            lambda: "AI" + "za" + body(url_safe, 34, 36),
+            lambda: "xox" + "b-" + body(_ALNUM + "-", 7, 40),
+            lambda: "AK" + "IA" + body(string.ascii_uppercase, 16, 16),
+            lambda: "ey" + "J" + body(url_safe, 4, 30) + ".ey" + "J" + body(url_safe, 4, 60),
+            lambda: "password=" + body(url_safe, 6, 50),
+            lambda: body(url_safe, 30, 64),
+        ])()
+
+    texts = []
+    for _ in range(count):
+        text = "look at " + rng.choice(["", "field", "req_", "msg_", "toolu_", "7", "_", "é", "\\n", "-", "/", "key="]) + key()
+        for _ in range(rng.choice([0, 1, 1, 2])):
+            text += rng.choice(["", "0", "_", "-", "x", "é", ".", "=", "\\n", " "]) + key()
+        texts.append(text + rng.choice(["-é", "é", "_é", "-я", "-中", "ß", "-é.", "", "-", ".", '."', "=", "/x", ".json"]) + " merci")
+    return texts
+
+
+def test_the_added_passes_only_add(monkeypatch, capsys):
+    """What the passes of main cut stays cut, with its class, in the text and in the prompt guard."""
+    texts = _glued_texts(8_000)
+
+    def markers(text: str) -> Counter:
+        return Counter(re.findall(r"\[REDACTED:[A-Z_]+", text))
+
+    def shown(text: str) -> str:
+        return re.sub(r"\[REDACTED:[^\]]*\]", "", text)
+
+    def only_drops_characters(before: str, after: str) -> bool:
+        rest = iter(before)
+        return all(ch in rest for ch in after)
+
+    now = [redact_text(t) for t in texts]
+    blocked_now = [bool(_hook(t, capsys)) for t in texts[:2_000]]
+    monkeypatch.setattr(redact, "_apply_added_passes", lambda text: text)
+    main = [redact_text(t) for t in texts]
+    blocked_main = [bool(_hook(t, capsys)) for t in texts[:2_000]]
+
+    assert sum(a != t for a, t in zip(main, texts)) > 4_000 and sum(a != b for a, b in zip(main, now)) > 400
+    assert sum(bool(markers(a) - markers(b)) for a, b in zip(main, now)) == 0
+    assert sum(not only_drops_characters(shown(a), shown(b)) for a, b in zip(main, now)) == 0
+    assert sum(blocked_main) > 1_000
+    assert sum(a and not b for a, b in zip(blocked_main, blocked_now)) == 0
 
 
 def test_one_megabyte_runs_do_not_hang():
