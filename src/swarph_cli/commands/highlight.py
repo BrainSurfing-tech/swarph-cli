@@ -438,6 +438,9 @@ def run_highlight(argv: list) -> int:
                      "until it is drained.")
     else:
         done = f"logged -> TIMELINE.md @ {ts}" + (f" -> {memory}" if memory else "")
+        if not _has_remote(repo):
+            print(f"swarph highlight: no origin remote in {repo} — this commit stays "
+                  "on this machine", file=sys.stderr)
     if not pushing:
         print(done)
         return 0

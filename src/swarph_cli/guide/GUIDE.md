@@ -438,6 +438,8 @@ the symbol directly -- there is no `query` subverb.
 
 `timeline` is the mesh's dated record -- useful before asserting that something has always
 been true. It is DATE-indexed, not a free-text search: every form takes a date, not a topic.
+No output with exit 0 means the range was read and has no entries. Exit 1 means it could not
+be seen: no file, or the newest entry is older than the range. The reason is on stderr.
 For "what does the mesh know about X", use `swarph brain-ask` instead.
 
 ---

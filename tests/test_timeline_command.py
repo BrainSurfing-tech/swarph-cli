@@ -166,3 +166,133 @@ def test_date_only_entries_are_reachable_by_a_since_query(tmp_path):
     assert len(entries) == 2, entries
     assert entries[0].cell == "OMEGA · Genesis"
     assert entries[0].ts == dt.datetime(2026, 3, 19, tzinfo=dt.timezone.utc)
+
+
+# ── #135(a): "no entries" and "cannot see" are different answers ─────────────
+import json
+import subprocess
+
+QUIET = ["range", "2026-07-11", "2026-07-12"]     # inside SAMPLE, no entry in it
+
+
+def _run(argv, capsys):
+    rc = timeline.run_timeline(argv)
+    got = capsys.readouterr()
+    return rc, got.out, got.err
+
+
+@pytest.mark.parametrize("argv", [
+    ["since", "2026-07-16"],
+    ["range", "2026-07-16", "2026-07-20"],
+    ["around", "2026-07-20", "--window", "2d"],
+])
+def test_135_range_after_the_newest_entry_is_blind(argv, tmp_path, monkeypatch, capsys):
+    path = _write(tmp_path)
+    monkeypatch.setenv("SWARPH_TIMELINE", path)
+    rc, out, err = _run(argv, capsys)
+    assert rc == 1 and out == ""
+    assert path in err and "the newest entry is 2026-07-15T08:51Z" in err
+
+
+def test_135_newest_entry_is_by_date_not_by_file_order(tmp_path, monkeypatch, capsys):
+    """Backfilled highlights are appended, so the last line can be an old entry."""
+    p = tmp_path / "TIMELINE.md"
+    p.write_text(SAMPLE + "- 2026-07-01 · **lab-ovh** · backfilled\n", encoding="utf-8")
+    monkeypatch.setenv("SWARPH_TIMELINE", str(p))
+    rc, _, err = _run(["range", "2026-07-14", "2026-07-14"], capsys)
+    assert rc == 0 and "4 entries read" in err
+
+
+def test_135_file_without_entries_is_blind(tmp_path, monkeypatch, capsys):
+    p = tmp_path / "TIMELINE.md"
+    p.write_text("# swarph timeline\n", encoding="utf-8")
+    monkeypatch.setenv("SWARPH_TIMELINE", str(p))
+    rc, out, err = _run(["since", "2026-07-14"], capsys)
+    assert rc == 1 and out == ""
+    assert f"no entries in {p}" in err
+
+
+def test_135_quiet_range_inside_the_file_says_how_much_it_read(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SWARPH_TIMELINE", _write(tmp_path))
+    rc, out, err = _run(QUIET, capsys)
+    assert rc == 0 and out == ""
+    assert "3 entries read" in err
+
+
+def test_135_repo_without_origin_is_named_on_stderr(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SWARPH_TIMELINE", _write(tmp_path))
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    rc, out, err = _run(["since", "2026-07-14"], capsys)
+    assert rc == 0                                # a hit stays a hit
+    assert out == "2026-07-15T08:51Z · gridiron · reaper operational · → [[feedback_y]]\n"
+    assert f"no origin remote seen in {tmp_path.resolve()}" in err
+
+    subprocess.run(["git", "-C", str(tmp_path), "remote", "add", "origin", "x"], check=True)
+    assert _run(["since", "2026-07-14"], capsys) == (0, out, "")
+
+
+def test_135_timeline_still_reads_without_git(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SWARPH_TIMELINE", _write(tmp_path))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    rc, out, err = _run(["since", "2026-07-14"], capsys)
+    assert rc == 0 and "gridiron" in out
+    assert "no origin remote seen" in err
+
+
+def test_135_unreadable_entries_are_counted(tmp_path, monkeypatch, capsys):
+    """The gateway's parse_skipped rule: a heading or prose is not a lost entry."""
+    p = tmp_path / "TIMELINE.md"
+    p.write_text(SAMPLE + "\nprose\n- no cell, no date\n- 2026-13-45 · **c** · bad date\n",
+                 encoding="utf-8")
+    monkeypatch.setenv("SWARPH_TIMELINE", str(p))
+    rc, out, err = _run(["since", "2026-07-14"], capsys)
+    assert rc == 0 and len(out.splitlines()) == 1
+    assert f"2 unreadable entry line(s) skipped in {p}" in err
+
+    _write(tmp_path)
+    assert "skipped in" not in _run(["since", "2026-07-14"], capsys)[2]
+
+
+@pytest.mark.parametrize("name,argv,rc,count", [
+    ("TIMELINE.md", ["since", "2026-07-14"], 0, 1),
+    ("TIMELINE.md", QUIET, 0, 0),
+    ("TIMELINE.md", ["since", "2026-07-16"], 1, 0),
+    ("TIMELINE.md", ["since", "nonsense"], 1, 0),
+    ("TIMELINE.md", ["around", "2026-07-14", "--window", "900000d"], 1, 0),
+    ("TIMELINE.md", ["around", "2026-07-14", "--window", "9999999999d"], 1, 0),
+    ("TIMELINE.md", ["around", "0001-01-02"], 1, 0),
+    ("TIMELINE.md", ["around", "9999-12-30"], 1, 0),
+    ("nope.md", ["since", "2026-07-14"], 1, 0),
+])
+def test_135_json_stdout_is_json_in_every_case(name, argv, rc, count, tmp_path,
+                                               monkeypatch, capsys):
+    _write(tmp_path)
+    path = str(tmp_path / name)
+    monkeypatch.setenv("SWARPH_TIMELINE", path)
+    got_rc, out, err = _run([*argv, "--json"], capsys)
+    assert got_rc == rc
+    assert len(json.loads(out)) == count
+    assert err.startswith("swarph timeline: ")
+    if name == "nope.md":
+        assert path in err
+
+
+def test_135_bytes_that_are_not_utf8_cost_at_most_their_own_line(tmp_path, monkeypatch, capsys):
+    """An entry with one bad byte is still shown; a last line cut inside a character is counted."""
+    p = tmp_path / "TIMELINE.md"
+    p.write_bytes((SAMPLE + "- 2026-07-16 · **c** · caf").encode() + b"\xe9\n- 2026-07-17 \xc2")
+    monkeypatch.setenv("SWARPH_TIMELINE", str(p))
+    rc, out, err = _run(["since", "2026-07-15", "--json"], capsys)
+    assert rc == 0
+    assert [e["text"] for e in json.loads(out)] == [
+        "reaper operational · → [[feedback_y]]", "caf\ufffd"]
+    assert f"1 unreadable entry line(s) skipped in {p}" in err
+
+
+def test_135_newest_entry_without_a_utc_equivalent_is_still_named(tmp_path, monkeypatch, capsys):
+    p = tmp_path / "TIMELINE.md"
+    p.write_text("- 0001-01-01T00:00+05:00 · **c** · typo\n", encoding="utf-8")
+    monkeypatch.setenv("SWARPH_TIMELINE", str(p))
+    rc, out, err = _run(["since", "2026-07-14", "--json"], capsys)
+    assert rc == 1 and json.loads(out) == []
+    assert f"the newest entry is 0001-01-01T00:00+05:00 in {p}" in err
