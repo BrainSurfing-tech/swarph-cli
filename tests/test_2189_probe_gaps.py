@@ -1,7 +1,8 @@
-"""Card #2189. A pytest session must really start, and UDP without connect is seen.
+"""Card #2189. The probe must have looked, and a send is its destination.
 
-On main, python with no pytest module still ends at status 0, and sendto,
-sendmsg and sendmmsg to an unlisted address never appear in the trace.
+A pytest run counts only after the session finishes. The six unconnected
+sends are seen through run_pytest. A resumed send line, every address on
+one sendmmsg, a mapped IPv6 destination, and port 53 are read here.
 """
 import io
 import shlex
@@ -164,7 +165,7 @@ def test_python_without_pytest_ends_status_2(tmp_path, monkeypatch):
     code, err = _pytest(tree, ["tests/test_sample.py"])
     assert code == 2, err
     assert "isolation-unproven:" in err
-    assert "pytest session did not start" in err
+    assert "pytest session did not finish" in err
     assert "No module named pytest" in err
 
 
@@ -182,7 +183,7 @@ def test_pytest_dies_before_session_ends_status_2(tmp_path):
     code, err = _pytest(tree, ["tests/test_sample.py"])
     assert code == 2, err
     assert "isolation-unproven:" in err
-    assert "pytest session did not start" in err
+    assert "pytest session did not finish" in err
     assert "died before session start" in err
 
 
@@ -366,3 +367,142 @@ def test_send_reports_only_the_destination_address():
     ])
     found = egress_probe.violations(zeros, set())
     assert found == ["connect 0.0.0.0", "connect ::"], found
+
+
+_SIX = (
+    ("sendto", "v4", "203.0.113.50"),
+    ("sendto", "v6", "2001:db8::50"),
+    ("sendmsg", "v4", "203.0.113.51"),
+    ("sendmsg", "v6", "2001:db8::51"),
+    ("sendmmsg", "v4", "203.0.113.52"),
+    ("sendmmsg", "v6", "2001:db8::52"),
+)
+
+
+def _as_test(index: int, source: str) -> str:
+    lines = [f"def test_{index}():"]
+    for line in source.splitlines():
+        lines.append(("    " + line) if line.strip() else "")
+    return "\n".join(lines) + "\n"
+
+
+@_LINUX
+def test_six_sends_are_seen_through_run_pytest(tmp_path):
+    """The suite job calls run_pytest. Leaving a call out of its list is red."""
+    body = "\n".join(_as_test(i, _udp(call, family, ip))
+                     for i, (call, family, ip) in enumerate(_SIX))
+    tree = _tree(tmp_path, body, name="test_udp.py")
+    code, err = _pytest(tree, ["tests/test_udp.py"])
+    assert code == 1, err
+    for _call, _family, ip in _SIX:
+        assert f"connect {ip}" in err, err
+
+
+@_LINUX
+def test_os_exit_0_before_session_finish_is_status_2(tmp_path):
+    tree = _tree(tmp_path, "import os\ndef test_exit():\n    os._exit(0)\n")
+    code, err = _pytest(tree, ["tests/test_sample.py"])
+    assert code == 2, err
+    assert "pytest session did not finish" in err
+
+
+@_LINUX
+def test_os_exit_1_before_session_finish_is_status_2(tmp_path):
+    tree = _tree(tmp_path, "import os\ndef test_exit():\n    os._exit(1)\n")
+    code, err = _pytest(tree, ["tests/test_sample.py"])
+    assert code == 2, err
+    assert "pytest session did not finish" in err
+
+
+@_LINUX
+def test_pytest_ended_by_a_signal_is_status_2(tmp_path):
+    """trylast runs after the activity plugin, so the mark is already written."""
+    tree = _tree(tmp_path, "def test_ok():\n    assert True\n")
+    (tree / "tests" / "conftest.py").write_text(
+        "import os\n"
+        "import signal\n"
+        "import pytest\n"
+        "@pytest.hookimpl(trylast=True)\n"
+        "def pytest_sessionfinish(session, exitstatus):\n"
+        "    os.kill(os.getpid(), signal.SIGKILL)\n",
+        encoding="utf-8")
+    code, err = _pytest(tree, ["tests/test_sample.py"])
+    assert code == 2, err
+    assert "ended by signal" in err
+
+
+def test_empty_mark_counts_as_none(tmp_path):
+    path = tmp_path / "session.mark"
+    path.write_text("", encoding="utf-8")
+    assert egress_probe._session_started(str(path)) is False
+
+
+# Shape from strace when another thread splits the call. The destination
+# is sin_addr; the two inet_addr values beside it are IP_PKTINFO.
+_RESUMED = "\n".join([
+    '<... sendmmsg resumed>[{msg_hdr={msg_name={sa_family=AF_INET, sin_port=htons(9), '
+    'sin_addr=inet_addr("203.0.113.71")}, msg_control=[{cmsg_level=SOL_IP, '
+    'cmsg_type=IP_PKTINFO, cmsg_data={ipi_spec_dst=inet_addr("198.51.100.18"), '
+    'ipi_addr=inet_addr("198.51.100.19")}}]}}], 1, 0) = 1',
+    '<... sendmsg resumed>{msg_name={sa_family=AF_INET, sin_port=htons(9), '
+    'sin_addr=inet_addr("203.0.113.73")}, msg_control=[{cmsg_level=SOL_IP, '
+    'cmsg_type=IP_PKTINFO, cmsg_data={ipi_spec_dst=inet_addr("198.51.100.21"), '
+    'ipi_addr=inet_addr("198.51.100.22")}}]}, 0) = 1',
+    '<... sendto resumed>"c", 1, 0, {sa_family=AF_INET, sin_port=htons(9), '
+    'sin_addr=inet_addr("203.0.113.72")}, 16) = 1',
+])
+
+
+def test_resumed_send_line_reports_only_the_destination():
+    found = egress_probe.violations(_RESUMED, set())
+    assert found == [
+        "connect 203.0.113.71",
+        "connect 203.0.113.73",
+        "connect 203.0.113.72",
+    ], found
+
+
+# Three messages on one sendmmsg, captured on this host (payload shortened).
+_SENDMMSG_THREE = (
+    'sendmmsg(4, [{msg_hdr={msg_name={sa_family=AF_INET, sin_port=htons(9), '
+    'sin_addr=inet_addr("203.0.113.61")}, msg_namelen=16, '
+    'msg_iov=[{iov_base="c", iov_len=1}], msg_iovlen=1, msg_controllen=0, '
+    'msg_flags=0}, msg_len=1}, {msg_hdr={msg_name={sa_family=AF_INET, '
+    'sin_port=htons(9), sin_addr=inet_addr("203.0.113.62")}, msg_namelen=16, '
+    'msg_iov=[{iov_base="c", iov_len=1}], msg_iovlen=1, msg_controllen=0, '
+    'msg_flags=0}, msg_len=1}, {msg_hdr={msg_name={sa_family=AF_INET, '
+    'sin_port=htons(9), sin_addr=inet_addr("203.0.113.63")}, msg_namelen=16, '
+    'msg_iov=[{iov_base="c", iov_len=1}], msg_iovlen=1, msg_controllen=0, '
+    'msg_flags=0}, msg_len=1}], 3, 0) = 3'
+)
+
+
+def test_sendmmsg_line_reports_first_middle_and_last():
+    found = egress_probe.violations(_SENDMMSG_THREE, set())
+    assert found == [
+        "connect 203.0.113.61",
+        "connect 203.0.113.62",
+        "connect 203.0.113.63",
+    ], found
+
+
+# Captured: sendto of ::ffff:203.0.113.60. strace prints the mapped form.
+_MAPPED_V6 = (
+    'sendto(4, "m", 1, 0, {sa_family=AF_INET6, sin6_port=htons(9), '
+    'sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "::ffff:203.0.113.60", '
+    '&sin6_addr), sin6_scope_id=0}, 28) = 1'
+)
+
+
+def test_mapped_ipv6_destination_is_reported():
+    found = egress_probe.violations(_MAPPED_V6, set())
+    assert found == ["connect ::ffff:203.0.113.60"], found
+
+
+def test_foreign_destination_on_port_53_is_reported():
+    line = (
+        'sendto(3, "q", 1, 0, {sa_family=AF_INET, sin_port=htons(53), '
+        'sin_addr=inet_addr("203.0.113.64")}, 16) = 1'
+    )
+    found = egress_probe.violations(line, set())
+    assert found == ["connect 203.0.113.64"], found
