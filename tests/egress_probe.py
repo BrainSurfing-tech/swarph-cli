@@ -6,12 +6,12 @@
 and fails if strace sees an unlisted IP-literal TCP connect, or an exec
 of curl/wget/ssh/scp to a destination EGRESS.md does not name.
 
-Scope of a connect: IP literals only, IPv4 and IPv6. A hostname lookup
-shows up as a connect to the stub resolver (127.0.0.53); that is not a
-violation, because the allowlist holds names and the trace holds an IP,
-so a listed urlopen and an unlisted hostname cannot be told apart.
-Loopback addresses are ignored. Exec of curl/wget/ssh/scp is judged from
-the destination written in its argv.
+Scope of a connect: IP literals only, IPv4 and IPv6. The sandbox binds
+its own resolv.conf naming 127.0.0.53 over the machine file, so a
+hostname lookup connects to that stub on every machine. Loopback is
+not a route out. The allowlist is unchanged: a connect to any other
+address, including an explicit DNS server, is still listed. Exec of
+curl/wget/ssh/scp is judged from the destination written in its argv.
 
 The operator's live gateway URL is unset inside the suite so a
 developer machine does not dial it. Isolation is real only when the
@@ -409,6 +409,21 @@ def violations(trace: str, allowed: set[str]) -> list[str]:
     return list(dict.fromkeys(found))
 
 
+def _sandbox_resolv_bind(work: str) -> list[str]:
+    """Bind a resolv.conf that names only 127.0.0.53 over the machine file.
+
+    glibc connects to nameserver lines in the order the file lists them.
+    After ``--ro-bind / /`` this bind is the file the sandbox reads.
+    Where ``/etc/resolv.conf`` is a symlink, bubblewrap mounts this file
+    on the link's target; the path stays a link and a read through it
+    returns this file.
+    """
+    path = os.path.join(work, "resolv.conf")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("nameserver 127.0.0.53\n")
+    return ["--ro-bind", path, "/etc/resolv.conf"]
+
+
 def _bwrap() -> str | None:
     override = os.environ.get("EGRESS_PROBE_BWRAP")
     if override is not None:
@@ -443,6 +458,7 @@ def run_script(source: str, allowed: set[str]) -> tuple[int, list[str]]:
         cmd = [
             bwrap, "--unshare-user", "--unshare-net", "--die-with-parent",
             "--ro-bind", "/", "/",
+            *_sandbox_resolv_bind(work),
             "--bind", work, work,
             "--dev", "/dev", "--proc", "/proc",
             strace, "-f", "-ttt", "-e", "trace=connect,execve", "-s", "400",
@@ -497,6 +513,7 @@ def prove_isolation() -> int:
         cmd = [
             bwrap, "--unshare-user", "--unshare-net", "--die-with-parent",
             "--ro-bind", "/", "/",
+            *_sandbox_resolv_bind(work),
             "--bind", work, work,
             "--dev", "/dev", "--proc", "/proc",
             strace, "-f", "-ttt", "-e", "trace=connect", "-s", "200",
@@ -559,6 +576,7 @@ def run_pytest(cwd: Path, paths: list[str], allowed: set[str]) -> int:
         cmd = [
             bwrap, "--unshare-user", "--unshare-net", "--die-with-parent",
             "--ro-bind", "/", "/",
+            *_sandbox_resolv_bind(work),
             "--tmpfs", "/tmp",
             "--setenv", "TMPDIR", "/tmp",
             "--bind", work, work,
