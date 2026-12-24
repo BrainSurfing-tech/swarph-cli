@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from swarph_cli.commands.usage import run_usage
-from swarph_cli.usage import generation as gen
+from tests.system_generations import system_provides_generations
 
 
 @pytest.fixture
@@ -97,10 +97,11 @@ def test_failed_read_keeps_prior_bytes(command, case, reason, monkeypatch, capsy
         stub("import time; time.sleep(2)")
     elif case != "absent":
         stub("print(" + repr(json.dumps(sample)) + ")")
-    # rc 1 is the generation-commit contract. Where generations are not
-    # provided, the pre-generation sync still leaves the prior bytes and
-    # commits nothing; its rc stays 0.
-    assert sync() == (0 if case == "absent" or not gen.generations_supported() else 1)
+    # rc 1 is the generation-commit contract. Where this system cannot
+    # fsync a directory and take a file lock, the pre-generation sync
+    # still leaves the prior bytes and commits nothing; its rc stays 0.
+    supported = system_provides_generations()
+    assert sync() == (0 if case == "absent" or not supported else 1)
     assert reason in capsys.readouterr().out
     assert out.read_bytes() == b"untouched\n"
     if case != "absent":
@@ -166,10 +167,12 @@ def test_malformed_idle_keeps_good_bytes(command, change, tmp_path):
     if "omit" in idle:
         del idle[idle.pop("omit")]
     stub(f"print({json.dumps(idle)!r})")
-    # rc 1 only where a generation commit exists. The prior bytes stay either way.
-    assert sync() == (1 if gen.generations_supported() else 0)
+    # rc 1 only where this system can fsync a directory and take a file lock.
+    # The prior bytes stay either way. The product's own answer is not consulted.
+    supported = system_provides_generations()
+    assert sync() == (1 if supported else 0)
     assert out.read_bytes() == prior
-    if not gen.generations_supported():
+    if not supported:
         assert not (tmp_path / "usage" / "generations.db").exists()
         return
     import sqlite3 as _sqlite3
@@ -188,6 +191,7 @@ def test_idle_keeps_unusable_prior_bytes(command, bad_prior, tmp_path):
     out.parent.mkdir()
     out.write_bytes(bad_prior)
     stub('print(\'{"schemaVersion":1,"allowance":null,"reason":"idle","hint":null}\')')
-    assert sync() == (1 if gen.generations_supported() else 0)
+    supported = system_provides_generations()
+    assert sync() == (1 if supported else 0)
     assert out.read_bytes() == bad_prior
     assert not (tmp_path / "usage" / "generations.db").exists()

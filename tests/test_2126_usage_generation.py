@@ -38,10 +38,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from swarph_cli.usage import generation as gen  # noqa: E402
+from tests.system_generations import system_provides_generations  # noqa: E402
 
-# These tests do not commit a generation, so they still run where the
-# directory-fsync primitive is missing (Windows). Everything else in this
-# file is the generation commit, which that system does not provide.
+# These tests do not commit a generation, so they still run where this
+# system cannot open and fsync a directory and take a file lock. Everything
+# else in this file is the generation commit, which that system does not
+# provide. The decision is that probe, not generations_supported().
 _RUNS_WITHOUT_GENERATIONS = {
     "test_dry_run_writes_no_generation_files",
     "test_sync_loads_pool_map_once",
@@ -53,20 +55,27 @@ _RUNS_WITHOUT_GENERATIONS = {
     "test_canonical_rejects_non_json_cleanly",
     "test_negative_huge_stale_after_hours_refuses_cleanly",
     "test_retired_restore_flags_error_with_no_state_change",
+    "test_product_generation_support_matches_the_system",
 }
 
 
 @pytest.fixture(autouse=True)
 def _skip_where_generations_are_not_provided(request):
-    if gen.generations_supported():
+    if system_provides_generations():
         return
     base = getattr(request.node, "originalname", None) or request.node.name.split("[", 1)[0]
     if base in _RUNS_WITHOUT_GENERATIONS:
         return
     pytest.skip(
-        "usage generation commit needs POSIX directory fsync; "
-        "on this system swarph usage sync keeps the pre-generation refresh and push and commits nothing"
+        "usage generation commit needs a directory that can be opened and "
+        "fsynced and a working file lock; on this system swarph usage sync "
+        "keeps the pre-generation refresh and push and commits nothing"
     )
+
+
+def test_product_generation_support_matches_the_system():
+    """Never skipped. A false product answer fails where the system can commit."""
+    assert gen.generations_supported() is system_provides_generations()
 
 SRC = str(Path(__file__).resolve().parents[1] / "src")
 GEN_LINE = re.compile(
