@@ -533,6 +533,8 @@ def test_show_survives_timer_files_that_crash_the_reader(tmp_path, capsys, kind)
 def test_show_never_reads_a_non_regular_or_huge_timer_file(tmp_path, capsys, kind):
     """Plan-review #9259 (science-claude) N1: a FIFO at the timer path hung show at the open."""
     if kind == "fifo":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("this system has no FIFO (os.mkfifo); a directory and an oversized file still exercise the non-regular guard")
         bad = tmp_path / "timer.fifo"
         os.mkfifo(bad)
     elif kind == "dev_zero":

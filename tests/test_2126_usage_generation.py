@@ -39,6 +39,57 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from swarph_cli.usage import generation as gen  # noqa: E402
 
+
+def _system_provides_generations() -> bool:
+    """Load the probe by path. CI collects tests without a ``tests`` package."""
+    fn = getattr(_system_provides_generations, "_fn", None)
+    if fn is None:
+        import importlib.util
+        path = Path(__file__).resolve().parent / "system_generations.py"
+        spec = importlib.util.spec_from_file_location("_system_generations_probe", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fn = module.system_provides_generations
+        _system_provides_generations._fn = fn
+    return fn()
+
+# These tests do not commit a generation, so they still run where this
+# system cannot open and fsync a directory and take a file lock. Everything
+# else in this file is the generation commit, which that system does not
+# provide. The decision is that probe, not generations_supported().
+_RUNS_WITHOUT_GENERATIONS = {
+    "test_dry_run_writes_no_generation_files",
+    "test_sync_loads_pool_map_once",
+    "test_record_shapes_reject_unknown_and_mixed_fields",
+    "test_unsupported_platform_legacy_sync_and_view_refuse",
+    "test_collect_rows_in_memory_performs_no_usage_file_io",
+    "test_generation_help_documents_unsupported_recovery",
+    "test_reserved_and_hidden_pool_names_refused",
+    "test_canonical_rejects_non_json_cleanly",
+    "test_negative_huge_stale_after_hours_refuses_cleanly",
+    "test_retired_restore_flags_error_with_no_state_change",
+    "test_product_generation_support_matches_the_system",
+}
+
+
+@pytest.fixture(autouse=True)
+def _skip_where_generations_are_not_provided(request):
+    if _system_provides_generations():
+        return
+    base = getattr(request.node, "originalname", None) or request.node.name.split("[", 1)[0]
+    if base in _RUNS_WITHOUT_GENERATIONS:
+        return
+    pytest.skip(
+        "usage generation commit needs a directory that can be opened and "
+        "fsynced and a working file lock; on this system swarph usage sync "
+        "keeps the pre-generation refresh and push and commits nothing"
+    )
+
+
+def test_product_generation_support_matches_the_system():
+    """Never skipped. A false product answer fails where the system can commit."""
+    assert gen.generations_supported() is _system_provides_generations()
+
 SRC = str(Path(__file__).resolve().parents[1] / "src")
 GEN_LINE = re.compile(
     r"swarph usage sync: generation (\S+) seq (\d+) "

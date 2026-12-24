@@ -21,6 +21,19 @@ from pathlib import Path
 from swarph_cli.commands import mesh
 from swarph_cli.scripts import wake_watchdog
 
+# /proc/<pid> is how the leader check reads sockets and start ticks. macOS and
+# Windows have no such directory, so the ss line is never reached.
+_needs_proc = pytest.mark.skipif(
+    not os.path.isdir(f"/proc/{os.getpid()}/fd"),
+    reason="reading a process start tick or its sockets needs /proc/<pid>, which this system does not have",
+)
+# The stand-in leader is a shebang script. Windows CreateProcess rejects it
+# (WinError 193). A real grok client on Windows is an executable image.
+_needs_shebang_client = pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows cannot execute the shebang stand-in for the grok leader client (WinError 193); the client is an executable image",
+)
+
 FAKE_LEADER = r'''
 import json, os, sys, time
 mode = os.environ.get("FAKE_GROK_MODE", "ok")
@@ -217,6 +230,7 @@ def test_missing_registry_named(tmp_path):
     assert sid is None and "missing" in why
 
 
+@_needs_proc
 def test_proc_start_ticks_reads_own_process():
     raw = open(f"/proc/{os.getpid()}/stat").read()
     want = int(raw.rsplit(")", 1)[1].split()[19])
@@ -226,6 +240,7 @@ def test_proc_start_ticks_reads_own_process():
 
 # --- the send -------------------------------------------------------------
 
+@_needs_shebang_client
 def test_success_runs_initialize_load_prompt_and_detaches(cell):
     t0 = time.monotonic()
     assert _send(cell, "full DM body") == (True, "")
@@ -263,6 +278,7 @@ def test_missing_binary_named(cell):
     assert (ok, why) == (False, "grok binary not found on PATH")
 
 
+@_needs_shebang_client
 def test_load_error_named(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "load_error")
     ok, why = _send(cell)
@@ -271,12 +287,14 @@ def test_load_error_named(cell, monkeypatch):
     assert [r["method"] for r in _requests(cell)[1]] == ["initialize", "session/load"]
 
 
+@_needs_shebang_client
 def test_prompt_refusal_named(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "prompt_error")
     ok, why = _send(cell)
     assert not ok and "session/prompt refused" in why and "busy" in why
 
 
+@_needs_shebang_client
 def test_hang_times_out_within_bound(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "hang")
     t0 = time.monotonic()
@@ -285,12 +303,14 @@ def test_hang_times_out_within_bound(cell, monkeypatch):
     assert time.monotonic() - t0 < 1.5 + 6  # timeout plus the terminate wait
 
 
+@_needs_shebang_client
 def test_client_exit_named(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "exit_after_init")
     ok, why = _send(cell)
     assert not ok and "initialize: leader client exited" in why
 
 
+@_needs_shebang_client
 def test_agent_permission_request_is_cancelled_and_flow_continues(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "perm")
     assert _send(cell) == (True, "")
@@ -301,6 +321,7 @@ def test_agent_permission_request_is_cancelled_and_flow_continues(cell, monkeypa
 
 # --- plan-review #9467: admission proof, bounded writes, frame validation --
 
+@_needs_shebang_client
 def test_f1_exit_after_prompt_is_uncertain_not_delivered(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "exit_after_prompt")
     ok, why = _send(cell)
@@ -308,6 +329,7 @@ def test_f1_exit_after_prompt_is_uncertain_not_delivered(cell, monkeypatch):
     assert "exited" in why and "rc=23" in why
 
 
+@_needs_shebang_client
 def test_f1_no_admission_in_window_is_uncertain(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "silent")
     t0 = time.monotonic()
@@ -316,17 +338,20 @@ def test_f1_no_admission_in_window_is_uncertain(cell, monkeypatch):
     assert time.monotonic() - t0 < 0.5 + 6
 
 
+@_needs_shebang_client
 def test_f1_foreign_session_frame_does_not_count_as_admission(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "foreign_only")
     ok, why = _send(cell, _admit=0.5)
     assert ok is None and "no admission of the prompt" in why
 
 
+@_needs_shebang_client
 def test_f1_user_message_echo_counts_as_admission(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "echo")
     assert _send(cell, "x" * 120) == (True, "")
 
 
+@_needs_shebang_client
 def test_f2_blocked_prompt_write_is_bounded_and_uncertain(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "noread")
     t0 = time.monotonic()
@@ -336,12 +361,14 @@ def test_f2_blocked_prompt_write_is_bounded_and_uncertain(cell, monkeypatch):
     assert took < 1.5 + 6  # deadline plus the kill-and-reap
 
 
+@_needs_shebang_client
 def test_f3_non_object_frame_is_a_named_protocol_error(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "nonobject")
     ok, why = _send(cell)
     assert ok is False and "initialize: protocol error: non-object frame list" in why
 
 
+@_needs_shebang_client
 def test_f3_non_object_error_member_is_named(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "load_error_str")
     ok, why = _send(cell)
@@ -359,6 +386,7 @@ def _two_muse_prompts():
     return a, b
 
 
+@_needs_shebang_client
 def test_f1r2_other_prompts_header_chunk_is_not_admission(cell, monkeypatch):
     a, b = _two_muse_prompts()
     monkeypatch.setenv("FAKE_GROK_MODE", "chunk_env")
@@ -367,6 +395,7 @@ def test_f1r2_other_prompts_header_chunk_is_not_admission(cell, monkeypatch):
     assert ok is None and why.startswith("uncertain:")
 
 
+@_needs_shebang_client
 def test_f1r2_stale_queue_entry_of_an_earlier_attempt_is_not_admission(cell, monkeypatch):
     a, _ = _two_muse_prompts()
     monkeypatch.setenv("FAKE_GROK_MODE", "queue_env")
@@ -375,6 +404,7 @@ def test_f1r2_stale_queue_entry_of_an_earlier_attempt_is_not_admission(cell, mon
     assert ok is None and "no admission of the prompt" in why
 
 
+@_needs_shebang_client
 def test_f1r2_each_attempt_gets_its_own_nonce(cell):
     assert _send(cell, "same body") == (True, "")
     assert _send(cell, "same body") == (True, "")
@@ -384,30 +414,35 @@ def test_f1r2_each_attempt_gets_its_own_nonce(cell):
     assert len(prompts) == 2 and prompts[0] != prompts[1]
 
 
+@_needs_shebang_client
 def test_f3r2_matching_id_with_neither_result_nor_error_is_uncertain(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "bare_response")
     ok, why = _send(cell)
     assert ok is None and "neither or both result and error" in why
 
 
+@_needs_shebang_client
 def test_f3r2_malformed_error_after_prompt_is_uncertain_not_refusal(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "prompt_error_array")
     ok, why = _send(cell)
     assert ok is None and "malformed error member" in why
 
 
+@_needs_shebang_client
 def test_f3r2_non_object_prompt_result_is_uncertain(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "result_null")
     ok, why = _send(cell)
     assert ok is None and "not an object" in why
 
 
+@_needs_shebang_client
 def test_f3r2_bool_id_does_not_match_request_one(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "bool_id")
     ok, why = _send(cell, _timeout=1.0)
     assert ok is False and "initialize timed out" in why
 
 
+@_needs_shebang_client
 def test_f3r2_response_without_jsonrpc_version_is_named(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "no_jsonrpc")
     ok, why = _send(cell)
@@ -644,17 +679,20 @@ def test_v3_unreadable_grok_home_is_named(cell, monkeypatch):
     assert ok is False and "unreadable" in why
 
 
+@_needs_shebang_client
 def test_v3_any_exception_after_the_prompt_write_is_uncertain(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "deep")
     ok, why = _send(cell)
     assert ok is None and "RecursionError" in why and "after the prompt write" in why
 
 
+@_needs_shebang_client
 def test_gap_running_text_alone_admits(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "running_only")
     assert _send(cell) == (True, "")
 
 
+@_needs_shebang_client
 def test_gap_cwd_is_passed_to_the_client(cell):
     assert _send(cell) == (True, "")
     start, _ = _requests(cell)
@@ -662,6 +700,7 @@ def test_gap_cwd_is_passed_to_the_client(cell):
 
 
 @pytest.mark.parametrize("mode", ["helper", "helper_ignores_term"])
+@_needs_shebang_client
 def test_gap_client_and_its_helper_are_reaped(cell, monkeypatch, mode):
     import subprocess as sp
     monkeypatch.setenv("FAKE_GROK_MODE", mode)
@@ -685,6 +724,7 @@ def test_gap_client_and_its_helper_are_reaped(cell, monkeypatch, mode):
         raise AssertionError(f"helper {helper} still running")
 
 
+@_needs_shebang_client
 def test_gap_post_prompt_error_with_non_int_code_is_uncertain(cell, monkeypatch):
     monkeypatch.setenv("FAKE_GROK_MODE", "prompt_error_strcode")
     ok, why = _send(cell)
@@ -869,6 +909,7 @@ def test_9483_two_leaders_serving_the_tui_are_not_guessed(topo, tmp_path):
     assert ident is None and "refusing to guess" in why
 
 
+@_needs_proc
 def test_9483_missing_ss_is_refused(tmp_path):
     ident, why = mesh._grok_tui_leader(tmp_path, os.getpid(), _which=lambda n: None)
     assert ident is None and "ss not found" in why
@@ -889,6 +930,7 @@ def test_v4c_send_refuses_before_launch_when_no_leader_serves_the_tui(cell, monk
     ((201, 1), (201, 2)),   # same pid, recycled: a different start time
     ((201, 1), None),       # no leader serves the TUI any more
 ])
+@_needs_shebang_client
 def test_9483_a_changed_leader_identity_is_uncertain(cell, monkeypatch, before, after):
     answers = iter([(before, ""), (after, "" if after else "nothing is connected")])
     monkeypatch.setattr(mesh, "_grok_tui_leader", lambda home, pid: next(answers))
@@ -896,6 +938,7 @@ def test_9483_a_changed_leader_identity_is_uncertain(cell, monkeypatch, before, 
     assert ok is None and "leader changed during the send" in why
 
 
+@_needs_shebang_client
 def test_9483_the_same_leader_identity_is_delivered(cell, monkeypatch):
     answers = iter([((201, 1), ""), ((201, 1), "")])
     monkeypatch.setattr(mesh, "_grok_tui_leader", lambda home, pid: next(answers))
@@ -952,6 +995,7 @@ def test_9486_client_without_a_connection_is_refused(topo):
     assert ok is False and "holds no connection" in why
 
 
+@_needs_shebang_client
 def test_9486_send_stops_before_load_when_the_client_is_not_bound(cell, monkeypatch):
     seen = []
     monkeypatch.setattr(mesh, "_grok_client_bound",
@@ -1034,6 +1078,7 @@ def test_f2_a_child_that_inherits_the_leaders_socket_does_not_block(topo):
     assert why == "" and ident[0] == ld.pid   # the grok leader, not the child
 
 
+@_needs_proc
 def test_f3_an_ss_error_is_named(tmp_path):
     class R:
         returncode, stdout, stderr = 1, "", "Cannot open netlink socket"
