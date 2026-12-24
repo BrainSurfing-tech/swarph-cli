@@ -993,10 +993,13 @@ def run_usage(argv) -> int:
             print("capacity: obligations unavailable for affected pools; no partial counts", file=sys.stderr)
         return int(failed)
     if args.action == "record":
-        from swarph_cli.usage.capacity import record
+        from swarph_cli.usage.capacity import RecordError, record
         directory = _usage_dir(args.state_root)
         try:
             n = record(directory, load_pool_map(directory), datetime.now(timezone.utc))
+        except RecordError as exc:
+            print(f"swarph usage record: pools failed: {', '.join(exc.pools)}", file=sys.stderr)
+            return 1
         except (OSError, ValueError, TypeError, KeyError) as exc:
             print(f"swarph usage record: invalid or unreadable usage data ({type(exc).__name__})", file=sys.stderr)
             return 1
