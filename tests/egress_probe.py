@@ -82,6 +82,14 @@ MUTANTS = {
 
 _CONNECT_IP = re.compile(
     r'inet_addr\("([0-9.]+)"\)|inet_pton\(AF_INET6,\s*"([^"]+)"')
+# Destination sockaddr only. Payload fields (idiag_src, idiag_dst) and
+# control data (ipi_spec_dst, ipi_addr) use a different spelling, so a
+# netlink question's zeros are not a destination. 0.0.0.0 and :: still
+# count when they are sin_addr / sin6_addr.
+_DEST_IP = re.compile(
+    r'sin_addr=inet_addr\("([0-9.]+)"\)'
+    r'|inet_pton\(AF_INET6,\s*"([^"]+)",\s*&sin6_addr\)')
+_SEND_CALL = re.compile(r"\b(?:sendto|sendmmsg|sendmsg)\(")
 # send() on a connected socket carries no address (strace prints NULL)
 # and is not listed, so it cannot add a second finding. prove_isolation
 # watches connect only.
@@ -407,17 +415,27 @@ def _session_started(path: str) -> bool:
         return False
 
 
+def _line_ips(line: str) -> list[str]:
+    """Addresses this line reports.
+
+    connect keeps every address on the line. sendto, sendmsg and
+    sendmmsg report only the destination sockaddr.
+    """
+    pattern = _DEST_IP if _SEND_CALL.search(line) else _CONNECT_IP
+    return [v4 or v6 for v4, v6 in pattern.findall(line)]
+
+
 def violations(trace: str, allowed: set[str]) -> list[str]:
     """Unlisted IP literals (connect, sendto, sendmsg, sendmmsg) and execs.
 
     The probe's own control address is ignored here; the isolation check
     looks at it separately. Loopback, including the stub resolver, is
-    not a route out.
+    not a route out. A send contributes its destination only, so a zero
+    in a netlink question or in IP_PKTINFO is not a route out either.
     """
     found = []
     for line in trace.splitlines():
-        for v4, v6 in _CONNECT_IP.findall(line):
-            ip = v4 or v6
+        for ip in _line_ips(line):
             if _ignored_ip(ip, allowed):
                 continue
             found.append(f"connect {ip}")

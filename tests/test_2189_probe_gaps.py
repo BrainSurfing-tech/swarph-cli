@@ -310,3 +310,59 @@ def test_connected_socket_send_adds_nothing_twice():
     assert [item for item in found if "203.0.113.70" in item] == [
         "connect 203.0.113.70"
     ], found
+
+
+# Hosted run 51665285575, py3.12, egress-probe-trace. ss asks the local
+# kernel over netlink; the zeros are idiag fields, not the destination.
+_NETLINK_V4 = (
+    'sendmsg(3, {msg_name={sa_family=AF_NETLINK, nl_pid=0, nl_groups=00000000}, '
+    'msg_namelen=12, msg_iov=[{iov_base=[{nlmsg_len=72, nlmsg_type=SOCK_DIAG_BY_FAMILY, '
+    'nlmsg_flags=NLM_F_REQUEST|NLM_F_DUMP, nlmsg_seq=123456, nlmsg_pid=0}, '
+    '{sdiag_family=AF_INET, sdiag_protocol=IPPROTO_TCP, idiag_ext=0, '
+    'idiag_states=1<<TCP_CLOSE|1<<TCP_LISTEN, id={idiag_sport=htons(0), '
+    'idiag_dport=htons(0), idiag_src=inet_addr("0.0.0.0"), '
+    'idiag_dst=inet_addr("0.0.0.0"), idiag_if=0, idiag_cookie=[0, 0]}}], '
+    'iov_len=72}], msg_iovlen=1, msg_controllen=0, msg_flags=0}, 0) = 72'
+)
+_NETLINK_V6 = (
+    'sendmsg(3, {msg_name={sa_family=AF_NETLINK, nl_pid=0, nl_groups=00000000}, '
+    'msg_namelen=12, msg_iov=[{iov_base=[{nlmsg_len=72, nlmsg_type=SOCK_DIAG_BY_FAMILY, '
+    'nlmsg_flags=NLM_F_REQUEST|NLM_F_DUMP, nlmsg_seq=123456, nlmsg_pid=0}, '
+    '{sdiag_family=AF_INET6, sdiag_protocol=IPPROTO_TCP, idiag_ext=0, '
+    'idiag_states=1<<TCP_CLOSE|1<<TCP_LISTEN, id={idiag_sport=htons(0), '
+    'idiag_dport=htons(0), inet_pton(AF_INET6, "::", &idiag_src), '
+    'inet_pton(AF_INET6, "::", &idiag_dst), idiag_if=0, idiag_cookie=[0, 0]}}], '
+    'iov_len=72}], msg_iovlen=1, msg_controllen=0, msg_flags=0}, 0) = 72'
+)
+# Captured from strace -s 2000 on this host: destination 203.0.113.50,
+# IP_PKTINFO names 198.51.100.8 and 198.51.100.9.
+_PKTINFO = (
+    'sendmsg(3, {msg_name={sa_family=AF_INET, sin_port=htons(9), '
+    'sin_addr=inet_addr("203.0.113.50")}, msg_namelen=16, '
+    'msg_iov=[{iov_base="payload-203.0.113.77", iov_len=20}], msg_iovlen=1, '
+    'msg_control=[{cmsg_len=28, cmsg_level=SOL_IP, cmsg_type=IP_PKTINFO, '
+    'cmsg_data={ipi_ifindex=if_nametoindex("lo"), '
+    'ipi_spec_dst=inet_addr("198.51.100.8"), ipi_addr=inet_addr("198.51.100.9")}}],'
+    ' msg_controllen=32, msg_flags=0}, 0) = -1 ENETUNREACH (Network is unreachable)'
+)
+
+
+def test_netlink_diag_question_is_not_a_destination():
+    """The artifact's IPv4 and IPv6 netlink questions name no destination."""
+    found = egress_probe.violations(_NETLINK_V4 + "\n" + _NETLINK_V6, set())
+    assert found == []
+
+
+def test_send_reports_only_the_destination_address():
+    """Control data is not the destination. A send to 0.0.0.0 or :: still is."""
+    found = egress_probe.violations(_PKTINFO, set())
+    assert found == ["connect 203.0.113.50"], found
+    zeros = "\n".join([
+        'sendto(3, "z", 1, 0, {sa_family=AF_INET, sin_port=htons(9), '
+        'sin_addr=inet_addr("0.0.0.0")}, 16) = 1',
+        'sendto(3, "z", 1, 0, {sa_family=AF_INET6, sin6_port=htons(9), '
+        'sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "::", &sin6_addr), '
+        'sin6_scope_id=0}, 28) = 1',
+    ])
+    found = egress_probe.violations(zeros, set())
+    assert found == ["connect 0.0.0.0", "connect ::"], found
