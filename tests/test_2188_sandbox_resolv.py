@@ -3,10 +3,13 @@
 On main the probe has no resolv bind. A machine whose file names another
 server is what the sandbox asks, and the cover tests are red there.
 """
+import base64
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -196,3 +199,88 @@ def test_allowlist_has_no_new_resolver_entry():
     assert "168.63.129.16" not in text
     assert "127.0.0.100" not in text
     assert "203.0.113.50" not in text
+
+
+_SANDBOX_RESOLV = b"nameserver 127.0.0.53\n"
+
+
+def _install_bwrap_log(tmp_path: Path, monkeypatch) -> Path:
+    """Record each bwrap argv's resolv bind, then exec the real bwrap."""
+    log = tmp_path / "bwrap-log.txt"
+    real = shutil.which("bwrap")
+    assert real, "bwrap missing"
+    wrapper = tmp_path / "bwrap-wrap"
+    wrapper.write_text(
+        "#!/usr/bin/env python3\n"
+        "import base64, os, sys\n"
+        f"LOG = {str(log)!r}\n"
+        f"REAL = {real!r}\n"
+        "args = sys.argv[1:]\n"
+        "bind = 'missing'\n"
+        "if '/etc/resolv.conf' in args:\n"
+        "    i = args.index('/etc/resolv.conf')\n"
+        "    prev = args[i - 1] if i else ''\n"
+        "    if prev and os.path.isfile(prev):\n"
+        "        bind = base64.b64encode(open(prev, 'rb').read()).decode()\n"
+        "kind = 'pytest' if '-m' in args and 'pytest' in args else 'other'\n"
+        "with open(LOG, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(kind + '\\t' + bind + '\\n')\n"
+        "os.execv(REAL, [REAL, *args])\n",
+        encoding="utf-8")
+    wrapper.chmod(0o700)
+    monkeypatch.setenv("EGRESS_PROBE_BWRAP", str(wrapper))
+    return log
+
+
+def _assert_kind_binds_sandbox_resolv(log: Path, kind: str) -> None:
+    wanted = base64.b64encode(_SANDBOX_RESOLV).decode()
+    rows = []
+    if log.is_file():
+        for line in log.read_text(encoding="utf-8").splitlines():
+            if "\t" not in line:
+                continue
+            got_kind, bind = line.split("\t", 1)
+            if got_kind == kind:
+                rows.append(bind)
+    assert rows, "no bwrap invocation of kind " + kind
+    assert wanted in rows, rows
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="bwrap --unshare-net is Linux")
+def test_run_script_places_its_own_resolv_bind(tmp_path, monkeypatch):
+    """run_script's own argv carries the bind.
+
+    A machine file that already names 127.0.0.53 still leaves this red
+    when that line is removed, because the recorded file is missing.
+    """
+    log = _install_bwrap_log(tmp_path, monkeypatch)
+    code, found = egress_probe.run_script("print('ok')\n", set())
+    assert code == 0, found
+    assert found == []
+    _assert_kind_binds_sandbox_resolv(log, "other")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="bwrap --unshare-net is Linux")
+def test_prove_isolation_places_its_own_resolv_bind(tmp_path, monkeypatch):
+    """prove_isolation's own argv carries the bind, separate from run_script."""
+    log = _install_bwrap_log(tmp_path, monkeypatch)
+    code = egress_probe.prove_isolation()
+    assert code == 0
+    _assert_kind_binds_sandbox_resolv(log, "other")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="bwrap --unshare-net is Linux")
+def test_run_pytest_places_its_own_resolv_bind(tmp_path, monkeypatch):
+    """The pytest invocation inside run_pytest carries its own bind.
+
+    prove_isolation runs first and has a bind of its own; this checks the
+    later argv, the one that launches pytest.
+    """
+    log = _install_bwrap_log(tmp_path, monkeypatch)
+    with tempfile.TemporaryDirectory(prefix="probe-10358-", dir="/var/tmp") as raw:
+        tiny_dir = Path(raw)
+        (tiny_dir / "tiny_test.py").write_text(
+            "def test_quiet():\n    pass\n", encoding="utf-8")
+        code = egress_probe.run_pytest(tiny_dir, ["tiny_test.py"], set())
+    assert code == 0
+    _assert_kind_binds_sandbox_resolv(log, "pytest")
