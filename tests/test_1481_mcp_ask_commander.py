@@ -332,7 +332,7 @@ def test_registered_tool_does_not_echo_a_bearer_in_status(monkeypatch):
     assert out == {"id": 7, "status": "unknown"}
 
 
-# redact_text catches these shapes every time. A bare foreign token it misses 1 time in 5, so the
+# redact_text catches these shapes every time. A bare foreign token it can miss (about 1 in 250), so the
 # bare case is only pinned for the caller's own bearer, which is removed by exact match.
 LEAKY_DETAILS = [
     f"Authorization: Bearer {LEAK}", f"forbidden token={LEAK}", f"bad credential {TOKEN}",
@@ -350,7 +350,7 @@ def test_tool_refusal_detail_carries_no_part_of_a_token(monkeypatch, detail):
 
 def _token_redact_text_misses() -> str:
     from swarph_cli.redact import redact_text
-    for _ in range(5000):  # redact_text misses about 1 in 5 today
+    for _ in range(5000):  # redact_text misses about 1 in 250 (card #1690)
         tok = secrets.token_urlsafe(32)
         if tok in redact_text(f"bad credential {tok}", caller="test"):
             return tok
@@ -760,7 +760,7 @@ def test_check_picks_the_highest_integer_id_and_does_not_crash_on_mixed_ids(monk
     (201, {"id": 7, "status": "pending"}),
     (403, {"detail": "forbidden"}),
     # A gateway that echoes the bearer. redact_text catches the Bearer and key=value shapes
-    # every time but misses ~1 in 5 BARE urlsafe tokens, so the bare shape is not a test.
+    # every time but misses ~1 in 250 BARE urlsafe tokens, so the bare shape is not a test.
     (401, {"detail": f"Authorization: Bearer {TOKEN}"}),
     (503, {"detail": "commander_not_configured"}),
     urllib.error.URLError("down"),

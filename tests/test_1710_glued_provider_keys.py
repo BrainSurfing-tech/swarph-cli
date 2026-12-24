@@ -30,6 +30,38 @@ def test_glued_key_leaves_preceding_text(lead, prefix, body, marker):
     assert redact_text(lead + prefix + body + " end") == f"{lead}[REDACTED:{marker}] end"
 
 
+@pytest.mark.parametrize("form", ["api01", "api02", "api03", "admin01", "sid01", "oat01", "ort01", "apst01"])
+def test_every_versioned_anthropic_form_is_cut_after_a_letter(form):
+    assert redact_text("fieldsk-" + f"ant-{form}-" + "m" * 16 + " end") == "field[REDACTED:ANTHROPIC_KEY] end"
+
+
+@pytest.mark.parametrize("text", ["desk-ant-colony-field-notes-v01", "task-ant-oat-milk-recipe-2026", "risk-ant-api-01-overview"])
+def test_a_name_that_only_looks_like_an_anthropic_form_is_unchanged(text):
+    assert redact_text(text) == text
+
+
+@pytest.mark.parametrize("escape", ["\\n", "\\r", "\\t", "\\r\\n", "\\\\n"])
+@pytest.mark.parametrize("parts", [2, 3])
+def test_jwt_after_a_written_out_escape_is_cut(escape, parts):
+    token = ".".join(["ey" + "J" + "m" * 20, "ey" + "J" + "n" * 30, "p" * 43][:parts])
+    assert redact_text(f'"log": "a{escape}{token}{escape}b"') == f'"log": "a{escape}[REDACTED:JWT]{escape}b"'
+
+
+def test_long_runs_after_a_written_out_escape_do_not_hang():
+    snippet = (
+        "from swarph_cli.redact import redact_text\n"
+        "e = chr(92) + 'neyJ'\n"
+        "for text in (e + 'a' * 1_000_000, e * 200_000, (e + 'aaaa.') * 100_000, e + 'eyJ' * 330_000):\n"
+        "    assert redact_text(text) == text"
+    )
+    subprocess.run(
+        [sys.executable, "-c", snippet],
+        cwd=Path(__file__).resolve().parents[1] / "src",
+        timeout=20,
+        check=True,
+    )
+
+
 def test_glued_key_does_not_preempt_password_assignment():
     key = "sk-" + "ant-api03-" + "m" * 16
     line = "7" + key + "-password=" + "Synthetic-Passphrase"

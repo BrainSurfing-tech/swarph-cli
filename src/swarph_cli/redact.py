@@ -148,6 +148,11 @@ _JWT_ONCE_RE = re.compile(
     r"(?<![A-Za-z0-9_\-])(?=([A-Za-z0-9_\-]*?)\beyJ)\1"
     r"eyJ[A-Za-z0-9_\-]{4,}\.eyJ[A-Za-z0-9_\-]{4,}(?:\.[A-Za-z0-9_\-]{4,})?\b"
 )
+# A JWT after a written-out \n, \r or \t. Each start needs a backslash, which no JWT
+# contains, so no character is scanned from two starts.
+_JWT_AFTER_ESCAPE_RE = re.compile(
+    r"eyJ(?<=\\[nrt]eyJ)[A-Za-z0-9_\-]{4,}\.eyJ[A-Za-z0-9_\-]{4,}(?:\.[A-Za-z0-9_\-]{4,})?"
+)
 _BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)(?!\[REDACTED)[A-Za-z0-9\-._~+/]{12,}=*")
 
 # URI & DSN credentials
@@ -183,6 +188,17 @@ _STANDALONE_CANDIDATE_RE = re.compile(
     r"(?<![A-Za-z0-9/+\-_/.])([A-Za-z0-9/+\-_]{24,}=*)(?![A-Za-z0-9/+\-_/.])"
 )
 
+# A 43-character url-safe value with up to 20 characters glued to it. Longer runs and
+# "+", "/" or "=" are base64 data, "SHA256:" is an SSH fingerprint, "_Z" a C++ symbol.
+_URLSAFE_RUN_RE = re.compile(
+    r"(?<![A-Za-z0-9/+\-_/.])(?<!SHA256:)(?!_Z)([A-Za-z0-9_-]{43,63})"
+    r"(?:(?![A-Za-z0-9/+\-_/.=])|(?==[A-Za-z0-9/+\-_])"
+    # A full stop that ends a sentence, not a dot in a path, host name or file name.
+    r"|(?=\.(?:\s|\Z|[\"'`”’»)\]}>]|\\+[nr\"'])))"
+)
+# The pieces of a run: a hex id, a word, capitals or a number, with the separators before it.
+_RUN_PIECE_RE = re.compile(r"([-_]*)(?:[0-9a-fA-F]{7,}|[A-Z]?[a-z]+|[A-Z]+|[0-9]+)")
+
 # A new start follows a word character. Check the left context after the
 # literal prefix so the regex can skip to a possible prefix first.
 _GLUED_PROVIDER_RE = re.compile(
@@ -199,18 +215,24 @@ _GLUED_PROVIDER_RE = re.compile(
     r"|xox(?:(?<=\wxox)(?<![a-zA-Z]xox)|(?<=\\[nrt]xox))[baprs]-(?P<SLACK_TOKEN>[A-Za-z0-9-]{8,})"
     r"|A[KS]IA(?:(?<=\wA[KS]IA)(?<![a-zA-Z]A[KS]IA)|(?<=\\[nrt]A[KS]IA))(?P<AWS_KEY>[A-Z0-9]{16})"
 )
+# Every versioned form named in Anthropic's documentation or in its Claude Code client.
+# A pattern of its own: in the one above, its body could take in a key that is cut today.
+_GLUED_ANTHROPIC_RE = re.compile(
+    r"\[REDACTED:[^\[\]\s]*\]"
+    r"|sk-(?<=\wsk-)ant-(?=(?:api|admin|sid|oat|ort|apst)[0-9]{2}-)(?P<ANTHROPIC_KEY>[A-Za-z0-9_-]{8,})"
+)
 _GLUED_PROVIDER_PREFIXES = (
     "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "xai-", "AIza", "xox", "AKIA", "ASIA",
 )
 
 
-def _replace_glued_provider_keys(text: str) -> str:
+def _replace_glued_provider_keys(text: str, pattern=_GLUED_PROVIDER_RE) -> str:
     if not any(prefix in text for prefix in _GLUED_PROVIDER_PREFIXES):
         return text
 
     parts: list[str] = []
     copied_until = 0
-    for match in _GLUED_PROVIDER_RE.finditer(text):
+    for match in pattern.finditer(text):
         label = match.lastgroup
         if label is None:  # An existing marker, not a key.
             continue
@@ -403,13 +425,35 @@ def _replace_scheme_credentials(text: str) -> str:
     return "".join(out_parts)
 
 
-def _replace_standalone_tokens(text: str) -> str:
+def _holds_urlsafe_token(run: str) -> bool:
+    """True if run holds a bare 43-character secrets.token_urlsafe(32) value.
+
+    :func:`_is_standalone_secret` refuses about 21% of these values: 14% have more
+    than two ``-``/``_`` and 8% fewer than four digits (its entropy limit refuses
+    almost none). Names need those two limits, so this counts pieces instead: a name
+    is made of whole words, while a random value changes between lower case, capitals
+    and digits about every two characters.
+
+    About 0.4% of the values have fewer than 14 pieces and stay. Asking for 13 would
+    leave 0.15%, but ordinary names reach 13, for example
+    ``TestIPv6WriteMsgUDPAddrPortTargetAddrIPVersion``.
+    """
+    if run in (run.lower(), run.upper()):
+        return False
+    # A piece after a separator is ordinary in a slug, so only the others count.
+    starts = [p.start() for p in _RUN_PIECE_RE.finditer(run) if not p.group(1)]
+    return any(last - first < 43 for first, last in zip(starts, starts[13:]))
+
+
+def _replace_standalone_tokens(
+    text: str, candidates=_STANDALONE_CANDIDATE_RE, is_secret=_is_standalone_secret
+) -> str:
     parts = []
     copied_until = 0
     marker = "[REDACTED:"
     next_marker = text.find(marker)
     marker_end = -1
-    for m in _STANDALONE_CANDIDATE_RE.finditer(text):
+    for m in candidates.finditer(text):
         start, end = m.start(1), m.end(1)
         # Walk existing markers once, including any nested opens before the same close.
         while next_marker >= 0 and next_marker + len(marker) <= start:
@@ -419,7 +463,7 @@ def _replace_standalone_tokens(text: str) -> str:
                 next_marker = -1
             else:
                 next_marker = text.find(marker, marker_end + 1)
-        if start > marker_end and _is_standalone_secret(m.group(1)):
+        if start > marker_end and is_secret(m.group(1)):
             parts.extend((text[copied_until:start], "[REDACTED:HIGH_ENTROPY]"))
             copied_until = end
     if not parts:
@@ -495,7 +539,20 @@ def _apply_redaction_layers(text: str, *, custom_rules=None) -> str:
 
     # The extra pass only replaces literal text between main's redaction
     # markers. It cannot preempt, overlap or relabel an earlier replacement.
-    return _replace_glued_provider_keys(out)
+    return _apply_added_passes(_replace_glued_provider_keys(out))
+
+
+def _apply_added_passes(text: str) -> str:
+    """Passes added by card #1690. They see only what the passes above left.
+
+    A new pattern goes here, not into one of those above, so that nothing they cut is
+    kept and no class is lost. Callers may decide by the class, not only by the text:
+    secret_guard lets an id pass if HIGH_ENTROPY is all it finds. So the check that
+    gives this class comes last.
+    """
+    text = _replace_glued_provider_keys(text, _GLUED_ANTHROPIC_RE)
+    text = _JWT_AFTER_ESCAPE_RE.sub("[REDACTED:JWT]", text)
+    return _replace_standalone_tokens(text, _URLSAFE_RUN_RE, _holds_urlsafe_token)
 
 
 def redact_text_forced(
@@ -526,6 +583,22 @@ def redact_text(
     opt_out_reason: str = "",
 ) -> str | None:
     """Redact secret shapes from text, replacing them with typed markers.
+
+    Known limits for a random value that has no provider prefix, "Bearer" or key name
+    before it:
+
+    - 0.4% to 0.5% of secrets.token_urlsafe(32) values stay, because they look like
+      ordinary names (see :func:`_holds_urlsafe_token`);
+    - after a "/", and in a run that is not 43 to 63 characters long, only the older
+      check looks: 21% or more stay, and all of them in front of a full stop. With a
+      padding "=" behind the value, as in a base64 checksum, 21% stay;
+    - every value stays in the path of a URL with a dotted host name, and before a "."
+      that is followed by anything but white space, the end of the text, a closing
+      quote or bracket, or an escaped newline ("X.json", "X...", "**X.**").
+
+    A JWT stays when a letter, digit or "_" stands directly before it; a written-out
+    ``\\n``, ``\\r`` or ``\\t`` before it is fine. A known key can stay, whole or in part,
+    when a letter outside ASCII, such as "é", stands directly behind it.
 
     Returns the redacted string, or None if text is None.
     If opt_out is True or SWARPH_REDACT_OPTOUT is set, records an audit event and returns text unchanged.

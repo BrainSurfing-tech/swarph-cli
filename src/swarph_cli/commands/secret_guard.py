@@ -280,24 +280,24 @@ _HARNESS_SOURCE_VALUES = {
 }
 
 
-def _scrubbable(value: str) -> bool:
-    """An id value may be scrubbed only if redact does NOT class it as a
-    known credential — scrubbing is fail-closed (high-entropy-only or
-    clean values scrub; Anthropic/GitHub/JWT/PEM/... never do)."""
-    classes = _classes_of(value)
-    return not classes or classes == ["high-entropy secret"]
-
-
-def _strip_id_values(prompt: str) -> str:
+def _strip_id_values(prompt: str) -> tuple[str, list[str]]:
     """Replace identifier-SHAPED values with ``ID`` wherever they appear
     (I, #5667): ``toolu_``/``req_``/``msg_`` ids and UUIDs. A generic
     high-entropy value after an id label is not id-shaped, so it is
-    never touched here and still blocks. Fail-closed via _scrubbable."""
+    never touched here and still blocks. Fail-closed: only a clean or
+    high-entropy-only id is replaced. One that redact classes as a known
+    credential (Anthropic/GitHub/JWT/PEM/...) stays, and its classes are
+    returned as well."""
+    known: list[str] = []
 
     def _sub(m: re.Match) -> str:
-        return "ID" if _scrubbable(m.group(0)) else m.group(0)
+        classes = _classes_of(m.group(0))
+        if not classes or classes == ["high-entropy secret"]:
+            return "ID"
+        known.extend(c for c in classes if c not in known)
+        return m.group(0)
 
-    return _ID_SHAPE_RE.sub(_sub, prompt)
+    return _ID_SHAPE_RE.sub(_sub, prompt), known
 
 
 def _is_harness_turn(payload: dict, prompt: str) -> bool:
@@ -597,12 +597,15 @@ def _chunk_classes(chunk: str) -> list[str]:
     classes = _classes_of(chunk)
     if not classes:
         return []
-    scrubbed = _strip_id_values(chunk)
+    scrubbed, known = _strip_id_values(chunk)
     if scrubbed == chunk:
         return classes
     # If every hit came from an id-shaped value, it was identifiers,
     # not credentials. (Ruling A: no value-shape post-filter remains.)
-    return _classes_of(scrubbed)
+    # An id with a known class blocks by itself. With no such id, all ids are
+    # replaced, as they were before #1690, and redact only adds to what it
+    # found then: so nothing that was blocked can pass.
+    return _classes_of(scrubbed) or known
 
 
 def _detect_classes(prompt: str) -> tuple[list[str], bool]:
