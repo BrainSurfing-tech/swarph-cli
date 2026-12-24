@@ -895,6 +895,8 @@ def _bearer(token_file: str, sender: str) -> str:
 
 
 _PEER_NAME = re.compile(r"[a-z][a-z0-9-]{0,62}[a-z0-9]")  # the gateway's PEER_NAME_RE
+# The gateway still lists peers registered before that rule: a machine name, all capitals.
+_LEGACY_PEER_NAME = re.compile(r"[A-Z][A-Z0-9-]{0,62}[A-Z0-9]")
 
 
 class PeersUnreadable(Exception):
@@ -930,7 +932,8 @@ def enabled_peer_names(gateway: str, token: str) -> set[str] | None:
     seen: dict[str, bool] = {}
     for peer in rows:
         name = peer.get("name") if isinstance(peer, dict) else None
-        if not isinstance(name, str) or not _PEER_NAME.fullmatch(name):
+        if not isinstance(name, str) or not (
+                _PEER_NAME.fullmatch(name) or _LEGACY_PEER_NAME.fullmatch(name)):
             raise PeersUnreadable("unusable peer row")  # F6: blank, padded or invalid names
         if "enabled" not in peer:
             enabled = True
@@ -1604,6 +1607,8 @@ RETIRED_LANES = ("copilot", "cursor-*", "grok-*")
 RESTART_ALLOWLIST_ENV = "WAKE_WATCHDOG_RESTART_ALLOWLIST"
 RESTART_ALLOWLIST_DEFAULT = "~/.config/swarph/wake-restart-allowlist.json"
 _UNIT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9@._:-]*\.(service|timer)")
+WAKE_UNIT_PREFIXES = ("swarph-monitor@", "swarph-monitor-", "swarph-monitor-go@",
+                      "swarph-codex-waker@", "swarph-codex-outbox@")
 
 
 def is_retired(name: str) -> bool:
@@ -1687,6 +1692,7 @@ def load_restart_allowlist(path: Path) -> tuple[dict[str, list[str]], list[str]]
     allowed. Each unit must be a plain user unit name (no wildcard, no
     path), end in .service or .timer, and name its cell: a cell's OWN
     wake unit. Format: {"cells": {"gpt-ops": ["swarph-monitor@gpt-ops.service"]}}
+    A cell with no accepted unit keeps an empty list: watched, never restarted.
     """
     try:
         st = os.lstat(path)
@@ -1716,26 +1722,26 @@ def load_restart_allowlist(path: Path) -> tuple[dict[str, list[str]], list[str]]
         if not isinstance(cell, str) or not isinstance(units, list):
             refused.append(f"allowlist entry {cell!r} refused")
             continue
+        allowed[cell] = []
         for unit in units:
             if (not isinstance(unit, str) or not _UNIT_NAME.fullmatch(unit)
                     or not _names_cell(unit, cell)):
                 refused.append(f"allowlist unit {unit!r} for {cell} refused "
-                               f"(plain .service/.timer name that names the cell)")
+                               f"(not a known wake-unit prefix plus the exact cell name)")
                 continue
             # One restart per unit per outage: a repeated line is ignored,
             # first-seen order kept (#8059).
-            if unit not in allowed.setdefault(cell, []):
+            if unit not in allowed[cell]:
                 allowed[cell].append(unit)
     return allowed, refused
 
 
 def _names_cell(unit: str, cell: str) -> bool:
-    """True when cell appears in the unit's name part (the name without its
-    .service/.timer suffix) bounded on both sides: preceded by '@', '-' or
-    the start, followed by '.' or the end. So cell mistral cannot list
-    swarph-monitor@mistral-probe.service (#8059)."""
-    name = unit.rsplit(".", 1)[0]
-    return re.search(rf"(?:^|[@-]){re.escape(cell)}(?:\.|$)", name) is not None
+    """True when the unit's name part (the name without its .service/.timer
+    suffix) is a known wake-unit prefix plus exactly the cell name. So cell
+    mistral cannot list swarph-monitor@mistral-probe.service (#8059), nor cell
+    ops swarph-monitor@gpt-ops.service (post 114724)."""
+    return unit.rsplit(".", 1)[0] in {prefix + cell for prefix in WAKE_UNIT_PREFIXES}
 
 
 def _systemctl_user_restart(unit: str) -> bool:
@@ -1803,8 +1809,8 @@ def unread_alert_text(name: str, u: dict) -> str:
 
 
 def _unread_leg(cells: dict[str, str], state: dict, state_path: Path, now: float, *,
-                swarph: str, sender: str, escalate: str, token_file: str,
-                dry_run: bool) -> None:
+                names: set[str] | None, swarph: str, sender: str, escalate: str,
+                token_file: str, dry_run: bool) -> None:
     """Card #1921: count reads, stuck detection, the one allowlisted restart,
     then the alert. Runs on every pass, dry run included (which prints the
     restart and the alert it would do and changes neither)."""
@@ -1813,6 +1819,10 @@ def _unread_leg(cells: dict[str, str], state: dict, state_path: Path, now: float
     allowlist, refused = load_restart_allowlist(allow_path)
     for reason in refused:
         print(f"wake_watchdog: {reason}", file=sys.stderr, flush=True)
+    # A cell that runs as its own Unix user has no directory under our state root.
+    # The allowlist file names it; only this leg needs no local inbox.
+    cells = drop_retired(retain_registered(
+        {**dict.fromkeys(allowlist, ""), **cells}, state, names))
     from swarph_cli.commands.watchdog import _read_service_token
     token = _read_service_token() or _bearer(token_file, sender) or None
     counts = unread_counts(os.environ.get("MESH_GATEWAY_URL", "").strip(), cells, token)
@@ -1948,7 +1958,7 @@ def main(argv: list[str] | None = None) -> int:
         if sent == 0:
             state.setdefault(name, {})["writer_down"] = True
             save_state(state_path, state)
-    _unread_leg(cells, state, state_path, now, swarph=swarph, sender=sender,
+    _unread_leg(cells, state, state_path, now, names=names, swarph=swarph, sender=sender,
                 escalate=escalate, token_file=token_file, dry_run=args.dry_run)
     if args.dry_run:
         for name, inbox in cells.items():

@@ -446,7 +446,12 @@ def test_mcp_old_sdk_fails_the_preflight_and_ignores_the_flag(monkeypatch, capsy
     ran = []
     monkeypatch.setattr(ms.mcp, "run", lambda *a, **k: ran.append(1))
     assert ms.run_mcp_server([]) == 0 and ran == [1]
-    assert "ignored" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    if os.name == "posix":
+        assert "ignored" in err
+    else:
+        # in-place reexec is off on this system, so the flag is not consulted
+        assert "ignored" not in err
 
 
 def test_mcp_installed_sdk_can_resume():

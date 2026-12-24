@@ -40,6 +40,13 @@ def _own_record(**over):
         "poll_s": 30,
     }
     rec.update(over)
+    # Windows has no /proc cmdline, so ownership is pid plus creation time.
+    # A synthetic record with started_at 0 and no created_at reads as a
+    # recycled pid. Record this process's own creation time, as write_pidfile does.
+    if "created_at" not in rec:
+        state, created_at = mesh._process_created_at(os.getpid())
+        if state == "ok":
+            rec["created_at"] = created_at
     return rec
 
 
