@@ -539,7 +539,7 @@ exec {shlex.quote(Path(real_git).as_posix())} "$@"
     env = os.environ.copy()
     env["PATH"] = f"{bin_dir}:{env['PATH']}"
     env["RELEASE_REMOTE"] = bare.as_uri()
-    proc = _run(["bash", str(RELEASE), "9.9.9"], env)
+    proc = _run(["bash", str(RELEASE), "--card", "1065", "--cell", "release-fixture", "9.9.9"], env)
     if stale_file in {"docs/stray version.txt", "README.md", "git-grep-error", "missing-old-version"}:
         assert proc.returncode != 0
         if stale_file == "git-grep-error":
