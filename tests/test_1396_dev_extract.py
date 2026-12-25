@@ -2200,6 +2200,7 @@ def bibliography(idx, fed, tmp_path, monkeypatch):
 
     timeline_file = tmp_path / "timeline.md"
     monkeypatch.setenv("SWARPH_TIMELINE", str(timeline_file))
+    (tmp_path / "CLIENT-DATA").write_text("word: acme\n", encoding="utf-8")
     timeline_file.write_text(
         "- 2026-11-02T10:00Z · **worker** · prior · → [[prior]]\n"
         "- 2026-11-03T13:00Z · **worker** · decision · → [[choice]]\n"
@@ -2252,6 +2253,28 @@ def test_bibliography_lifetime_and_card_match(bibliography, capsys):
         assert absent not in body
     assert "tl:2026-11-03/choice" in body
     assert "/prior" not in body and "/future" not in body
+
+
+def test_bibliography_client_entry_reaches_no_output(bibliography, capsys):
+    bib, board, argv, posted, _ = bibliography
+    with open(bib.timeline._timeline_path(), "a", encoding="utf-8") as stream:
+        stream.write("- 2026-11-03T14:00Z · **worker** · subject figures for Acme · → [[launch]]\n")
+    post = [arg for arg in argv if arg != "--print-only"]
+    assert board.run_board(argv) == 0
+    printed = capsys.readouterr().out
+    assert board.run_board(post) == 0
+    capsys.readouterr()
+    bodies = [printed, posted["body"]["content"]]
+    for body in bodies:
+        assert "tl:2026-11-03/choice" in body
+        assert "timeline: 1 entry with client data withheld" in body
+    for args in (argv, post):
+        assert board.run_board([*args, "--json"]) == 0
+        bodies.append(capsys.readouterr().out)
+        section = next(s for s in json.loads(bodies[-1])["bibliography"]["sections"]
+                       if s["name"] == "timeline")
+        assert section["withheld_count"] == 1
+    assert not any(word in body.lower() for body in bodies for word in ("acme", "figures", "launch"))
 
 
 def test_bibliography_missing_indexed_sha_uses_unpinned_keys_and_count(

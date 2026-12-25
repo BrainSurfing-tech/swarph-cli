@@ -2,17 +2,25 @@
 
 import json
 import re
+import unicodedata
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
+from pathlib import Path
 
 from swarph_cli.commands import timeline
 from swarph_cli.commands.codegraph import _tokens
 from swarph_cli.commands.dev_extract import ROW_LIMIT, _one_line, _parse_instant
+from swarph_cli.commands.okf_links import parse_okf_links
 from swarph_cli.redact import redact_text
 
 HISTORY_LIMIT = 1000
 _HEADING = re.compile(r"(?:# )?bibliography v[1-9][0-9]*")
 _CARD_LINK = re.compile(r"(?:^|\s)(?:card:)?#([0-9]+)\b|/board/cards/([0-9]+)\b")
 _CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+# One value per line. A second value or a [[link]] would silently match nothing: refuse it.
+_RULE = re.compile(r"(?:name:\s*(?P<name>(?!\[\[)[^\s#]\S*)|tag:\s*(?P<tag>[^\W_][\w./-]*)"
+                   r"|word:\s*(?P<word>[^\W_][\w./-]*))(?:\s+#.*)?")
+_TAG = re.compile(r"#[\w./-]+|(?<!\[)\[[^\[\]]+\]")  # "#tag" or "[tag]", not "[[link]]"
 
 
 class Unavailable(Exception):
@@ -119,11 +127,58 @@ def _board_section(card, read, as_of, post_safe, terms):
     return section
 
 
-def _timeline_entries(lifetime, terms, *, relevant_only):
+def _fold(text):
+    return unicodedata.normalize("NFKC", _CTRL.sub("", text)).casefold()
+
+
+def _words(text):
+    return " " + " ".join(re.findall(r"[^\W_]+", text)) + " "
+
+
+def _client_rules(post_safe):
+    """The owner's rules for client data (#2094), each as (kind, glob).
+
+    They stay beside the private timeline: this repository is public.
+    """
+    path = Path(timeline._timeline_path()).with_name("CLIENT-DATA")
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        if not post_safe:
+            return []
+        raise Unavailable("CLIENT-DATA file is missing") from None
+    except (OSError, UnicodeDecodeError):
+        raise Unavailable("CLIENT-DATA file is unreadable") from None
+    rules = []
+    for number, line in enumerate(map(str.strip, lines), 1):
+        if not line or line.startswith("#"):
+            continue
+        rule = _RULE.fullmatch(line)
+        if rule is None:
+            raise Unavailable(f"CLIENT-DATA line {number} is not understood")
+        kind = rule.lastgroup
+        value = _fold(rule[kind])
+        rules.append((kind, value.removesuffix(".md") if kind == "name" else f"*{_words(value)}*"))
+    if not rules:
+        raise Unavailable("CLIENT-DATA file has no rule")
+    return rules
+
+
+def _is_client_data(rules, names, text):
+    text = _fold(text)
+    names = [_fold(name).removesuffix(".md") for name in names]
+    found = {"name": names + [name.rpartition("/")[2] for name in names],
+             "tag": [_words(tag) for tag in _TAG.findall(text)],
+             "word": [_words(text)]}
+    return any(fnmatchcase(item, glob) for kind, glob in rules for item in found[kind])
+
+
+def _timeline_entries(lifetime, terms, *, relevant_only, post_safe):
     try:
         entries = timeline.load_entries(timeline._timeline_path())
     except FileNotFoundError:
         raise Unavailable("timeline file is missing") from None
+    rules = _client_rules(post_safe)
     start, end = lifetime
     ranked = []
     for entry in reversed(entries):
@@ -134,6 +189,10 @@ def _timeline_entries(lifetime, terms, *, relevant_only):
         if score or (not relevant_only and start <= entry.ts):
             ranked.append((score, entry))
     for _, entry in sorted(ranked, key=lambda r: r[0], reverse=True):
+        # The citation key can print the cell, so its name is checked too.
+        if _is_client_data(rules, entry.links, f"{entry.cell} {entry.text}"):
+            yield None
+            continue
         when = entry.ts.astimezone(timezone.utc)
         if entry.links:
             key = f"tl:{when.date()}/{entry.links[0]}"
@@ -162,21 +221,33 @@ def _memory_results(query):
     raise Unavailable("keyword-only not assured on the deployed gbrain (card #1726 phase B)")
 
 
-def _semantic_entries(card):
+def _semantic_entries(card, post_safe):
     query = "\n".join(_clean(card.get(field) or "", 2048) for field in ("title", "body")).strip()
     if not query:
         return
-    for row in _memory_results(query):
+    rows = _memory_results(query)
+    rules = _client_rules(post_safe)
+    for row in rows:
         if row.get("slug"):
+            text = " ".join([row["slug"], *(f"#{tag}" for tag in row.get("tags") or []),
+                             *(row.get(field) or "" for field in ("title", "description", "chunk_text"))])
+            if _is_client_data(rules, [row["slug"], *parse_okf_links(text)], text):
+                yield None
+                continue
             yield f"mem:{row['slug']}", _clean(row.get("description") or row.get("title") or "")
 
 
 def _section(name, as_of, find):
+    """``find`` yields (key, description), or None for an entry that is only counted."""
     entries = []
     seen = set()
-    merged = 0
+    merged = withheld = 0
     try:
-        for key, description in find():
+        for found in find():
+            if found is None:
+                withheld += 1
+                continue
+            key, description = found
             key = _clean(key)
             if key in seen:
                 merged += 1
@@ -188,8 +259,11 @@ def _section(name, as_of, find):
         return {"name": name, "as_of": as_of, "unavailable": _clean(exc), "entries": []}
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
         return {"name": name, "as_of": as_of, "unavailable": "source unreadable or invalid", "entries": []}
-    return {"name": name, "as_of": as_of, "entries": entries,
-            "merged_count": merged, "omitted_count": len(seen) - len(entries)}
+    section = {"name": name, "as_of": as_of, "entries": entries,
+               "merged_count": merged, "omitted_count": len(seen) - len(entries)}
+    if withheld:
+        section["withheld_count"] = withheld
+    return section
 
 
 def collect(card, read, thread_url, *, post_safe=False, targets=(), automatic=False):
@@ -221,9 +295,9 @@ def collect(card, read, thread_url, *, post_safe=False, targets=(), automatic=Fa
         return dated(lambda: _thread_entries(card, lifetime, posts))
 
     return {"version": version, "version_unavailable": reason, "as_of": as_of, "sections": [
-        _section("semantic", as_of, lambda: _semantic_entries(card)),
+        _section("semantic", as_of, lambda: _semantic_entries(card, post_safe)),
         _section("timeline", as_of, lambda: dated(
-            lambda: _timeline_entries(lifetime, terms, relevant_only=automatic))),
+            lambda: _timeline_entries(lifetime, terms, relevant_only=automatic, post_safe=post_safe))),
         _board_section(card, read, as_of, post_safe, terms),
         _section("thread", as_of, thread_entries),
     ]}
@@ -269,7 +343,11 @@ def render(extract, bibliography):
             keys = "key" if omitted == 1 else "keys"
             lines.append(f"entry cap: {omitted} additional unique {keys} omitted")
         if count := section.get("withheld_count"):
-            noun = "card" if count == 1 else "cards"
-            lines.append(f"board: {count} linked {noun} in other projects withheld "
-                         "(post visibility is the subject project)")
+            if section["name"] == "board":
+                noun = "card" if count == 1 else "cards"
+                lines.append(f"board: {count} linked {noun} in other projects withheld "
+                             "(post visibility is the subject project)")
+            else:
+                noun = "entry" if count == 1 else "entries"
+                lines.append(f"{section['name']}: {count} {noun} with client data withheld")
     return "\n".join(lines) + "\n"
