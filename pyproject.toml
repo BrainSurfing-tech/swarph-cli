@@ -93,7 +93,8 @@ dev = ["pytest>=7.0", "setuptools>=68", "wheel"]
 # prints a `pip install swarph-cli[mcp]` hint when it's absent.
 # mcp 2.0 removed mcp.server.fastmcp (FastMCP left the SDK package); the
 # mcp-server command is written against the 1.x API — pin below 2.
-mcp = ["mcp>=1.0,<2"]
+# 1.21.1 is the lowest that starts beside today's pydantic (measured 2026-12-25, card #2122).
+mcp = ["mcp>=1.21.1,<2"]
 # `swarph bench run` (metered backend) calls the google-genai Developer API
 # directly. The dependency is an extra so `bench`'s pack loader/validate/
 # distance-engine paths (and every other swarph-cli verb) stay usable without

@@ -24,8 +24,8 @@ def test_absent_sdk_says_not_installed_and_bounds_the_remedy(monkeypatch):
 
     msg = _both(monkeypatch, _raise)
     assert "is not installed" in msg
-    assert "mcp>=1.0,<2" in msg
-    assert "mcp>=1.0'" not in msg, "unbounded remedy reproduces the failure it diagnoses"
+    assert "mcp>=1.21.1,<2" in msg
+    assert "mcp>=1.21.1'" not in msg, "unbounded remedy reproduces the failure it diagnoses"
 
 
 def test_too_new_sdk_names_the_version_and_does_not_claim_absence(monkeypatch):
@@ -40,7 +40,7 @@ def test_too_new_sdk_names_the_version_and_does_not_claim_absence(monkeypatch):
     assert "2.1.1" in msg
     assert "IS installed" in msg
     assert "is not installed" not in msg, "the two faults must not read identically"
-    assert "mcp>=1.0,<2" in msg
+    assert "mcp>=1.21.1,<2" in msg
 
 
 def test_the_three_worlds_produce_three_different_texts(monkeypatch):
@@ -81,4 +81,4 @@ def test_third_world_transitive_import_failure_is_not_filed_as_too_new(monkeypat
     msg = mcp_server._mcp_missing_hint()
     assert "anyio" in msg
     assert "pin it back" not in msg.lower()
-    assert "mcp>=1.0,<2" not in msg, "a version pin cannot fix a transitive import failure"
+    assert "mcp>=1.21.1,<2" not in msg, "a version pin cannot fix a transitive import failure"

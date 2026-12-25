@@ -807,7 +807,8 @@ try:
     # Card #2122: tell the host which tools only read, decided by the calls each one makes, not
     # by its name. A tool without hints counts as one that writes. idempotentHint and
     # openWorldHint=False stand only where no server is asked: a server may count each request.
-    # mcp before 1.7 has no annotations: it serves the same tools without hints.
+    # pyproject wants a newer mcp, but pip checks an extra only when it is asked for: with an SDK
+    # before 1.7, which has no annotations, the same tools are served without hints.
     _READS_LOCAL, _READS_REMOTE = {}, {}
     if "annotations" in inspect.signature(mcp.tool).parameters:
         from mcp.types import ToolAnnotations
@@ -1012,8 +1013,8 @@ def _mcp_missing_hint() -> str:
     """Say WHICH of the two faults reached the `except ImportError` above.
 
     That except wraps the whole tool-definition block, so two different worlds
-    land on it: the SDK genuinely absent, and the SDK present but too new — mcp
-    2.0 removed `mcp.server.fastmcp` and this command is written against 1.x.
+    land on it: the SDK genuinely absent, and the SDK present but too new (or far too
+    old) — mcp 2.0 removed `mcp.server.fastmcp` and this command is written against 1.x.
     Emitting one message for both is what made the second fault take a manual
     version check to diagnose (drop-on-meta-edge measured it, 2026-09-02, #649).
 
@@ -1026,7 +1027,7 @@ def _mcp_missing_hint() -> str:
         return (
             "swarph mcp-server: the MCP Python SDK is not installed. Install it with:\n"
             "    pip install 'swarph-cli[mcp]'\n"
-            "(or: pip install 'mcp>=1.0,<2')"
+            "(or: pip install 'mcp>=1.21.1,<2')"
         )
     failed = getattr(_MCP_IMPORT_ERROR, "name", None) or ""
     if not failed.startswith("mcp.server.fastmcp"):
@@ -1043,9 +1044,9 @@ def _mcp_missing_hint() -> str:
         )
     return (
         f"swarph mcp-server: the MCP Python SDK IS installed (mcp {found}), but its\n"
-        "fastmcp API did not import. mcp 2.0 moved FastMCP out of the SDK package;\n"
-        "this command is written against the 1.x API. Pin it back with:\n"
-        "    pip install 'mcp>=1.0,<2'\n"
+        "fastmcp API did not import. mcp 2.0 moved FastMCP out of the SDK package, and\n"
+        "1.0 did not have it yet; this command needs 1.21.1 or newer, below 2. Pin it with:\n"
+        "    pip install 'mcp>=1.21.1,<2'\n"
         "(reinstalling swarph-cli? the extra must be re-typed or it is dropped:\n"
         "    pipx install --force 'swarph-cli[mcp]==<version>')"
     )
@@ -1117,8 +1118,8 @@ def run_mcp_server(argv) -> int:
 
 
 def _sdk_can_resume() -> bool:
-    """Server.run(stateless=...) lets the image an exec started serve without a new initialize. pyproject
-    allows mcp>=1.0, and older SDKs lack the argument, so the flag path checks instead of assuming."""
+    """Server.run(stateless=...) lets the image an exec started serve without a new initialize. An SDK
+    older than the package allows can lack the argument, so the flag path checks instead of assuming."""
     try:
         return "stateless" in inspect.signature(mcp._mcp_server.run).parameters
     except (TypeError, ValueError, AttributeError):
