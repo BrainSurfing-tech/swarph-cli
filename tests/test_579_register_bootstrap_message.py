@@ -86,13 +86,12 @@ def test_the_bootstrap_paragraph_does_NOT_fire_on_send(monkeypatch, tmp_path) ->
 
 
 def test_the_403_claim_is_scoped_to_gateways_that_enforce_it(monkeypatch, tmp_path) -> None:
-    """The register message asserted a refusal the SHIPPED gateway does not perform.
+    """The register message once asserted a refusal the SHIPPED gateway did not perform.
 
-    `swarph gateway serve`'s peers_register never calls _check_caller_binding, and
-    even where that helper is called the 403 needs MESH_CALLER_BINDING_ENFORCE=1
-    (default "0", warn-only). True on this mesh's deployment, false on the package's
-    own gateway — so the sentence names the condition instead of promising the 403.
+    Since #472 `swarph gateway serve` performs it by default, but not with
+    MESH_CALLER_BINDING_ENFORCE=0 and not in older releases — so the sentence names
+    the condition instead of promising the 403.
     """
     msg = _message(monkeypatch, tmp_path)
-    assert "MESH_CALLER_BINDING_ENFORCE" in msg
+    assert "MESH_CALLER_BINDING_ENFORCE=0" in msg
     assert "gateway serve" in msg

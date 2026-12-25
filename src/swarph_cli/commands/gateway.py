@@ -16,7 +16,12 @@ Token model (mirrors ``swarph mesh``'s ``MESH_GATEWAY_TOKEN`` bearer):
   * ``--token`` sets ``MESH_GATEWAY_TOKEN`` for the served process.
   * Otherwise an existing ``MESH_GATEWAY_TOKEN`` in the environment is used.
   * If neither is present a fresh token is minted (``secrets.token_urlsafe``)
-    and printed once so the operator can hand it to the mesh cells.
+    and printed once.
+
+This is the OPERATOR token: whoever holds it may act for any name, so it must
+not be given to cells. Each cell gets its own token when it is registered
+(``swarph onboard <cell>``), and that token acts only under the cell's name
+unless the gateway runs with ``MESH_CALLER_BINDING_ENFORCE=0``.
 
 ``bootstrap-ratify`` (#565-B) is the ratify ladder's first rung: on a fresh
 gateway zero peers are ratified, so no witness exists and ``swarph ratify``
@@ -75,7 +80,8 @@ def _build_parser() -> argparse.ArgumentParser:
     serve.add_argument(
         "--token",
         default=None,
-        help="bearer token for the gateway (sets MESH_GATEWAY_TOKEN); "
+        help="operator token for the gateway (sets MESH_GATEWAY_TOKEN; may act "
+        "for any name, so do not give it to cells); "
         "minted + printed once if omitted and not already in the env",
     )
     serve.add_argument(
@@ -139,8 +145,10 @@ def _serve(args: argparse.Namespace) -> int:
     if not token:
         token = secrets.token_urlsafe(48)
         print(
-            "swarph gateway: minted a new MESH_GATEWAY_TOKEN "
-            "(give this to your mesh cells):\n"
+            "swarph gateway: minted a new MESH_GATEWAY_TOKEN, the operator token. "
+            "It may act for any name:\n"
+            "keep it and do not give it to cells. `swarph onboard <cell>` "
+            "registers a cell, which gets its own token.\n"
             f"  {token}",
             file=sys.stderr,
         )

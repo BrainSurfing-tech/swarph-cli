@@ -950,7 +950,7 @@ def _authorize(authorization: Optional[str]) -> AuthContext:
 
 
 # =====================================================================
-# CALLER→ACTOR BINDING (R1 C2 — warn-only by default)
+# CALLER→ACTOR BINDING (R1 C2 — refuses by default, #472)
 # =====================================================================
 # Closes "authenticated peer A claims to BE peer B in an actor-identity field"
 # (from_node, claimed_by, ratified_by, posted_by, added_by, the observer
@@ -967,7 +967,8 @@ def _authorize(authorization: Optional[str]) -> AuthContext:
 #
 # Enforce flag is read at CALL time (module global) so it is monkeypatchable in
 # tests and flips with an env change + restart (reversible in seconds).
-MESH_CALLER_BINDING_ENFORCE = os.environ.get("MESH_CALLER_BINDING_ENFORCE", "0") == "1"
+# On unless the value is exactly "0" (warn mode), so a typo keeps the refusal on.
+MESH_CALLER_BINDING_ENFORCE = os.environ.get("MESH_CALLER_BINDING_ENFORCE", "1") != "0"
 # R1 C4 — per-peer token revocation enforce flag. Read at CALL time (module
 # global, monkeypatchable in tests, flips with an env change + restart). Default
 # warn-only: a revoked token still authenticates but logs a warning, so merge is
@@ -3767,7 +3768,8 @@ async def peer_health_event_post(
     # the SUBJECT of the event the caller is asserting — binding it to the
     # authenticated caller is the R1 actor-identity rule; if a distinct
     # observer→observed semantic is needed it belongs in the observations table,
-    # not this self-report log. (warn-only; seat-B to confirm the semantic.)
+    # not this self-report log. Since #472 a cell's token that reports on another
+    # peer is refused here by default; an observer uses POST /peers/{name}/observations.
     _check_caller_binding(auth, req.peer, field="peer", site="peer_health_event_post")
     now = _utcnow_iso()
     md = json.dumps(req.metadata) if req.metadata else None
@@ -4212,7 +4214,7 @@ async def council_batch_post(req: CouncilBatchRequest,
     the worker can unpack without new schema columns."""
     auth = _authorize(authorization)
     # C2 caller-binding (sweep #1897 MED): bind the claimed enqueuer to the
-    # authenticated token when from_node is supplied (warn-only until enforce).
+    # authenticated token when from_node is supplied.
     # Closes the "any authenticated peer can enqueue subscription-spend jobs"
     # gap — council-batch was the one actor source the C2 wiring missed. No-op
     # for shared-token callers (the current council producer path) by design.
@@ -4593,6 +4595,12 @@ async def brain_query(req: BrainQueryRequest,
 _init_db()
 _lc.init_db()   # launched-lane registry (separate lanes.db; mirrors the table inits above)
 log.info("mesh-gateway ready: port=%d db=%s", PORT, DB_PATH)
+if MESH_CALLER_BINDING_ENFORCE:
+    log.info("cell names are checked: a cell's token that names another cell gets 403. "
+             "The operator token may act for any name: do not give it to cells")
+else:
+    log.warning("cell names are NOT checked (MESH_CALLER_BINDING_ENFORCE=0): "
+                "a token that names another cell is only logged")
 
 
 # =====================================================================

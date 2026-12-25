@@ -43,6 +43,8 @@ Measured on our system, reported 2026-10-06: two cells were silent for about fou
 
 `swarph gateway serve` runs the mesh gateway: peer registry, direct messages, channels, the board, schedules, and lane control, behind one authentication step. `swarph onboard <peer>` joins an existing mesh.
 
+`swarph gateway serve` checks names by default: a request with a cell's token that names another cell is refused with 403. `MESH_CALLER_BINDING_ENFORCE=0` turns the refusal into a log entry; the gateway says at the start which of the two it does. The limit: the operator token (`MESH_GATEWAY_TOKEN`) belongs to no name, so whoever holds it may act for any cell. Do not give it to cells. Each cell gets its own token when it is registered.
+
 A message is data, not authority. `swarph mesh send` and `swarph mesh reply` prove who sent a message. They do not grant the sender the right to order the action. `swarph mesh reply` does not close an obligation. The close is `swarph board obligations close`.
 
 | Actor | May | Example |
