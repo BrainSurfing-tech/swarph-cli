@@ -47,6 +47,7 @@ import importlib.metadata
 import inspect
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -1030,7 +1031,9 @@ def _mcp_missing_hint() -> str:
             "(or: pip install 'mcp>=1.21.1,<2')"
         )
     failed = getattr(_MCP_IMPORT_ERROR, "name", None) or ""
-    if not failed.startswith("mcp.server.fastmcp"):
+    # Below 1.21.1 anything may be what failed: 1.21.0 breaks inside a current pydantic (#2122).
+    too_old = [int(n) for n in re.findall(r"\d+", found)[:3]] < [1, 21, 1]
+    if not too_old and not failed.startswith("mcp.server.fastmcp"):
         # The THIRD world, and the one a two-branch message would misfile as
         # "too new": mcp is present at a supported version and something ELSE
         # under it failed to import. Never guess at it — print what was raised.
@@ -1044,8 +1047,10 @@ def _mcp_missing_hint() -> str:
         )
     return (
         f"swarph mcp-server: the MCP Python SDK IS installed (mcp {found}), but its\n"
-        "fastmcp API did not import. mcp 2.0 moved FastMCP out of the SDK package, and\n"
-        "1.0 did not have it yet; this command needs 1.21.1 or newer, below 2. Pin it with:\n"
+        "fastmcp API did not import:\n"
+        f"    {_MCP_IMPORT_ERROR!r}\n"
+        "This command needs mcp 1.21.1 or newer, below 2 (2.0 moved FastMCP out of the SDK\n"
+        "package; older ones lack it or fail beside a current pydantic). Pin it with:\n"
         "    pip install 'mcp>=1.21.1,<2'\n"
         "(reinstalling swarph-cli? the extra must be re-typed or it is dropped:\n"
         "    pipx install --force 'swarph-cli[mcp]==<version>')"

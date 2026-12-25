@@ -69,6 +69,18 @@ def test_the_three_worlds_produce_three_different_texts(monkeypatch):
     assert len({absent, too_new, other}) == 3
 
 
+@pytest.mark.parametrize("found", ["1.0.0", "1.9.4", "1.20.0", "1.21.0", "1.21.0rc1"])
+def test_too_old_sdk_gets_the_pin_whatever_failed_to_import(monkeypatch, found):
+    """1.21.0 fails inside pydantic and not in fastmcp, and only a newer mcp cures it (#2122)."""
+    monkeypatch.setattr(
+        mcp_server, "_MCP_IMPORT_ERROR", ImportError("No module named 'below'", name="below")
+    )
+    msg = _both(monkeypatch, lambda _name: found)
+    assert f"IS installed (mcp {found})" in msg and "'below'" in msg
+    assert "mcp>=1.21.1,<2" in msg and "not a version pin" not in msg
+    assert "not a version pin" in _both(monkeypatch, lambda _name: "1.21.1")
+
+
 def test_third_world_transitive_import_failure_is_not_filed_as_too_new(monkeypatch):
     """drop-on-meta-edge's NIT on PR #369: the `except ImportError` wraps the whole
     tool-definition block, so an import failure UNDER a supported mcp is a third
