@@ -153,6 +153,16 @@ _JWT_ONCE_RE = re.compile(
 _JWT_AFTER_ESCAPE_RE = re.compile(
     r"eyJ(?<=\\[nrt]eyJ)[A-Za-z0-9_\-]{4,}\.eyJ[A-Za-z0-9_\-]{4,}(?:\.[A-Za-z0-9_\-]{4,})?"
 )
+# A JWT after "_", as in an id. One attempt per run, as in _JWT_ONCE_RE.
+_JWT_AFTER_UNDERSCORE_RE = re.compile(
+    r"(?<![A-Za-z0-9_\-])(?=([A-Za-z0-9_\-]*?_)eyJ)\1"
+    r"eyJ[A-Za-z0-9_\-]{4,}\.eyJ[A-Za-z0-9_\-]{4,}(?:\.[A-Za-z0-9_\-]{4,})?"
+)
+# Such a JWT after "key=": the value ends at the first dot, so only the head is cut there. This
+# replaces a marker, so it belongs to that rule and not to the added passes.
+_JWT_REST_RE = re.compile(
+    r"\[REDACTED:HIGH_ENTROPY\](\.eyJ[A-Za-z0-9_\-]{4,}(?:\.[A-Za-z0-9_\-]{4,})?)"
+)
 _BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)(?!\[REDACTED)[A-Za-z0-9\-._~+/]{12,}=*")
 
 # URI & DSN credentials
@@ -251,6 +261,15 @@ def _replace_glued_provider_keys(text: str, pattern=_GLUED_PROVIDER_RE) -> str:
     return "".join(parts)
 
 
+def _marker_for(run: str, otherwise: str = "[REDACTED:HIGH_ENTROPY]") -> str:
+    """The marker for a run that is cut whole: the class of each known key inside it, if any.
+
+    secret_guard lets an id pass if HIGH_ENTROPY is all it finds, so no known key may get it.
+    """
+    named = _replace_glued_provider_keys(_replace_glued_provider_keys(run), _GLUED_ANTHROPIC_RE)
+    return "".join(re.findall(r"\[REDACTED:\w+\]", named)) or otherwise
+
+
 def _normalize_custom_rules(custom_rules) -> list[tuple[str, re.Pattern]]:
     rules: list[tuple[str, re.Pattern]] = []
     if custom_rules:
@@ -305,7 +324,7 @@ def _replace_secret_assignment(m: re.Match) -> str:
     if len(val) == 36 and _UUID_RE.fullmatch(val):
         return m.group(0)
     if shannon_entropy(val) >= 3.6:
-        return f"{key}{sep}{quote}[REDACTED:HIGH_ENTROPY]{quote}"
+        return f"{key}{sep}{quote}{_marker_for(val)}{quote}"
     return m.group(0)
 
 
@@ -464,7 +483,7 @@ def _replace_standalone_tokens(
             else:
                 next_marker = text.find(marker, marker_end + 1)
         if start > marker_end and is_secret(m.group(1)):
-            parts.extend((text[copied_until:start], "[REDACTED:HIGH_ENTROPY]"))
+            parts.extend((text[copied_until:start], _marker_for(m.group(1))))
             copied_until = end
     if not parts:
         return text
@@ -534,6 +553,7 @@ def _apply_redaction_layers(text: str, *, custom_rules=None) -> str:
 
     # Layer 6: Shannon Entropy Scoring
     out = _SECRET_ASSIGN_RE.sub(_replace_secret_assignment, out)
+    out = _JWT_REST_RE.sub(lambda m: _marker_for(m.group(1), "[REDACTED:JWT]"), out)
     out = _replace_standalone_tokens(out)
     out = _GCP_FINAL_RE.sub("[REDACTED:GCP_API_KEY]", out)
 
@@ -552,6 +572,8 @@ def _apply_added_passes(text: str) -> str:
     """
     text = _replace_glued_provider_keys(text, _GLUED_ANTHROPIC_RE)
     text = _JWT_AFTER_ESCAPE_RE.sub("[REDACTED:JWT]", text)
+    if ".eyJ" in text:
+        text = _JWT_AFTER_UNDERSCORE_RE.sub(r"\1[REDACTED:JWT]", text)
     return _replace_standalone_tokens(text, _URLSAFE_RUN_RE, _holds_urlsafe_token)
 
 
@@ -596,7 +618,7 @@ def redact_text(
       that is followed by anything but white space, the end of the text, a closing
       quote or bracket, or an escaped newline ("X.json", "X...", "**X.**").
 
-    A JWT stays when a letter, digit or "_" stands directly before it; a written-out
+    A JWT stays when a letter or digit stands directly before it; a written-out
     ``\\n``, ``\\r`` or ``\\t`` before it is fine. A known key can stay, whole or in part,
     when a letter outside ASCII, such as "é", stands directly behind it.
 
