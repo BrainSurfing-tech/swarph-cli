@@ -211,13 +211,15 @@ def _classes_of(text: str) -> list[str]:
 
 # --- G1: harness-turn exemption + identifier scrubbing ---------------------
 
-# I (#5667): identifier shapes, scrubbed wherever they appear.
+# I (#5667): identifier shapes, scrubbed wherever they appear. Group 1 is what a key that
+# starts in the id can still have behind it: a closing "-" or the second part of a JWT.
 _ID_SHAPE_RE = re.compile(
-    r"\btoolu_[A-Za-z0-9_\-]{24,}\b"
+    r"(?:\btoolu_[A-Za-z0-9_\-]{24,}\b"
     r"|\breq_[A-Za-z0-9_\-]{8,}\b"
     r"|\bmsg_[A-Za-z0-9_\-]{8,}\b"
     r"|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"
-    r"-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+    r"-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b)"
+    r"(?=(-*(?:\.[A-Za-z0-9_\-]+)?))"
 )
 _MAX_CHANNEL_TAG_CHARS = 4096
 _CHANNEL_SOURCE_RE = re.compile(r"\bsource\s*=")
@@ -291,7 +293,7 @@ def _strip_id_values(prompt: str) -> tuple[str, list[str]]:
     known: list[str] = []
 
     def _sub(m: re.Match) -> str:
-        classes = _classes_of(m.group(0))
+        classes = _classes_of(m.group(0) + m.group(1))
         if not classes or classes == ["high-entropy secret"]:
             return "ID"
         known.extend(c for c in classes if c not in known)
