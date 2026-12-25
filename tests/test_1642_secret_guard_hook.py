@@ -8,7 +8,7 @@ from __future__ import annotations
 import io
 import json
 import os
-import secrets
+import random
 import string
 import subprocess
 import sys
@@ -383,7 +383,7 @@ def test_a_former_p4_harmless_key_values_now_block(capsys, prompt):
 @pytest.mark.parametrize("key", ["api_key", "password", "token"])
 def test_a_40char_value_after_secret_key_blocks(capsys, key):
     alphabet = string.ascii_letters + string.digits
-    value = "".join(secrets.choice(alphabet) for _ in range(40))
+    value = "".join(random.Random(2192).choices(alphabet, k=40))
     assert len(value) == 40
     rc, out, err = _run(_harness(f"{key}={value}"), capsys)
     assert rc == 0
@@ -392,7 +392,8 @@ def test_a_40char_value_after_secret_key_blocks(capsys, key):
 
 
 def test_a_bearer_40hex_blocks_bare_and_in_curl(capsys):
-    value = "".join(secrets.choice("0123456789abcdef") for _ in range(40))
+    # A fixed seed: a new value at each run can hold "1642", which the refusal names (#2192).
+    value = "".join(random.Random(2192).choices("0123456789abcdef", k=40))
     assert len(value) == 40
     for prompt in (
         f"Authorization: Bearer {value}",
