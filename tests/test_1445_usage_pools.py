@@ -373,6 +373,25 @@ def test_google_quota_shape_converts_remaining_to_used(tmp_path):
     assert gemini["status"] == "ok"
 
 
+@pytest.mark.parametrize("remaining, used", [
+    (1, 0.0), (1.0002141, 0.0), (1.0016558, 0.0), (1.01, 0.0),
+    (1.0101, None), (1.5, None), (-0.0001, None),
+])
+def test_google_fraction_a_hair_above_one_is_unused(tmp_path, remaining, used):
+    """Card #2190: dropping it made the pool UNKNOWN when it had the most room."""
+    usage_dir = _full_usage_dir(tmp_path)
+    path = usage_dir / "google.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["quota"] = {"gemini-weekly": {**document["quota"]["gemini-weekly"],
+                                           "remaining_fraction": remaining}}
+    path.write_text(json.dumps(document), encoding="utf-8")
+    rows = collect_rows(usage_dir=usage_dir, pool_map=load_pool_map(usage_dir),
+                        now=NOW, snapshot={"readings": {}})
+    google = [r for r in rows if r["pool"] == "Antigravity"]
+    assert [(r["used_pct"], r["status"]) for r in google] == [
+        (used, "missing" if used is None else "ok")]
+
+
 def test_cursor_float_percent_shown(tmp_path, capsys):
     usage_dir = _full_usage_dir(tmp_path)
     # A site can keep its historical Cursor producer via a local map.

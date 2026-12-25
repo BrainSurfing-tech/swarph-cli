@@ -394,11 +394,13 @@ def _windows_from_document(document: "dict | None", *,
                 continue
             remaining = _finite_number(raw_remaining)
             # A fraction outside 0..1 is not a usable value; the derived
-            # used% must also be finite (1e308 derives -Infinity).
-            if remaining is None or not 0.0 <= remaining <= 1.0:
+            # used% must also be finite (1e308 derives -Infinity). Google
+            # gives a hair above 1 for an unused window (1.0016558 seen,
+            # card #2190): up to 1.01 that is 0% used, not a bad reading.
+            if remaining is None or not 0.0 <= remaining <= 1.01:
                 continue
             try:
-                used = 100.0 * (1.0 - remaining)
+                used = 100.0 * (1.0 - min(remaining, 1.0))
             except (OverflowError, ValueError):
                 continue
             if not math.isfinite(used):
