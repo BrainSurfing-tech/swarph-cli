@@ -64,7 +64,7 @@ def test_serve_missing_rfc8785_alone_returns_2_with_hint(capsys, monkeypatch):
 
 # --- serve dispatch (uvicorn.run mocked) -----------------------------------
 
-def test_serve_calls_uvicorn_with_app_host_port(monkeypatch):
+def test_serve_calls_uvicorn_with_app_host_port(monkeypatch, capsys):
     monkeypatch.delenv("MESH_GATEWAY_TOKEN", raising=False)
     fake_uvicorn = MagicMock()
     fake_fastapi = MagicMock()
@@ -84,6 +84,8 @@ def test_serve_calls_uvicorn_with_app_host_port(monkeypatch):
     import os
 
     assert os.environ.get("MESH_GATEWAY_TOKEN")
+    # card #472: the printed line keeps the operator token away from the cells.
+    assert "do not give it to cells" in capsys.readouterr().err
 
 
 def test_serve_honors_explicit_token_and_db(monkeypatch):

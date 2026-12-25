@@ -403,7 +403,7 @@ $ swarph gateway serve                      # binds 127.0.0.1:8788
 $ swarph gateway serve --host 100.x.y.z --port 8788   # expose on a tailnet IP
 ```
 
-`--token` sets the bearer (`MESH_GATEWAY_TOKEN`) for the served process; omit it and an existing env token is used, or a fresh one is minted and printed once so you can hand it to the mesh cells. `--db PATH` points the gateway at a specific SQLite file (`MESH_DB_PATH`). Run without the extra and the verb prints a `pip install "swarph-cli[gateway]"` hint and exits.
+`--token` sets the bearer (`MESH_GATEWAY_TOKEN`) for the served process; omit it and an existing env token is used, or a fresh one is minted and printed once. This is the operator token: it may act for any name, so keep it and do not give it to cells. Each cell gets its own token when you run `swarph onboard <cell>`. Names are checked by default: a cell's token that names another cell gets a 403; `MESH_CALLER_BINDING_ENFORCE=0` turns that into a log entry. `--db PATH` points the gateway at a specific SQLite file (`MESH_DB_PATH`). Run without the extra and the verb prints a `pip install "swarph-cli[gateway]"` hint and exits.
 
 #### Commander queue and cockpit (card #1645)
 
