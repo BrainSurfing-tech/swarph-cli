@@ -434,7 +434,7 @@ def test_mcp_never_execs_with_a_request_in_flight(monkeypatch):
 
 
 def test_mcp_old_sdk_fails_the_preflight_and_ignores_the_flag(monkeypatch, capsys):
-    """pyproject allows mcp>=1.0; an SDK whose Server.run has no stateless= cannot resume, so the
+    """An SDK whose Server.run has no stateless= (older than pyproject allows) cannot resume, so the
     preflight refuses it and a fresh start with the flag on serves the old way instead of failing."""
     monkeypatch.setattr(ms, "_sdk_can_resume", lambda: False)
     monkeypatch.setenv(rx.PREFLIGHT, str(os.getppid()))

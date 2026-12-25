@@ -24,8 +24,8 @@ def test_absent_sdk_says_not_installed_and_bounds_the_remedy(monkeypatch):
 
     msg = _both(monkeypatch, _raise)
     assert "is not installed" in msg
-    assert "mcp>=1.0,<2" in msg
-    assert "mcp>=1.0'" not in msg, "unbounded remedy reproduces the failure it diagnoses"
+    assert "mcp>=1.21.1,<2" in msg
+    assert "mcp>=1.21.1'" not in msg, "unbounded remedy reproduces the failure it diagnoses"
 
 
 def test_too_new_sdk_names_the_version_and_does_not_claim_absence(monkeypatch):
@@ -40,7 +40,7 @@ def test_too_new_sdk_names_the_version_and_does_not_claim_absence(monkeypatch):
     assert "2.1.1" in msg
     assert "IS installed" in msg
     assert "is not installed" not in msg, "the two faults must not read identically"
-    assert "mcp>=1.0,<2" in msg
+    assert "mcp>=1.21.1,<2" in msg
 
 
 def test_the_three_worlds_produce_three_different_texts(monkeypatch):
@@ -69,6 +69,18 @@ def test_the_three_worlds_produce_three_different_texts(monkeypatch):
     assert len({absent, too_new, other}) == 3
 
 
+@pytest.mark.parametrize("found", ["1.0.0", "1.9.4", "1.20.0", "1.21.0", "1.21.0rc1"])
+def test_too_old_sdk_gets_the_pin_whatever_failed_to_import(monkeypatch, found):
+    """1.21.0 fails inside pydantic and not in fastmcp, and only a newer mcp cures it (#2122)."""
+    monkeypatch.setattr(
+        mcp_server, "_MCP_IMPORT_ERROR", ImportError("No module named 'below'", name="below")
+    )
+    msg = _both(monkeypatch, lambda _name: found)
+    assert f"IS installed (mcp {found})" in msg and "'below'" in msg
+    assert "mcp>=1.21.1,<2" in msg and "not a version pin" not in msg
+    assert "not a version pin" in _both(monkeypatch, lambda _name: "1.21.1")
+
+
 def test_third_world_transitive_import_failure_is_not_filed_as_too_new(monkeypatch):
     """drop-on-meta-edge's NIT on PR #369: the `except ImportError` wraps the whole
     tool-definition block, so an import failure UNDER a supported mcp is a third
@@ -81,4 +93,4 @@ def test_third_world_transitive_import_failure_is_not_filed_as_too_new(monkeypat
     msg = mcp_server._mcp_missing_hint()
     assert "anyio" in msg
     assert "pin it back" not in msg.lower()
-    assert "mcp>=1.0,<2" not in msg, "a version pin cannot fix a transitive import failure"
+    assert "mcp>=1.21.1,<2" not in msg, "a version pin cannot fix a transitive import failure"
