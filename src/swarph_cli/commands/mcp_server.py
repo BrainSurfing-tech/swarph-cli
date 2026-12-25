@@ -44,6 +44,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import importlib.metadata
+import inspect
 import json
 import os
 import sys
@@ -803,7 +804,18 @@ try:
 
     mcp = FastMCP("swarph")
 
-    @mcp.tool()
+    # Card #2122: tell the host which tools only read, decided by the calls each one makes, not
+    # by its name. A tool without hints counts as one that writes. idempotentHint and
+    # openWorldHint=False stand only where no server is asked: a server may count each request.
+    # mcp before 1.7 has no annotations: it serves the same tools without hints.
+    _READS_LOCAL, _READS_REMOTE = {}, {}
+    if "annotations" in inspect.signature(mcp.tool).parameters:
+        from mcp.types import ToolAnnotations
+        _READS_LOCAL = {"annotations": ToolAnnotations(
+            readOnlyHint=True, idempotentHint=True, openWorldHint=False)}
+        _READS_REMOTE = {"annotations": ToolAnnotations(readOnlyHint=True)}
+
+    @mcp.tool(**_READS_REMOTE)
     def swarph_search(query: str) -> list[dict] | dict:
         """Search the swarph for a capability. Returns the results list.
 
@@ -815,7 +827,7 @@ try:
             return _search(query, url=_METAEDGE_URL)
         return _search(query, url=_METAEDGE_URL, token=_metaedge_token())
 
-    @mcp.tool()
+    @mcp.tool(**_READS_LOCAL)
     def swarph_add(uri: str) -> dict:
         """Refuse to install a swarph:// artifact. Nothing is written.
 
@@ -826,7 +838,7 @@ try:
         """
         return _add(uri)
 
-    @mcp.tool()
+    @mcp.tool(**_READS_LOCAL)
     def swarph_describe(uri: str) -> dict:
         """Parse a swarph:// URI. Nothing is installed and nothing is fetched.
 
@@ -835,7 +847,7 @@ try:
         """
         return _describe(uri)
 
-    @mcp.tool()
+    @mcp.tool(**_READS_LOCAL)
     def swarph_codegraph_query(query: str) -> list[dict]:
         """Find where a symbol is defined, or what calls it, in the local codegraph index.
 
@@ -845,7 +857,7 @@ try:
         """
         return _codegraph_query(query)
 
-    @mcp.tool()
+    @mcp.tool(**_READS_REMOTE)
     def swarph_memory_navigate(op: str, slug: str = "", tag: str = "",
                                type: str = "", limit: int = 20,
                                depth: int = 1, direction: str = "out"):
@@ -868,7 +880,7 @@ try:
                                 tag=tag or None, limit=limit,
                                 depth=depth, direction=direction)
 
-    @mcp.tool()
+    @mcp.tool(**_READS_LOCAL)
     def swarph_timeline_navigate(op: str, start: str = "", end: str = "",
                                  date: str = "", window: str = "3d"):
         """Deterministic lookup over the git timeline. op is range, around, or since.
@@ -881,7 +893,7 @@ try:
         """
         return _timeline_navigate(op, start=start, end=end, date=date, window=window)
 
-    @mcp.tool()
+    @mcp.tool(**_READS_REMOTE)
     def swarph_dm_unread() -> dict:
         """Unread DMs for this cell, FULL bodies, ONE call (card #735, card #1286).
 
@@ -938,7 +950,7 @@ try:
         """
         return _dm_mark_read_old(older_than_hours, dry_run, include_questions)
 
-    @mcp.tool()
+    @mcp.tool(**_READS_REMOTE)
     def swarph_dm_thread(message_id: int) -> dict:
         """The conversation a DM belongs to, full bodies, oldest first.
 
@@ -966,7 +978,7 @@ try:
         id. An error is never a proposal."""
         return _ask_commander(question, options, card)
 
-    @mcp.tool()
+    @mcp.tool(**_READS_LOCAL)
     def swarph_skill_list() -> list[dict]:
         """List the swarph board skills shipped in this swarph-cli wheel (card #1801).
 
@@ -977,7 +989,7 @@ try:
         from swarph_cli import skills_catalog
         return skills_catalog.list_skills()
 
-    @mcp.tool()
+    @mcp.tool(**_READS_LOCAL)
     def swarph_skill_get(name: str) -> dict:
         """Read one swarph board skill shipped in this wheel, by name from swarph_skill_list.
 
@@ -1107,7 +1119,6 @@ def run_mcp_server(argv) -> int:
 def _sdk_can_resume() -> bool:
     """Server.run(stateless=...) lets the image an exec started serve without a new initialize. pyproject
     allows mcp>=1.0, and older SDKs lack the argument, so the flag path checks instead of assuming."""
-    import inspect
     try:
         return "stateless" in inspect.signature(mcp._mcp_server.run).parameters
     except (TypeError, ValueError, AttributeError):
