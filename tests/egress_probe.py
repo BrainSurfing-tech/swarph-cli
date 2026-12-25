@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """Runtime egress probe (card #1219).
 
+The probe finds network use that one of our own tests makes by accident,
+and it must not be green without having looked. It is no barrier against
+a program that hides its traffic.
+
 ``make egress-probe`` runs the swarph-cli suite (every file under
 ``tests/`` except this probe's own tests) under ``bwrap --unshare-net``
-and fails if strace sees an unlisted IP-literal TCP connect, or an exec
-of curl/wget/ssh/scp to a destination EGRESS.md does not name.
+and stops if strace sees an unlisted IP-literal connect, an unconnected
+UDP sendto, sendmsg or sendmmsg of an unlisted address, or an exec of
+curl/wget/ssh/scp to a destination EGRESS.md does not name.
 
 Scope of a connect: IP literals only, IPv4 and IPv6. The sandbox binds
 its own resolv.conf naming 127.0.0.53 over the machine file, so a
@@ -19,6 +24,16 @@ control connect fails with ENETUNREACH.
 A connect that merely fails (TEST-NET on a host that still has a route)
 is not proof. When isolation cannot be proven the process exits 2 and
 writes ``isolation-unproven: <reason>`` to stderr.
+A pytest run counts only after the session-finish hook writes a mark.
+No mark means exit 2 with the reason named: python without pytest, a
+death before the session finishes, or a test that ends the process
+before the hook runs. An empty or unreadable mark counts as no mark.
+A pytest ended by a signal is exit 2 even when the mark is already
+written. Exit 1 after a finished session is still judged by the trace.
+
+Named limits, not repaired: more than 400 messages in one sendmmsg
+(strace cuts the list there), a send with address family AF_UNSPEC,
+io_uring, and pytest --collect-only.
 
 Idea after xcb qualification/linux-egress.ts. No code copied.
 """
@@ -77,6 +92,26 @@ MUTANTS = {
 
 _CONNECT_IP = re.compile(
     r'inet_addr\("([0-9.]+)"\)|inet_pton\(AF_INET6,\s*"([^"]+)"')
+# Destination sockaddr only. Payload fields (idiag_src, idiag_dst) and
+# control data (ipi_spec_dst, ipi_addr) use a different spelling, so a
+# netlink question's zeros are not a destination. 0.0.0.0 and :: still
+# count when they are sin_addr / sin6_addr.
+_DEST_IP = re.compile(
+    r'sin_addr=inet_addr\("([0-9.]+)"\)'
+    r'|inet_pton\(AF_INET6,\s*"([^"]+)",\s*&sin6_addr\)')
+# A resumed line has no call parenthesis. strace prints it when another
+# thread's syscall is shown in the middle of this one:
+# ``<... sendmmsg resumed>[{...``. sendmmsg before sendmsg so the longer
+# name wins. Destination parsing applies to both shapes.
+_SEND_CALL = re.compile(
+    r"\b(?:sendmmsg|sendmsg|sendto)\("
+    r"|<\.\.\. (?:sendmmsg|sendmsg|sendto) resumed>")
+# send() on a connected socket carries no address (strace prints NULL)
+# and is not listed, so it cannot add a second finding. prove_isolation
+# watches connect only. run_pytest has its own list: the suite job uses
+# that function, and dropping a call there must show up on its own.
+_SUITE_TRACE = "connect,execve,sendto,sendmsg,sendmmsg"
+_PYTEST_TRACE = "connect,execve,sendto,sendmsg,sendmmsg"
 _EXEC = re.compile(r'execve\("([^"]+)"')
 _HOST = re.compile(r"https?://([^/:\s'\"]+)|(?:^|[\s\"'])([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)")
 _CONNECT_PORT = re.compile(r"sin6?_port=htons\((\d+)\)")
@@ -87,6 +122,16 @@ _QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _ACTIVITY_PLUGIN = (
     "import os\n"
     "import time\n"
+    "\n"
+    "def pytest_sessionfinish(session, exitstatus):\n"
+    "    path = os.environ.get('EGRESS_PROBE_SESSION')\n"
+    "    if not path:\n"
+    "        return\n"
+    "    try:\n"
+    "        with open(path, 'w', encoding='utf-8') as fh:\n"
+    "            fh.write('finished\\n')\n"
+    "    except OSError:\n"
+    "        pass\n"
     "\n"
     "def pytest_runtest_logstart(nodeid, location):\n"
     "    path = os.environ.get('EGRESS_PROBE_ACTIVITY')\n"
@@ -377,17 +422,42 @@ def _ignored_ip(ip: str, allowed: set[str]) -> bool:
     return False
 
 
+def _session_started(path: str) -> bool:
+    """True only when the session-finish hook wrote a non-empty mark.
+
+    Missing, empty, whitespace-only, and unreadable all count as none.
+    """
+    if not os.path.isfile(path):
+        return False
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return bool(fh.read().strip())
+    except OSError:
+        return False
+
+
+def _line_ips(line: str) -> list[str]:
+    """Addresses this line reports.
+
+    connect keeps every address on the line. sendto, sendmsg and
+    sendmmsg, and a resumed line of those calls, report only the
+    destination sockaddr. Every destination on the line is kept.
+    """
+    pattern = _DEST_IP if _SEND_CALL.search(line) else _CONNECT_IP
+    return [v4 or v6 for v4, v6 in pattern.findall(line)]
+
+
 def violations(trace: str, allowed: set[str]) -> list[str]:
-    """Unlisted IP-literal connects and unlisted curl/ssh/wget/scp execs.
+    """Unlisted IP literals (connect, sendto, sendmsg, sendmmsg) and execs.
 
     The probe's own control address is ignored here; the isolation check
     looks at it separately. Loopback, including the stub resolver, is
-    not a route out.
+    not a route out. A send contributes its destination only, so a zero
+    in a netlink question or in IP_PKTINFO is not a route out either.
     """
     found = []
     for line in trace.splitlines():
-        for v4, v6 in _CONNECT_IP.findall(line):
-            ip = v4 or v6
+        for ip in _line_ips(line):
             if _ignored_ip(ip, allowed):
                 continue
             found.append(f"connect {ip}")
@@ -461,7 +531,7 @@ def run_script(source: str, allowed: set[str]) -> tuple[int, list[str]]:
             *_sandbox_resolv_bind(work),
             "--bind", work, work,
             "--dev", "/dev", "--proc", "/proc",
-            strace, "-f", "-ttt", "-e", "trace=connect,execve", "-s", "400",
+            strace, "-f", "-ttt", "-e", "trace=" + _SUITE_TRACE, "-s", "400",
             "-o", trace_path,
             sys.executable, script,
         ]
@@ -542,9 +612,13 @@ def run_pytest(cwd: Path, paths: list[str], allowed: set[str]) -> int:
     """Run pytest paths inside the netns.
 
     A clean trace with pytest exit 1 is not a leak: the trace is the
-    verdict for a real run. Pytest exit 2 through 5 means the run did
-    not happen (interrupted, internal error, usage error, nothing
-    collected), and that is isolation-unproven rather than a pass.
+    verdict for a real run, and only after the session-finish mark exists.
+    No mark (python without pytest, a death before the session finishes,
+    or a hard exit from a test) is isolation-unproven. The mark is asked
+    for after exit 0 and after exit 1. A signal is isolation-unproven
+    even when the mark was written first. Pytest exit 2 through 5 means
+    the run did not happen (interrupted, internal error, usage error,
+    nothing collected), and that is isolation-unproven rather than a pass.
 
     Attribution lines (destination, port, pid, test, argv, cwd) are
     additional output on stderr, after the existing summary. On failure
@@ -567,6 +641,7 @@ def run_pytest(cwd: Path, paths: list[str], allowed: set[str]) -> int:
     with tempfile.TemporaryDirectory(prefix="egress-probe-") as work:
         trace_path = os.path.join(work, "trace")
         activity_path = os.path.join(work, "activity.log")
+        session_path = os.path.join(work, "session.mark")
         plugin_path = os.path.join(work, "egress_activity_plugin.py")
         with open(plugin_path, "w", encoding="utf-8") as fh:
             fh.write(_ACTIVITY_PLUGIN)
@@ -585,13 +660,14 @@ def run_pytest(cwd: Path, paths: list[str], allowed: set[str]) -> int:
             "--dev", "/dev", "--proc", "/proc",
             "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
             "--setenv", "EGRESS_PROBE_ACTIVITY", activity_path,
+            "--setenv", "EGRESS_PROBE_SESSION", session_path,
             "--setenv", "PYTHONPATH", pythonpath,
             # The operator's live gateway must not ride into the suite.
             "--unsetenv", "MESH_GATEWAY_URL",
             "--unsetenv", "MESH_GATEWAY_TOKEN",
             "--unsetenv", "SWARPH_BRAIN_GATEWAY",
             "--unsetenv", "SWARPH_BRAIN_MCP",
-            strace, "-f", "-ttt", "-e", "trace=connect,execve", "-s", "400",
+            strace, "-f", "-ttt", "-e", "trace=" + _PYTEST_TRACE, "-s", "400",
             "-o", trace_path,
             sys.executable, "-m", "pytest", "-q", "--tb=line",
             "-p", "egress_activity_plugin", *paths,
@@ -616,6 +692,19 @@ def run_pytest(cwd: Path, paths: list[str], allowed: set[str]) -> int:
         # 2 interrupted, 3 internal, 4 usage, 5 nothing collected.
         if proc.returncode in (2, 3, 4, 5):
             return _die(f"pytest exited {proc.returncode}")
+        # bwrap reports a signaled child as 128+signal (SIGKILL is 137).
+        # A direct wait is negative. Either one is not a finished session,
+        # even when the finish hook already wrote the mark.
+        if proc.returncode < 0 or proc.returncode >= 128:
+            return _die(f"pytest ended by signal ({proc.returncode})")
+        if not _session_started(session_path):
+            detail = [ln for ln in (proc.stderr or "").splitlines() if ln.strip()]
+            if not detail:
+                detail = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
+            tail = detail[-1] if detail else f"exit {proc.returncode}"
+            if len(tail) > 300:
+                tail = tail[-300:]
+            return _die(f"pytest session did not finish ({tail})")
         found = violations(trace, allowed)
         if found:
             print("unlisted-connect", file=sys.stderr)
