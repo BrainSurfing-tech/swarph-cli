@@ -85,7 +85,7 @@ def test_release_sh_removes_scratch_on_error_under_set_e(tmp_path: Path) -> None
     env["RELEASE_HELPER"] = str(tmp_path / "absent-release-helper")
 
     res = subprocess.run(
-        ["bash", str(RELEASE_SH), "9.9.9"],
+        ["bash", str(RELEASE_SH), "--card", "1540", "--cell", "release-fixture", "9.9.9"],
         cwd=str(REPO_ROOT),
         env=env,
         capture_output=True,
@@ -93,6 +93,7 @@ def test_release_sh_removes_scratch_on_error_under_set_e(tmp_path: Path) -> None
         timeout=30,
     )
     assert res.returncode != 0
+    assert "nonexistent-bare-repo.git" in res.stderr, "the clone itself must be what fails"
     leftovers = sorted(p.name for p in scratch_tmp.iterdir())
     assert leftovers == [], f"release.sh leaked scratch dir on error exit: {leftovers}"
 

@@ -4,6 +4,9 @@
 # Opens the release PR and stops. Resumes only when a review is APPROVED on
 # that PR's head. Restarts importers one unit at a time and reads each
 # process's loaded version from its own image.
+#
+# Opening needs the release card (--card N) and a cell (--cell NAME, else
+# SWARPH_SELF): they become the commit's trailers and the PR title (card #2065).
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -11,6 +14,8 @@ LIB="$HERE/scripts/release_check.py"
 REPO="${RELEASE_REPO:-BrainSurfing-tech/swarph-cli}"
 REMOTE="${RELEASE_REMOTE:-https://github.com/BrainSurfing-tech/swarph-cli.git}"
 EXPECTED_HEAD=""
+CARD=""
+CELL="${SWARPH_SELF:-}"
 
 DRY=0
 RESUME=0
@@ -18,7 +23,24 @@ RESTART_ONLY=0
 VERSION=""
 
 usage() {
-  echo "usage: release.sh [--dry-run] [--resume] [--restart-only] [--expected-head SHA] X.Y.Z" >&2
+  echo "usage: release.sh [--dry-run] --card N [--cell NAME] X.Y.Z" >&2
+  echo "       release.sh [--dry-run] [--resume] [--restart-only] [--expected-head SHA] X.Y.Z" >&2
+  exit 2
+}
+
+# LC_ALL=C: in other locales a range such as 0-9 also matches non-ASCII digits.
+check_card() {
+  local LC_ALL=C
+  if [[ "$1" =~ ^[1-9][0-9]*$ ]]; then return; fi
+  echo "release: opening a release needs --card N, a positive whole number" >&2
+  exit 2
+}
+
+# The same names tools/check_card_trailers.py reads.
+check_cell() {
+  local LC_ALL=C
+  if [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then return; fi
+  echo "release: opening a release needs a cell name, from --cell NAME or SWARPH_SELF" >&2
   exit 2
 }
 
@@ -29,6 +51,8 @@ while [ $# -gt 0 ]; do
     --expected-head)
       [ $# -ge 2 ] && [[ "$2" =~ ^[0-9a-f]{40}$ ]] || usage
       EXPECTED_HEAD="$2"; shift ;;
+    --card) check_card "${2:-}"; CARD="$2"; shift ;;
+    --cell) check_cell "${2:-}"; CELL="$2"; shift ;;
     --restart-only) RESTART_ONLY=1 ;;
     -h|--help) usage ;;
     *)
@@ -53,8 +77,8 @@ plan() {
 release ${VERSION} would:
 1. scratch-clone ${REMOTE}
 2. bump version to ${VERSION} in pyproject.toml, src/swarph_cli/__init__.py, plugins/swarph/.*-plugin/plugin.json
-3. commit and push branch release/${VERSION}
-4. open the release PR and stop
+3. commit and push branch release/${VERSION}, with the trailers "Swarph-Card: #${CARD:-N}" and "Swarph-Cell: ${CELL:-NAME}"
+4. open the release PR and stop; its title is "card #${CARD:-N}: release swarph-cli ${VERSION}"
 5. resume only when a review is APPROVED at that PR head; otherwise refuse to merge
 6. merge as orchestrators-hue if open; otherwise verify the already-merged PR
 7. tag v${VERSION} as an annotated tag on the merge commit and push the tag
@@ -69,6 +93,11 @@ EOF
 if [ "$DRY" -eq 1 ]; then
   plan
   exit 0
+fi
+
+if [ "$RESUME" -eq 0 ] && [ "$RESTART_ONLY" -eq 0 ]; then
+  check_card "$CARD"
+  check_cell "$CELL"
 fi
 
 refuse_without_approval() {
@@ -331,10 +360,11 @@ open_release_pr() {
   done
   git -C "$scratch" add pyproject.toml src/swarph_cli/__init__.py
   check_old_version "$scratch" "$old_version"
-  git -C "$scratch" -c user.email="${RELEASE_GIT_EMAIL:-release.sh@local}" -c user.name="${RELEASE_GIT_NAME:-release.sh}" commit -m "release: swarph-cli ${VERSION}"
+  git -C "$scratch" -c user.email="${RELEASE_GIT_EMAIL:-release.sh@local}" -c user.name="${RELEASE_GIT_NAME:-release.sh}" commit -m "release: swarph-cli ${VERSION}" -m "Swarph-Card: #${CARD}
+Swarph-Cell: ${CELL}"
   git -C "$scratch" push -u origin "release/${VERSION}"
   gh pr create --repo "$REPO" --base main --head "release/${VERSION}" \
-    --title "release: swarph-cli ${VERSION}" \
+    --title "card #${CARD}: release swarph-cli ${VERSION}" \
     --body "Release ${VERSION}. Opened by release.sh. Merge stays with release.sh --resume after a review is APPROVED at this head."
   echo "stopped after opening the release PR for ${VERSION}. Resume with: release.sh --resume ${VERSION}"
 }
