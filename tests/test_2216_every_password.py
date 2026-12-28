@@ -219,8 +219,8 @@ STAYS = {
     ("aws key", "glued before"): (set(COMMANDS), LETTER_BESIDE),
     **{(layer, "around, with the value"): (set(COMMANDS), BLANKS_INSIDE) for layer in ("address", "address without scheme")},
 }
-# Every blank there is but the usual ones.
-MARKS_AND_STAND_INS = [c for c in map(chr, range(0x3001)) if c.isspace() and c not in " \t\n\r\v\f"]
+# Every blank there is but the usual ones. The marks are made of four of them.
+RARE_BLANKS = [c for c in map(chr, range(0x3001)) if c.isspace() and c not in " \t\n\r\v\f"]
 
 
 def _harmless(command: str) -> str:
@@ -259,7 +259,7 @@ def test_every_command_with_every_layer_in_every_place(layer):
             out = cut(sent, custom_rules=RULES)
             assert not _stays(password, out), (place, name, out)
             assert cut(out, custom_rules=RULES) == out, (place, name)
-            assert not any(mark in out for mark in MARKS_AND_STAND_INS), (place, name)
+            assert not any(mark in out for mark in RARE_BLANKS), (place, name)
             if v in sent and _stays(v, out):
                 assert _stays(v, cut(text(_harmless(command).format("word")), custom_rules=RULES)), (place, name, out)
                 staying.setdefault(place, set()).add(name)
@@ -267,26 +267,55 @@ def test_every_command_with_every_layer_in_every_place(layer):
 
 
 def test_a_mark_in_the_sent_text_is_a_blank_like_any_other():
-    r"""Next to it stands the same text with \x0b there, a blank that is no mark and no stand-in."""
-    a, crowd = _word(), " " + "".join(MARKS_AND_STAND_INS)
+    r"""Next to it stands the same text with \x0b there, a blank that is in no mark."""
+    a, crowd = _word(), " " + "".join(RARE_BLANKS)
     forms = ["{m}mysql -p# x", "my{m}sql -p# x", "mysql{m} -p# x", "mysql{m}-p# x", "mysql -p{m}# x", "mysql -p#{m}y x", "mysql -p'#{m}y' x",
              "docker{m}login -p # x", "secret=$(mysql{m} -p# x)", "]{m} -p# x", "[REDACTED:JWT]{m} -p# x", "secret=x{m} -p# x",
              "[REDACTED:JWT] login{m} -p # x", "sshpass{m}-p # x", CU + "{m}-u bob:#{m} x", "no secret{m}here", "{m}"]
-    assert {*MARKS_AND_STAND_INS} == {*redact._CLI_MARKS, *redact._OTHER_BLANKS}
-    for form, tail, count, mark in itertools.product(forms, ("", crowd), (1, 3), MARKS_AND_STAND_INS):
+    for form, tail, count, mark in itertools.product(forms, ("", crowd), (1, 3), RARE_BLANKS):
         text = form.replace("#", a) + tail
         plain, sent = (cut(text.replace("{m}", m * count)) for m in ("\x0b", mark))
         assert sent.replace(mark, "") == plain.replace("\x0b", "").replace(mark, ""), (form, mark)
         assert sent.count(mark) == plain.count("\x0b") + tail.count(mark), (form, mark)
 
 
+def test_control_characters_come_back_unchanged():
+    """In any order and number, also when they look like a mark or an escape of ours."""
+    rng = random.Random(10698)
+    pieces = [*RARE_BLANKS, *"\x1c\x1d\x1e\x1f\t\v\f\r\n ", *redact._CLI_MARKS, *redact._UNESCAPED, "a", "]", "[REDACTED:JWT]", "mysql", "docker", " login", "sshpass", CU]
+    for _ in range(20_000):
+        text = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 14)))
+        assert cut(text) == text
+    # Next to a password that is cut, every one of them stays as well.
+    for _ in range(5_000):
+        before, behind = ("".join(rng.choice([p for p in pieces if p.isspace()]) for _ in range(rng.randint(1, 9))) for _ in "ab")
+        assert cut(f"{before}mysql -h db -p{_word()} {behind}x") == f"{before}mysql -h db -p{MASK} {behind}x"
+
+
 def test_with_nearly_every_blank_in_the_text_the_password_goes_too():
-    crowd = "".join(MARKS_AND_STAND_INS)
+    crowd = "".join(RARE_BLANKS)
     for command in COMMANDS.values():
         for before in ("secret=$(", "password=", "password=[REDACTED:JWT]", ""):
             a = _word()
             out = cut(before + command.format(a) + "\n" + crowd)
             assert a not in out and out.endswith("\n" + crowd)
+
+
+@pytest.mark.parametrize("layer", [name for name in EXAMPLES if name != "private key"])
+def test_a_known_key_keeps_its_class_as_a_password(layer):
+    """Every example as the password of every command, with and without rare blanks in the text."""
+    known = {"github": "GITHUB_TOKEN", "anthropic": "ANTHROPIC_KEY", "openai": "API_KEY", "xai": "API_KEY", "gcp": "GCP_API_KEY",
+             "slack": "SLACK_TOKEN", "aws key": "AWS_KEY", "jwt": "JWT", "custom": "CUSTOM:HOUSE"}
+    example, crowd = "".join(EXAMPLES[layer]), "\n" + "".join(RARE_BLANKS) * 3
+    for command, form in itertools.product(COMMANDS.values(), ("{}", "secret=$({})", "secret={}")):
+        text = form.format(command.format(example))
+        out = cut(text, custom_rules=RULES)
+        if layer in known:
+            # Directly behind -p the key has a letter in front, which its layer does not want.
+            glued = "-p{}" in command and layer != "custom"
+            assert re.findall(r"\[REDACTED:(?!DSN)([A-Z_:]+)\]", out)[-1:] == ["CLI_PASSWORD" if glued else known[layer]], out
+        assert cut(text + crowd, custom_rules=RULES) == out + crowd
+        assert cut(crowd + "\n" + text, custom_rules=RULES) == crowd + "\n" + out
 
 
 def test_a_custom_rule_sees_the_text_as_it_was_sent():
@@ -301,7 +330,7 @@ def test_a_custom_rule_sees_the_text_as_it_was_sent():
     assert cut(f"mysql -p{a}curl {a} x", custom_rules=[("BLANK", "(?<=l) (?=H)")]) == f"mysql -p{MASK} x"
     with pytest.raises(re.error) as error:
         cut(f"mysql -p{a}", custom_rules=[("BAD", "(")])
-    assert not any(mark in str(error.value) for mark in MARKS_AND_STAND_INS)
+    assert not any(mark in str(error.value) for mark in RARE_BLANKS)
 
 
 def test_names_in_a_quoted_password_do_not_count_toward_its_limit():

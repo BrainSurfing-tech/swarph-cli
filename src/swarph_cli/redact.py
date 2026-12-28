@@ -230,19 +230,22 @@ _CLI_PROGRAMS = {
              + rf"((?(q){_M}(?:[^\n\x1c-\x1f]{_M}){{0,200}}?(?P=q)\S*|(?!))|\S+)"),
 }
 # Other layers may cut the name of a program with a value: secret=$(mysql -p..., or a key glued to
-# it. So before them a mark goes behind each name, one control character per program. It counts as
-# a blank, so no value takes it in. A mark right behind a marker stands for a name that was cut.
-_CLI_MARKS = dict(zip("\x1c\x1d\x1e\x1f", _CLI_PROGRAMS))
-_CLI_MARK_OF = {name: mark for mark, name in _CLI_MARKS.items()}
-# Any of the four that is in the text gets one of these as a stand-in.
-_OTHER_BLANKS = "\x85\xa0\u1680" + "".join(map(chr, range(0x2000, 0x200B))) + "\u2028\u2029\u202f\u205f\u3000"
+# it. So before them a mark of control characters goes behind each name. They count as blanks, so
+# no value takes them in. A mark right behind a marker stands for a name that was cut.
+_CLI_MARK_OF = {"mysql": "\x1c", "docker": "\x1d", "sshpass": "\x1e\x1c", "curl": "\x1e\x1d"}
+_CLI_MARKS = {mark: name for name, mark in _CLI_MARK_OF.items()}
+_CLI_MARK = "(?:" + "|".join(_CLI_MARKS) + ")"
+# The same four characters in the sent text stand behind \x1f, spelled with usual blanks.
+_ESCAPES = {ord(own): "\x1f" + blank for own, blank in zip("\x1c\x1d\x1e\x1f", "\t\v\f\r")}
+_UNESCAPED = {escape: chr(own) for own, escape in _ESCAPES.items()}
+_MARK_OR_ESCAPE_RE = re.compile(rf"{_CLI_MARK}|\x1f[\t\v\f\r]")
 _CLI_NAME_RE = re.compile(
     "(?:" + "|".join(f"(?P<{name}>{command})" for name, (command, _) in _CLI_PROGRAMS.items()) + r")(?=\s)"
 )
 _CLI_EVENT_RE = re.compile(  # no \b in front: a key or a word may be glued to the name
     r"(?:" + "|".join(f"(?P<{name}>{command})" for name, (command, _) in _CLI_PROGRAMS.items())
     + r")(?=\s)|(?<=\s)(?P<flag>--password|--user|-p|-u)|(?P<end>[\n;|])"
-    + rf"|(?<=\])(?P<marks>[{''.join(_CLI_MARKS)}]+|\s+login{_CLI_MARK_OF['docker']})"
+    + rf"|(?<=\])(?P<marks>{_CLI_MARK}+|\s+login{_CLI_MARK_OF['docker']})"
 )
 _CLI_FLAG_RES = {name: re.compile(flag) for name, (_, flag) in _CLI_PROGRAMS.items()}
 _SPACE_RE = re.compile(r"\s*")
@@ -436,17 +439,21 @@ def _set_marks(text: str, names: list[tuple[int, str]]) -> str:
     for pos, name in names:
         # A custom rule may have cut the blank behind the name. A mark there would part a word.
         if text[pos:pos + 1].isspace() or text.startswith("-", pos):
-            parts.extend((text[copied_until:pos], _CLI_MARK_OF[name]))
+            parts.extend((text[copied_until:pos].translate(_ESCAPES), _CLI_MARK_OF[name]))
             copied_until = pos
-    return "".join(parts) + text[copied_until:]
+    return "".join(parts) + text[copied_until:].translate(_ESCAPES)
 
 
-def _replace_cli_passwords(text: str, marked: bool = True) -> str:
+def _remove_marks(text: str) -> str:
+    return _MARK_OR_ESCAPE_RE.sub(lambda m: _UNESCAPED.get(m[0], ""), text)
+
+
+def _replace_cli_passwords(text: str) -> str:
     """Cut every password on a command line, in one walk from left to right.
 
     A flag belongs to a program if between them stands no newline, ";" or "|", but for a
     newline right after the program or right before the flag. A sign inside a value that is
-    cut does not end the command. Without `marked`, a mark is a blank like any other.
+    cut does not end the command.
     """
     if not any(word in text for word in (*_CLI_PROGRAMS, *_CLI_MARKS)):
         return text
@@ -465,9 +472,8 @@ def _replace_cli_passwords(text: str, marked: bool = True) -> str:
                     if text[pos] == "\n":
                         last_flag[name] = _SPACE_RE.match(text, pos).end()
         elif kind == "marks":
-            for mark in event["marks"]:
-                if marked and mark in _CLI_MARKS:
-                    first[_CLI_MARKS[mark]] = _SPACE_RE.match(text, event.end()).end()
+            for mark in re.findall(_CLI_MARK, event["marks"]):
+                first[_CLI_MARKS[mark]] = _SPACE_RE.match(text, event.end()).end()
         elif kind != "flag":
             first[kind] = _SPACE_RE.match(text, event.end()).end()
         else:
@@ -673,23 +679,10 @@ def _known_secrets(pattern: re.Pattern, replacement: str):
 def _apply_redaction_layers(text: str, *, custom_rules=None) -> str:
     """Apply all redaction layers unconditionally to a non-None string."""
     rules = _normalize_custom_rules(custom_rules)
-    out, names = _replace_custom(text, rules)
-    # The marks are ours alone: a blank that the text does not have stands in for each of the
-    # four that it has, until the end.
-    own = [mark for mark in _CLI_MARKS if mark in out]
-    spare = [blank for blank in _OTHER_BLANKS if blank not in out][:len(own)] if own else []
-    marked = len(spare) == len(own)
-    if marked:
-        out = _set_marks(out.translate(str.maketrans(dict(zip(own, spare)))), names)
-    else:  # Nearly every blank there is, in one text. The rule runs before the others instead.
-        out = _replace_cli_passwords(out, marked)
+    out = _set_marks(*_replace_custom(text, rules))
     for _, layer in _LAYERS:
-        out = layer(out) if marked or layer is not _replace_cli_passwords else layer(out, marked)
-    out = _apply_added_passes(out)
-    if marked:
-        out = out.translate(dict.fromkeys(map(ord, _CLI_MARKS)))
-        out = out.translate(str.maketrans(dict(zip(spare, own))))
-    return out
+        out = layer(out)
+    return _remove_marks(_apply_added_passes(out))
 
 
 def _replace_jwts_after_underscore(text: str) -> str:
