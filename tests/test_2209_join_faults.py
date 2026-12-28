@@ -681,3 +681,265 @@ def test_readme_documents_swarph_join_before_onboard():
     section = readme[join_idx:onboard_idx]
     for term in ("--json", "`code`", "`approved`", "`failed`", "name_unavailable", "credential kept", "0600"):
         assert term in section, f"missing {term!r} in README swarph join section"
+
+
+# ── Round 2 (#10658): Recovery `swarph onboard` command on post-save & retry ──
+
+def _expected_onboard_cmd(name: str, gateway_url: str, token_path: Path) -> str:
+    return (
+        f"swarph onboard {shlex.quote(name)}"
+        f" --gateway {shlex.quote(gateway_url.rstrip('/'))}"
+        f" --token-file {shlex.quote(str(token_path))}"
+    )
+
+
+def _extract_onboard_line(text: str) -> str:
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if line.strip() == "Next, on this machine:" and idx + 1 < len(lines):
+            return lines[idx + 1]
+    raise AssertionError(f"missing 'Next, on this machine:' block in output:\n{text}")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX credential storage / SIGTERM")
+@pytest.mark.parametrize("failure_mode", ["whoami_500", "whoami_mismatch", "whoami_close", "sigterm"])
+@pytest.mark.parametrize("json_mode", [False, True], ids=["text", "json"])
+def test_r2_post_save_failures_emit_onboard_command_text_and_json(
+    tmp_path, gateway, failure_mode, json_mode
+):
+    url, _, responses, events = gateway
+    args = [url, "--name", PEER, "--allow-unsafe-http"] + (["--json"] if json_mode else [])
+    token_path = tmp_path / ".config" / "swarph" / f"{PEER}.peer_token"
+    config_path = tmp_path / ".config" / "swarph" / f"{PEER}.join.json"
+    expected_cmd = _expected_onboard_cmd(PEER, url, token_path)
+
+    if failure_mode == "whoami_500":
+        responses["/whoami"] = (500, {"error": "server_boom"})
+    elif failure_mode == "whoami_mismatch":
+        responses["/whoami"] = (200, {"peer": "other-peer"})
+    elif failure_mode == "whoami_close":
+        responses["/whoami"] = "close"
+
+    if failure_mode == "sigterm":
+        entered = threading.Event()
+        release = threading.Event()
+        events["/whoami"] = {"entered": entered, "wait": release}
+        proc = _spawn_join(tmp_path, *args)
+        try:
+            assert entered.wait(timeout=3.0), "subprocess never reached /whoami"
+            proc.send_signal(signal.SIGTERM)
+            stdout, stderr = proc.communicate(timeout=5.0)
+            returncode = proc.returncode
+        finally:
+            release.set()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3.0)
+    else:
+        res = _run_join_cli(tmp_path, *args)
+        returncode, stdout, stderr = res.returncode, res.stdout, res.stderr
+
+    assert returncode == 1
+    assert token_path.exists()
+    assert token_path.read_text().strip() == TOKEN
+    assert token_path.stat().st_mode & 0o777 == 0o600
+    assert not config_path.exists()
+    assert TOKEN not in stdout + stderr
+    assert DEVICE not in stdout + stderr
+
+    if json_mode:
+        assert stderr == ""
+        lines = [ln for ln in stdout.splitlines() if ln.strip()]
+        assert len(lines) == 2
+        assert json.loads(lines[0])["event"] == "code"
+        ev = json.loads(lines[1])
+        assert ev["event"] == "failed"
+        assert ev["credential_kept"] is True
+        assert ev["token_file"] == str(token_path)
+        assert ev["config_file"] is None
+        assert ev["next_command"] == expected_cmd
+        assert "credential kept" in ev["message"]
+        assert str(token_path) in ev["message"]
+    else:
+        assert "swarph onboard" not in stdout
+        assert "credential kept" in stderr
+        assert str(token_path) in stderr
+        assert _extract_onboard_line(stderr) == expected_cmd
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX credential storage")
+@pytest.mark.parametrize("json_mode", [False, True], ids=["text", "json"])
+def test_r2_existing_peer_token_reports_path_and_onboard_command(tmp_path, gateway, json_mode):
+    url, calls, responses, _ = gateway
+    token_path = tmp_path / ".config" / "swarph" / f"{PEER}.peer_token"
+    expected_cmd = _expected_onboard_cmd(PEER, url, token_path)
+
+    # First run fails at /whoami 500, leaving <name>.peer_token saved with mode 0600.
+    responses["/whoami"] = (500, {"error": "server_boom"})
+    first = _run_join_cli(tmp_path, url, "--name", PEER, "--allow-unsafe-http")
+    assert first.returncode == 1
+    assert token_path.exists()
+    assert token_path.read_text().strip() == TOKEN
+    assert token_path.stat().st_mode & 0o777 == 0o600
+    calls.clear()
+
+    # Second run sees existing regular credential file without touching the gateway.
+    args = [url, "--name", PEER, "--allow-unsafe-http"] + (["--json"] if json_mode else [])
+    second = _run_join_cli(tmp_path, *args)
+    assert second.returncode == 1
+    assert calls == []
+    assert token_path.read_text().strip() == TOKEN
+    assert token_path.stat().st_mode & 0o777 == 0o600
+    assert TOKEN not in second.stdout + second.stderr
+    assert DEVICE not in second.stdout + second.stderr
+    assert "local storage failure" not in (second.stdout + second.stderr).lower()
+
+    if json_mode:
+        assert second.stderr == ""
+        lines = [ln for ln in second.stdout.splitlines() if ln.strip()]
+        assert len(lines) == 1
+        ev = json.loads(lines[0])
+        assert ev["event"] == "failed"
+        assert ev["error"] == "credential_exists"
+        assert ev["credential_kept"] is True
+        assert ev["token_file"] == str(token_path)
+        assert ev["config_file"] is None
+        assert ev["next_command"] == expected_cmd
+        assert str(token_path) in ev["message"]
+        assert "local storage failure" not in ev["message"].lower()
+    else:
+        assert "swarph onboard" not in second.stdout
+        assert str(token_path) in second.stderr
+        assert _extract_onboard_line(second.stderr) == expected_cmd
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
+@pytest.mark.parametrize("json_mode", [False, True], ids=["text", "json"])
+def test_r2_existing_peer_token_symlink_refused_without_onboard_command(tmp_path, gateway, json_mode):
+    url, calls, _, _ = gateway
+    folder = tmp_path / ".config" / "swarph"
+    folder.mkdir(parents=True, mode=0o700)
+    target = tmp_path / "real-secret.txt"
+    target.write_text(TOKEN + "\n", encoding="utf-8")
+    token_path = folder / f"{PEER}.peer_token"
+    token_path.symlink_to(target)
+
+    args = [url, "--name", PEER, "--allow-unsafe-http"] + (["--json"] if json_mode else [])
+    res = _run_join_cli(tmp_path, *args)
+    assert res.returncode == 1
+    assert calls == []
+    assert TOKEN not in res.stdout + res.stderr
+    assert DEVICE not in res.stdout + res.stderr
+
+    if json_mode:
+        assert res.stderr == ""
+        ev = json.loads(res.stdout.splitlines()[0])
+        assert ev["event"] == "failed"
+        assert ev["error"] == "storage_error"
+        assert ev["credential_kept"] is False
+        assert ev["token_file"] is None
+        assert ev["next_command"] is None
+        assert "symlink" in ev["message"].lower()
+    else:
+        assert "symlink" in res.stderr.lower()
+        assert "swarph onboard" not in res.stdout + res.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX credential storage")
+def test_r2_control_chars_in_home_refused(tmp_path, gateway, monkeypatch, capsys):
+    from swarph_cli.commands.join import run_join
+
+    url, calls, _, _ = gateway
+    bad_home = str(tmp_path / "bad\nhome")
+    monkeypatch.setenv("HOME", bad_home)
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
+    rc = run_join([url, "--name", PEER, "--allow-unsafe-http", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert calls == []
+    ev = json.loads(captured.out.splitlines()[0])
+    assert ev["error"] == "storage_error"
+    assert "invalid credential storage path" in ev["message"]
+    assert ev["credential_kept"] is False
+    assert ev["next_command"] is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell / credential storage")
+def test_r2_printed_command_executes_against_standin_gateway_with_spaces_and_quotes(tmp_path, gateway):
+    url, calls, responses, _ = gateway
+    repo_root = Path(__file__).resolve().parents[1]
+    spaced_home = tmp_path / "home with spaces and 'quotes' $(echo INJECTED; touch PWNED)"
+    spaced_home.mkdir()
+    token_path = spaced_home / ".config" / "swarph" / f"{PEER}.peer_token"
+
+    import site
+
+    shim_dir = tmp_path / "bin"
+    shim_dir.mkdir()
+    shim = shim_dir / "swarph"
+    # Keep user site-packages (where swarph_mesh/swarph_shared may live) reachable
+    # while HOME is redirected to spaced_home.
+    python_paths = [str(repo_root / "src")]
+    user_site = site.getusersitepackages()
+    if user_site and os.path.isdir(user_site):
+        python_paths.append(user_site)
+    shim_pythonpath = os.pathsep.join(python_paths)
+    shim.write_text(
+        "#!/bin/sh\n"
+        f"PYTHONPATH={shlex.quote(shim_pythonpath)} "
+        f"exec {shlex.quote(sys.executable)} -m swarph_cli.main \"$@\"\n",
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+
+    responses["/whoami"] = (500, {"error": "server_boom"})
+    responses[f"/peers/{PEER}"] = (404, {"error": "not_found"})
+    responses["/peers"] = (200, {"peers": [{"name": WITNESS, "ratified": True}]})
+    responses["/peers/register"] = (200, {"registered_unratified": True, "token_status": "existing"})
+
+    # Case A: join fails at /whoami 500 -> extract printed onboard command from stderr.
+    fail_text = _run_join_cli(spaced_home, url, "--name", PEER, "--allow-unsafe-http")
+    assert fail_text.returncode == 1
+    assert "swarph onboard" not in fail_text.stdout
+    cmd_a = _extract_onboard_line(fail_text.stderr)
+    assert cmd_a == _expected_onboard_cmd(PEER, url, token_path)
+    assert TOKEN not in fail_text.stdout + fail_text.stderr
+    assert DEVICE not in fail_text.stdout + fail_text.stderr
+
+    # Case B: second join hits existing token -> extract next_command from --json failed event.
+    fail_json = _run_join_cli(spaced_home, url, "--name", PEER, "--allow-unsafe-http", "--json")
+    assert fail_json.returncode == 1
+    assert fail_json.stderr == ""
+    ev = json.loads(fail_json.stdout.splitlines()[0])
+    assert ev["error"] == "credential_exists"
+    cmd_b = ev["next_command"]
+    assert cmd_b == _expected_onboard_cmd(PEER, url, token_path)
+    assert TOKEN not in fail_json.stdout
+    assert DEVICE not in fail_json.stdout
+
+    clean_env = {
+        "PATH": f"{shim_dir}:/usr/bin:/bin",
+        "HOME": str(spaced_home),
+        "USERPROFILE": str(spaced_home),
+        "TMPDIR": str(tmp_path),
+    }
+
+    for label, cmd in (("stderr-after-500", cmd_a), ("json-after-exists", cmd_b)):
+        calls.clear()
+        run = subprocess.run(
+            ["/bin/sh", "-c", cmd],
+            env=clean_env,
+            cwd=tmp_path,
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        assert run.returncode == 0, f"{label} failed:\n{run.stdout}\n{run.stderr}"
+        assert not (tmp_path / "PWNED").exists(), f"{label} executed shell substitution!"
+        assert "INJECTED" not in (run.stdout + run.stderr).replace(str(spaced_home), "")
+        assert TOKEN not in run.stdout + run.stderr
+        assert DEVICE not in run.stdout + run.stderr
+        registers = [c for c in calls if c[:2] == ("POST", "/peers/register")]
+        assert len(registers) == 1, f"{label} expected 1 register call, got {calls!r}"
+        assert registers[0][2]["name"] == PEER
+        assert registers[0][3] == f"Bearer {TOKEN}"

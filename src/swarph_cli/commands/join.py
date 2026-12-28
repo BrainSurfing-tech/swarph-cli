@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shlex
 import signal
+import stat
 import sys
 import threading
 import time
@@ -150,9 +151,17 @@ def _remove_ours(path, info):
         pass
 
 
+def _onboard_command(name, gateway, token_path):
+    return (
+        f"swarph onboard {shlex.quote(name)}"
+        f" --gateway {shlex.quote(gateway.rstrip('/'))}"
+        f" --token-file {shlex.quote(str(token_path))}"
+    )
+
+
 def _print_onboard_next(name, gateway, token_path):
     print("Next, on this machine:", flush=True)
-    print(f"swarph onboard {shlex.quote(name)} --gateway {shlex.quote(gateway.rstrip('/'))} --token-file {shlex.quote(str(token_path))}", flush=True)
+    print(_onboard_command(name, gateway, token_path), flush=True)
 
 
 def run_join(argv):
@@ -175,7 +184,7 @@ def run_join(argv):
     parser.add_argument("--json", action="store_true", help="emit compact single-line JSON events to stdout with no prose or prompts")
     args = parser.parse_args(argv)
     reservations = []
-    token_saved = config_saved = False
+    token_saved = config_saved = existing_token = onboard_printed = False
     token = device = None
     token_path = config_path = None
     prior_sigterm = None
@@ -201,6 +210,8 @@ def run_join(argv):
         if tailnet and not args.json:
             print("Transport: the tailnet's encrypted tunnel, not TLS.", flush=True)
         folder = Path.home() / ".config" / "swarph"
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in str(folder)):
+            raise JoinError("invalid credential storage path", code="storage_error")
         for parent in (Path.home(), folder.parent, folder):
             if parent.is_symlink():
                 raise JoinError("symlinked credential directory refused", code="storage_error")
@@ -210,10 +221,27 @@ def run_join(argv):
         folder.chmod(0o700)
         token_path = folder / f"{args.name}.peer_token"
         config_path = folder / f"{args.name}.join.json"
-        for path in (token_path, config_path):
-            with _block_termination_signals():
-                fd, info = _exclusive(path)
-                reservations.append((path, fd, info))
+        with _block_termination_signals():
+            try:
+                fd, info = _exclusive(token_path)
+            except FileExistsError:
+                st = token_path.lstat()
+                if stat.S_ISLNK(st.st_mode):
+                    raise JoinError("symlinked credential file refused", code="storage_error") from None
+                if stat.S_ISREG(st.st_mode):
+                    existing_token = True
+                    raise JoinError(
+                        f"credential file already exists at {token_path}; continue onboarding with that saved credential instead of joining again",
+                        code="credential_exists",
+                    ) from None
+                raise JoinError(
+                    f"credential path {token_path} already exists and is not a regular file",
+                    code="storage_error",
+                ) from None
+            reservations.append((token_path, fd, info))
+        with _block_termination_signals():
+            fd, info = _exclusive(config_path)
+            reservations.append((config_path, fd, info))
         status, created, _ = _request(url, "POST", "/join/requests", {"name": args.name})
         if status != 201:
             err_val = created.get("error") if isinstance(created.get("error"), str) else created.get("detail")
@@ -287,7 +315,7 @@ def run_join(argv):
                 "config_file": str(config_path),
                 "handshake_sent": False,
                 "questions": list(_QUESTIONS),
-                "next_command": f"swarph onboard {shlex.quote(args.name)} --gateway {shlex.quote(args.gateway.rstrip('/'))} --token-file {shlex.quote(str(token_path))}",
+                "next_command": _onboard_command(args.name, args.gateway, token_path),
             })
             return 0
         print("Credential saved privately. Ratification is still pending; answer in your own words:", flush=True)
@@ -310,10 +338,12 @@ def run_join(argv):
             except JoinError:
                 if not args.json:
                     _print_onboard_next(args.name, args.gateway, token_path)
+                    onboard_printed = True
                 raise
             if not 200 <= status < 300:
                 if not args.json:
                     _print_onboard_next(args.name, args.gateway, token_path)
+                    onboard_printed = True
                 raise JoinError("handshake send failed; credential remains saved, ratification pending", code="handshake_failed")
             print("Own-words handshake sent to " + witness + "; the witness must ratify separately.", flush=True)
         else:
@@ -332,12 +362,22 @@ def run_join(argv):
         else:
             err_code = "storage_error"
             msg = "local storage failure or cancellation; do not retry blindly; ask the operator to check any in-flight pickup"
+        kept = token_saved or existing_token
         if token_saved and token_path is not None and str(token_path) not in msg:
             msg += f"; credential kept at {token_path}"
+        next_cmd = (
+            _onboard_command(args.name, args.gateway, token_path)
+            if kept and token_path is not None and args.gateway
+            else None
+        )
         if token:
             msg = msg.replace(token, "<REDACTED>")
+            if next_cmd is not None:
+                next_cmd = next_cmd.replace(token, "<REDACTED>")
         if device:
             msg = msg.replace(device, "<REDACTED>")
+            if next_cmd is not None:
+                next_cmd = next_cmd.replace(device, "<REDACTED>")
         if args.json:
             _emit_json({
                 "event": "failed",
@@ -345,12 +385,16 @@ def run_join(argv):
                 "gateway": args.gateway.rstrip("/") if args.gateway else "",
                 "error": err_code,
                 "message": msg,
-                "credential_kept": token_saved,
-                "token_file": str(token_path) if token_saved else None,
+                "credential_kept": kept,
+                "token_file": str(token_path) if kept else None,
                 "config_file": str(config_path) if config_saved else None,
+                "next_command": next_cmd,
             })
         else:
             print("swarph join: " + msg, file=sys.stderr, flush=True)
+            if next_cmd is not None and not onboard_printed:
+                print("Next, on this machine:", file=sys.stderr, flush=True)
+                print(next_cmd, file=sys.stderr, flush=True)
         return 1
     finally:
         try:
