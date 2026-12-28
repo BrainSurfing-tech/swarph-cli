@@ -26,6 +26,7 @@ import urllib.request
 from swarph_cli import escalation
 from swarph_cli.console_safe import print_safe
 from swarph_cli.redact import encode_outbound_json
+from swarph_cli.session_header import add_session_header
 
 _STALL_FIRST = 60  # first alert after this many consecutive deferred ticks
 _CARD = 989
@@ -92,6 +93,8 @@ def _request(method: str, url: str, token: str, payload: dict | None = None) -> 
         url, data=data, method=method,
         headers={"Authorization": f"Bearer {token}",
                  "Content-Type": "application/json"})
+    if method == "POST":
+        add_session_header(req)
     with _open_url(req, timeout=10) as resp:
         raw = resp.read().decode()
         if not (200 <= resp.status < 300):

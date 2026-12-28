@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from .proxy_routes import READ_VERBS, ProxyError, route_for
+from .session_header import session_headers
 
 UPSTREAM_TIMEOUT = 15
 CLIENT_TIMEOUT = UPSTREAM_TIMEOUT + 5
@@ -350,7 +351,8 @@ class Proxy:
             payload = json.dumps(body, ensure_ascii=True).encode() if body is not None else None
             connection.request(method, path, body=payload,
                                headers={"Authorization": f"Bearer {self._token}",
-                                        "Content-Type": "application/json", "Accept": "application/json"})
+                                        "Content-Type": "application/json", "Accept": "application/json",
+                                        **(session_headers() if method == "POST" else {})})
             connection.sock.settimeout(max(0.001, deadline - time.monotonic()))
             response = connection.getresponse()
             status = response.status

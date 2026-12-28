@@ -27,6 +27,8 @@ def request_json(
     if body is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    if method == "POST":
+        importlib.import_module("swarph_cli.session_header").add_session_header(req)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8") or "{}"
