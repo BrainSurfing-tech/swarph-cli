@@ -39,7 +39,13 @@ def _build_parser() -> argparse.ArgumentParser:
             "name can stay: about 1 in 200 if it stands alone, 1 in 5 after a '/' or before a "
             "padding '=', and every one in a URL path, before a file ending such as '.json', or "
             "after an unclosed '[REDACTED:' marker. "
-            "A value that was already shared must be replaced, not only cut."
+            "A value typed as the name in a marker, [REDACTED:CUSTOM:HUNTER2], is not found. "
+            "A value that was already shared must be replaced, not only cut. "
+            "--in-place is for a file and a folder that nobody else writes at that moment. Just "
+            "before the replacement it looks once more whether size, time, mode, owner, group or "
+            "number of links changed, and refuses then; that is a last look and no lock. It does "
+            "not keep ACLs and extended attributes. Do not use it as root in a folder that "
+            "others can write."
         ),
     )
     p.add_argument("file", help="the text file to clean; no symlink, no folder")
@@ -47,12 +53,14 @@ def _build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--check", action="store_true",
                       help="print only class and line number of each find; exit 1 if there is one")
     mode.add_argument("--in-place", action="store_true",
-                      help="replace the file in one step and keep its mode and owner")
+                      help="replace the file in one step and keep its mode, owner and group; "
+                           "only while nobody else writes the file or its folder")
     return p
 
 
 def _identity(st: os.stat_result) -> tuple:
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_mode, st.st_uid, st.st_gid,
+            st.st_nlink)
 
 
 def _lstat_regular(path: str) -> os.stat_result:
@@ -79,7 +87,8 @@ def _read(path: str) -> tuple[str, os.stat_result]:
             raise _Refused("was replaced while it was read; run it again")
         raw = fh.read()
     try:
-        return raw.decode("utf-8"), st
+        # Not the stat of the open file: on Windows its mode differs for a .cmd or .exe.
+        return raw.decode("utf-8"), before
     except UnicodeDecodeError:
         raise _Refused("is not UTF-8 text") from None
 
@@ -117,7 +126,11 @@ def _finds(text: str, cleaned: str) -> list[tuple[int | None, str]]:
 
 
 def _replace(path: str, text: str, st: os.stat_result) -> None:
-    """Put text in place of the file in one step, or leave the old file whole."""
+    """Put text in place of the file in one step, or leave the old file whole.
+
+    Only for a file and a folder that nobody else writes: the comparison before os.replace is
+    a last look, no lock.
+    """
     if st.st_nlink > 1:
         raise _Refused("has another name (hard link) that would keep the old text")
     fd, tmp = tempfile.mkstemp(prefix=".swarph-redact-", suffix=".tmp",

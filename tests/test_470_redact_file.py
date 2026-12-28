@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
@@ -272,6 +273,67 @@ def test_killed_in_place_leaves_the_old_file_and_no_secret_beside_it(tmp_path):
     assert f.read_bytes() == f"{key}\n".encode()
     left = [p for p in tmp_path.iterdir() if p != f]
     assert len(left) == 1 and key.encode() not in left[0].read_bytes() + done.stdout + done.stderr
+
+
+def _mode(f, monkeypatch):
+    f.chmod(0o444)
+
+
+def _link(f, monkeypatch):
+    try:
+        os.link(f, f.parent.parent / "other.md")
+    except OSError:
+        pytest.skip("no hard links here")
+
+
+def _told(name):
+    """The file system says another owner or group; a real change needs root."""
+    def change(f, monkeypatch):
+        real = os.lstat
+
+        def lstat(path, *a, **k):
+            st = real(path, *a, **k)
+            values = {n: getattr(st, n) for n in dir(st) if n.startswith("st_")}
+            return SimpleNamespace(**{**values, name: getattr(st, name) + 1})
+
+        monkeypatch.setattr(os, "lstat", lstat)
+    return change
+
+
+@pytest.mark.parametrize("change", [_mode, _link, _told("st_uid"), _told("st_gid")],
+                         ids=["mode", "links", "owner", "group"])
+def test_the_last_look_sees_more_than_the_content(tmp_path, monkeypatch, capfd, change):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    f = _write(folder / "note.md", f"{_github()}\n")
+    before, real = f.read_bytes(), os.fsync
+
+    def change_then_sync(fd):
+        change(f, monkeypatch)
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", change_then_sync)
+    assert _run(f, "--in-place") == 2
+    assert "was changed" in capfd.readouterr().err
+    assert f.read_bytes() == before
+    assert os.listdir(folder) == ["note.md"]
+
+
+@pytest.mark.parametrize("name", ["run.cmd", "run.exe", "run.sh"])
+def test_in_place_works_on_a_name_that_windows_can_run(tmp_path, name):
+    key = _github()
+    f = _write(tmp_path / name, f"{key}\n")
+    assert _run(f, "--in-place") == 0
+    assert key.encode() not in f.read_bytes()
+
+
+def test_the_help_promises_no_lock(capsys):
+    with pytest.raises(SystemExit):
+        _run("--help")
+    text = " ".join(capsys.readouterr().out.split())
+    for words in ("nobody else writes", "a last look and no lock", "ACLs and extended attributes",
+                  "as root in a folder that others can write"):
+        assert words in text
 
 
 def test_a_file_that_changes_meanwhile_is_not_overwritten(tmp_path, monkeypatch, capfd):
