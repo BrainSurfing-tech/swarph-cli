@@ -8,6 +8,7 @@ import itertools
 import random
 import re
 import secrets
+import string
 import subprocess
 import sys
 import uuid
@@ -15,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from swarph_cli import redact
 from swarph_cli.redact import redact_text_forced as cut
 
 SRC = str(Path(__file__).resolve().parents[1] / "src")
@@ -55,6 +57,7 @@ def test_two_flags_of_one_command():
     a, b = _word(), _word()
     assert cut(f"mysql -p{a} x -p{b}") == f"mysql -p{MASK} x -p{MASK}"
     assert cut(f"mysql -p{a} --password={b} x") == f"mysql -p{MASK} --password={MASK} x"
+    assert cut(f"docker login sshpass -p={a} x") == f"docker login sshpass -p{MASK} x"  # one flag, two programs
     assert cut(f"mysql -h db \\\n -p{a} -p{b}") == f"mysql -h db \\\n -p{MASK} -p{MASK}"
 
 
@@ -86,20 +89,22 @@ def test_a_stray_quote_does_not_take_the_whole_line():
 def test_a_password_after_a_finished_marker_as_user():
     a = _word()
     for user in ("[REDACTED:JWT]", "bob[REDACTED:JWT]:", "[REDACTED:JWT]:"):
-        assert cut(f"{CU} -u {user}{a} x") == f"{CU} -u {user}{MASK} x"
+        out = cut(f"{CU} -u {user}{a} x")
+        assert out == cut(out) == f"{CU} -u {user}{MASK} x"
     for text in (CU + " --user -p[REDACTED:CLI_PASSWORD] x", CU + " -u [REDACTED:JWT] x"):
         assert cut(text) == text
 
 
 def test_no_command_no_cut():
     for text in ("mkdir -p a/b && cp -p a b", "mysql -h db; mkdir -p a", "mysql -h db -p\n", "docker run -p 80:80 x",
-                 "docker login; docker run -p 80:80 x", "ssh -p 22 host", "curl x | sort -u a:b", "mysql is slow\nmkdir -pv a"):
+                 "docker login; docker run -p 80:80 x", "docker login -p -u bob", "sshpass -f file ssh -p 22 host", "ssh -p 22 host", "curl x | sort -u a:b", "mysql is slow\nmkdir -pv a"):
         assert cut(text) == text
 
 
 KINDS = {
     "a command and blanks": "mysql" + " " * 200_000, "docker and blanks": "docker" + " " * 200_000,
     "docker login and blanks": "docker login" + " " * 200_000, "curl and blanks": "curl" + " " * 200_000,
+    "beginnings of keys": "-----BEGIN PRIVATE KEY-----" * 30_000,
     "a command and newlines": "mysql" + "\n" * 200_000, "a flag and blanks": "mysql --password" + " " * 200_000,
     **{f"{unit!r} repeated": unit * (200_000 // len(unit)) for unit in (
         "mysql ", "mysql a\n", "mysql -pab ", "docker login ", "docker login -p x ", "curl ", "curl -u ", "curl -u a:b ",
@@ -147,3 +152,168 @@ def test_nothing_stays_that_an_old_pattern_cut():
 def test_ids_stay():
     text = "\n".join([secrets.token_hex(20) for _ in range(1000)] + [str(uuid.uuid4()) for _ in range(1000)])
     assert cut(text) == text
+
+
+# ── The layers together ───────────────────────────────────────────────────────
+# Every command line with an example of every other layer, in every place.
+
+_RNG = random.Random(2216)  # always the same values, so that a cell is always the same
+
+
+def _mixed(length: int, letters: str = string.ascii_letters) -> str:
+    """Random, with a digit in every third place, so that it never looks like a word."""
+    return "".join(_RNG.choice(string.digits if i % 3 == 2 else letters) for i in range(length))
+
+
+_JWT = ".".join(("ey" + "J" + _mixed(20), "ey" + "J" + _mixed(30), _mixed(43)))
+_UPPER = string.ascii_uppercase
+# An example for every layer: what stands before the value, the value, what stands behind it.
+EXAMPLES = {
+    "custom": ("", "Hunter-" + _mixed(9, _UPPER), ""),
+    "private key": ("", f"-----BEGIN PRIVATE KEY-----\n{_mixed(64)}\n-----END PRIVATE KEY-----", ""),
+    "github": ("", "gh" + "p_" + _mixed(36), ""),
+    "anthropic": ("", "sk-" + "ant-api03-" + _mixed(40), ""),
+    "openai": ("", "sk-" + "proj-" + _mixed(40), ""),
+    "xai": ("", "xai" + "-" + _mixed(40), ""),
+    "gcp": ("", "AI" + "za" + _mixed(35), ""),
+    "slack": ("", "xo" + "xb-" + _mixed(30), ""),
+    "aws key": ("", "AK" + "IA" + _mixed(16, _UPPER), ""),
+    "aws secret": ("aws_secret_access_key=", _mixed(40), ""),
+    "jwt": ("", _JWT, ""),
+    "bearer": ("Authorization: Bearer ", _mixed(32), ""),
+    "address": ("postgres://bob:", "Pw" + _mixed(9), "@db.example/shop"),
+    "address without scheme": ("bob:", "Pw" + _mixed(9), "@db.example"),
+    "key=value": ("password=", "Pw" + _mixed(9), ""),
+    "assignment": ("session_token=", _mixed(40), ""),
+    "rest of a jwt": ("session_token=x_", _JWT, ""),
+    "long random value": ("", _mixed(40), ""),
+    "gcp at an edge": ("x.", "AI" + "za" + _mixed(34) + "-", ""),
+    "glued key": ("x.id_", "gh" + "p_" + _mixed(36), ""),
+    "glued anthropic": ("x.ids", "sk-" + "ant-oat01-" + _mixed(40), ""),
+    "jwt after an escape": ("\\n", _JWT, ""),
+    "jwt after an underscore": ("x_", _JWT, ""),
+    "glued random value": ("", _mixed(43), ".\\n"),
+}
+RULES = [("HOUSE", r"Hunter-\w+")]
+# t: the example, c: the command, b, v and e: the three parts of the example
+PLACES = {
+    "before": "{t} {c}", "after": "{c} {t}", "line before": "{t}\n{c}", "line after": "{c}\n{t}", "both sides": "{t} {c} {t}",
+    "glued before": "{t}{c}", "glued after": "{c}{t}", "glued on both sides": "{t}{c}{t}", "before $( )": "{t} $({c})",
+    "around": "{b}$({c}){e}", "around, bare": "{b}{c}{e}", "around, quoted": '{b}"$({c})"{e}', "around, with the value": "{b}{v}$({c}){e}",
+    "glued to a plain marker": "[REDACTED]{c} {t}", "glued to a marker": "[REDACTED:JWT]{c} {t}", "glued to an open marker": "[REDACTED:{c} {t}",
+    "key=value, marker": "secret=[REDACTED:DSN_CREDENTIAL]{c} {t}", "key=value, open marker": "secret=[REDACTED:{c} {t}",
+}
+# Here the value stays, and it stays as well if the command is none (lorem -z ...). That is the
+# edge of the layer itself: ids and names stay because of it.
+BEHIND_A_HOST_OR_PATH = "in hub.example<value> or https://host/x<value> the value is a part of a name"
+LETTER_BESIDE = "a letter right beside it makes another word of it"
+BLANKS_INSIDE = "the password of an address holds no blanks, and the command has some"
+_HOST_OR_PATH = {"docker", "docker long", "cURL", "cURL long"}
+STAYS = {
+    **{(layer, place): (_HOST_OR_PATH, BEHIND_A_HOST_OR_PATH) for place in ("glued after", "glued on both sides")
+       for layer in ("github", "xai", "slack", "long random value", "glued random value")},
+    **{("address without scheme", place): ({"cURL", "cURL long"}, BEHIND_A_HOST_OR_PATH)
+       for place in ("glued after", "glued on both sides")},
+    **{(layer, place): (set(COMMANDS), LETTER_BESIDE) for place in ("glued after", "glued on both sides")
+       for layer in ("aws key", "jwt", "key=value")},
+    ("aws key", "glued before"): (set(COMMANDS), LETTER_BESIDE),
+    **{(layer, "around, with the value"): (set(COMMANDS), BLANKS_INSIDE) for layer in ("address", "address without scheme")},
+}
+# Every blank there is but the usual ones.
+MARKS_AND_STAND_INS = [c for c in map(chr, range(0x3001)) if c.isspace() and c not in " \t\n\r\v\f"]
+
+
+def _harmless(command: str) -> str:
+    return re.sub("mysql(dump|admin)?|docker login|sshpass|cu" + "rl", "lorem", command).replace("-p", "-z").replace("-u", "-z")
+
+
+def _stays(value: str, out: str) -> bool:
+    body = value.split("\n")[1] if "\n" in value else value
+    return any(body[i:i + 8] in out for i in range(6, len(body) - 7)) or body in out
+
+
+def test_every_layer_has_an_example_and_cuts_it():
+    layers = redact._LAYERS + redact._ADDED_LAYERS
+    assert [*EXAMPLES] == ["custom"] + [name for name, _ in layers if name != "command line"]
+    for name, parts in EXAMPLES.items():
+        out, fired = redact._replace_custom("".join(parts), [(n, re.compile(p)) for n, p in RULES])[0], []
+        if out != "".join(parts):
+            fired.append("custom")
+        for layer_name, layer in layers:
+            before, out = out, layer(out)
+            if out != before:
+                fired.append(layer_name)
+        assert name in fired and not _stays(parts[1], out), (name, fired)
+
+
+@pytest.mark.parametrize("layer", EXAMPLES)
+def test_every_command_with_every_layer_in_every_place(layer):
+    b, v, e = EXAMPLES[layer]
+    password, staying = "Hunter" + _mixed(9), {}
+    for place, form in PLACES.items():
+        for name, command in COMMANDS.items():
+            def text(line: str) -> str:
+                return form.format(t=b + v + e, c=line, b=b, v=v, e=e)
+
+            sent = text(command.format(password))
+            out = cut(sent, custom_rules=RULES)
+            assert not _stays(password, out), (place, name, out)
+            assert cut(out, custom_rules=RULES) == out, (place, name)
+            assert not any(mark in out for mark in MARKS_AND_STAND_INS), (place, name)
+            if v in sent and _stays(v, out):
+                assert _stays(v, cut(text(_harmless(command).format("word")), custom_rules=RULES)), (place, name, out)
+                staying.setdefault(place, set()).add(name)
+    assert staying == {place: names for (of, place), (names, _) in STAYS.items() if of == layer}
+
+
+def test_a_mark_in_the_sent_text_is_a_blank_like_any_other():
+    r"""Next to it stands the same text with \x0b there, a blank that is no mark and no stand-in."""
+    a, crowd = _word(), " " + "".join(MARKS_AND_STAND_INS)
+    forms = ["{m}mysql -p# x", "my{m}sql -p# x", "mysql{m} -p# x", "mysql{m}-p# x", "mysql -p{m}# x", "mysql -p#{m}y x", "mysql -p'#{m}y' x",
+             "docker{m}login -p # x", "secret=$(mysql{m} -p# x)", "]{m} -p# x", "[REDACTED:JWT]{m} -p# x", "secret=x{m} -p# x",
+             "[REDACTED:JWT] login{m} -p # x", "sshpass{m}-p # x", CU + "{m}-u bob:#{m} x", "no secret{m}here", "{m}"]
+    assert {*MARKS_AND_STAND_INS} == {*redact._CLI_MARKS, *redact._OTHER_BLANKS}
+    for form, tail, count, mark in itertools.product(forms, ("", crowd), (1, 3), MARKS_AND_STAND_INS):
+        text = form.replace("#", a) + tail
+        plain, sent = (cut(text.replace("{m}", m * count)) for m in ("\x0b", mark))
+        assert sent.replace(mark, "") == plain.replace("\x0b", "").replace(mark, ""), (form, mark)
+        assert sent.count(mark) == plain.count("\x0b") + tail.count(mark), (form, mark)
+
+
+def test_with_nearly_every_blank_in_the_text_the_password_goes_too():
+    crowd = "".join(MARKS_AND_STAND_INS)
+    for command in COMMANDS.values():
+        for before in ("secret=$(", "password=", "password=[REDACTED:JWT]", ""):
+            a = _word()
+            out = cut(before + command.format(a) + "\n" + crowd)
+            assert a not in out and out.endswith("\n" + crowd)
+
+
+def test_a_custom_rule_sees_the_text_as_it_was_sent():
+    a = _word()
+    assert cut(f"mysql -p{a} x", custom_rules=[("ALL", r"^mysql -p\w+ x$")]) == "[REDACTED:CUSTOM:ALL]"
+    assert cut(f"mysql -h db -p{a} x", custom_rules=[("NAME", "mysql")]) == f"[REDACTED:CUSTOM:NAME] -h db -p{MASK} x"
+    assert cut(f"mysql -p{a} x", custom_rules=[("NAME", "mysql ")]) == f"[REDACTED:CUSTOM:NAME]-p{MASK} x"
+    assert cut(f"docker login -p {a} x", custom_rules=[("A", "docker"), ("B", "login")]).endswith(f" -p {MASK} x")
+    assert cut("a\x1cb", custom_rules=[("MARK", "\x1c")]) == "a[REDACTED:CUSTOM:MARK]b"
+    assert cut(f"mysql  -p{a} x", custom_rules=[("ONE", "(?<=l) ")]) == f"mysql[REDACTED:CUSTOM:ONE] -p{MASK} x"
+    # The rule takes the blank behind a name that stands in a password: the password goes on behind it.
+    assert cut(f"mysql -p{a}curl {a} x", custom_rules=[("BLANK", "(?<=l) (?=H)")]) == f"mysql -p{MASK} x"
+    with pytest.raises(re.error) as error:
+        cut(f"mysql -p{a}", custom_rules=[("BAD", "(")])
+    assert not any(mark in str(error.value) for mark in MARKS_AND_STAND_INS)
+
+
+def test_names_in_a_quoted_password_do_not_count_toward_its_limit():
+    for quote in "'\"":
+        value = ("mysql curl " * 20)[:199] + "Z"
+        assert cut(f"mysql -p{quote}{value}{quote} x") == f"mysql -p{MASK} x"
+        assert cut(f"{CU} -u {quote}bob:{value}{quote} x") == f"{CU} -u {quote}bob:{MASK} x"
+
+
+def test_a_name_glued_to_a_word_is_a_command():
+    a = _word()
+    assert cut(f"shopmysql -p{a} x") == f"shopmysql -p{MASK} x"
+    assert cut("shopmysql -port 3306") == f"shopmysql -p{MASK} 3306"  # as mysql -port 3306 before
+    for text in ("dockerlogin -p 80:80", "nodocker run -p 80:80", "xmysql and then cp -p a b", "phpmysqladmin; mkdir -p a", "my" + CU + " -u me"):
+        assert cut(text) == text
