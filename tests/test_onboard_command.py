@@ -331,7 +331,7 @@ def test_unreadable_registry_still_sends_a_named_capability(
 
 def test_new_peer_asked_key_names_the_next_step(monkeypatch, tmp_path, capsys):
     """A new peer's deferred register keeps nothing. An asked key is named,
-    and the screen says the cell's own first onboard sets it."""
+    and the screen says nothing is stored yet and prints the command."""
     def get(url, token):
         if url.rstrip("/").endswith("/peers"):
             return 200, {"peers": [{"name": "lab-ovh", "ratified": True}]}
@@ -347,7 +347,124 @@ def test_new_peer_asked_key_names_the_next_step(monkeypatch, tmp_path, capsys):
     assert reg["body"]["capabilities"]["role"] == "witness"
     assert rc == 1
     assert "not taken: role=" in out
-    assert "the cell's own first onboard sets it" in out
+    assert "nothing is stored yet" in out
+    assert "--capability role=witness" in out
+    assert "the cell's own first onboard sets it" not in out
+
+
+def test_printed_command_stores_the_asked_value(monkeypatch, tmp_path, capsys):
+    """The printed line, run as that cell, stores the asked value.
+
+    The stand-in keeps capabilities the way PR 411 does at 434ac7ce
+    (server.py, the defer branch): a deferred register stores nothing,
+    and a cell's own register stores what was sent.
+    """
+    import os
+    import shlex
+    import site
+    import subprocess
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    stored = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def _send(self, status, payload):
+            raw = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0].rstrip("/")
+            if path == "/peers":
+                self._send(200, {"peers": [{"name": "lab-ovh", "ratified": True}]})
+                return
+            name = path.rsplit("/", 1)[-1]
+            if name in stored:
+                self._send(200, {"name": name, "capabilities": stored[name]})
+                return
+            self._send(404, {})
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}")
+            name = body["name"]
+            if body.get("defer_token_mint"):
+                kept = stored.get(name, {})
+            else:
+                kept = body.get("capabilities") or {}
+            stored[name] = kept
+            sent = body.get("capabilities") or {}
+            applied = json.dumps(kept, sort_keys=True) == json.dumps(sent, sort_keys=True)
+            self._send(200, {
+                "status": "registered",
+                "name": name,
+                "registered_unratified": True,
+                "token_status": "deferred" if body.get("defer_token_mint") else "existing",
+                "capabilities": kept,
+                "capabilities_applied": applied,
+            })
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{port}"
+    src = str(Path(onboard.__file__).resolve().parents[2])
+    python_paths = [src]
+    user_site = site.getusersitepackages()
+    if user_site and os.path.isdir(user_site):
+        python_paths.append(user_site)
+    home = tmp_path / "home"
+    home.mkdir()
+    shim_dir = tmp_path / "bin"
+    shim_dir.mkdir()
+    shim = shim_dir / "swarph"
+    shim.write_text(
+        "#!/bin/sh\n"
+        f"PYTHONPATH={shlex.quote(os.pathsep.join(python_paths))} "
+        f"exec {shlex.quote(sys.executable)} -m swarph_cli.main \"$@\"\n",
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+
+    def run_printed(peer, spec, expected):
+        monkeypatch.setenv("MESH_GATEWAY_TOKEN", "tok")
+        monkeypatch.setenv("SWARPH_SELF", "operator-box")
+        rc = onboard.run_onboard([
+            peer, "--gateway", url, "--state-dir", str(tmp_path / peer),
+            "--capability", spec,
+        ])
+        out = capsys.readouterr().out
+        assert rc == 1
+        cmds = [ln.strip() for ln in out.splitlines() if ln.strip().startswith("swarph onboard ")]
+        assert cmds, out
+        cmd = cmds[-1]
+        assert spec in cmd
+        env = {
+            "PATH": f"{shim_dir}:/usr/bin:/bin",
+            "HOME": str(home),
+            "TMPDIR": str(tmp_path),
+            "MESH_GATEWAY_TOKEN": "tok",
+            "SWARPH_SELF": peer,
+        }
+        run = subprocess.run(
+            ["/bin/sh", "-c", cmd], env=env, cwd=tmp_path,
+            text=True, capture_output=True, timeout=30,
+        )
+        assert run.returncode == 0, run.stderr
+        assert stored[peer] == expected
+
+    try:
+        run_printed("claim-peer", "can_claim_tasks=false", {"can_claim_tasks": False})
+        run_printed("role-peer", "role=x", {"role": "x"})
+    finally:
+        httpd.shutdown()
 
 
 def test_zero_is_not_false_on_the_screen(monkeypatch, tmp_path, capsys):
@@ -365,6 +482,7 @@ def test_zero_is_not_false_on_the_screen(monkeypatch, tmp_path, capsys):
     assert reg["body"]["capabilities"]["can_claim_tasks"] is False
     assert rc == 1
     assert "not taken: can_claim_tasks=False" in out
+    assert "nothing is stored yet" not in out
     assert "the cell's own first onboard sets it" not in out
 
 

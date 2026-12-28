@@ -26,6 +26,7 @@ import argparse
 import json
 import os
 import pathlib
+import shlex
 import sys
 import tempfile
 import urllib.error
@@ -1067,7 +1068,15 @@ def run_onboard(argv: list[str]) -> int:
                 if asked and key not in kept:
                     absent = True
         if absent:
-            print_safe("      the cell's own first onboard sets it")
+            parts = ["swarph", "onboard", canonical, "--gateway", args.gateway]
+            for word in asked:
+                parts.extend(["--capability", word])
+            command = " ".join(shlex.quote(part) for part in parts)
+            print_safe(
+                "      nothing is stored yet; run this as that cell, "
+                "with the same --capability words, quoted for the shell:"
+            )
+            print_safe("      " + command)
         if asked:
             unapplied_exit = 1
 
