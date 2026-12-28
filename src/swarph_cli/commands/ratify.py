@@ -57,6 +57,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "informed this ratification (audit-trail tightening).",
     )
     p.add_argument(
+        "--insider",
+        action="store_true",
+        default=False,
+        help="ask the gateway to add the ratified peer to the insiders group "
+        "in the same transaction (requires group-admin authority).",
+    )
+    p.add_argument(
         "--gateway",
         default=env_gateway(),
         help="mesh-gateway base URL.",
@@ -234,6 +241,8 @@ def run_ratify(argv: list[str]) -> int:
     }
     if args.witness_dm_id is not None:
         patch_body["witness_dm_id"] = args.witness_dm_id
+    if args.insider:
+        patch_body["insider"] = True
     status, body = _http_json(
         f"{args.gateway}/peers/{canonical}",
         token=token,
@@ -246,7 +255,33 @@ def run_ratify(argv: list[str]) -> int:
             file=sys.stderr,
         )
         return 2
-    print(f"      ok (ratified=true at {body.get('ratified_at')})")
+    insider_present = "insider" in body
+    insider_val = body.get("insider")
+    if args.insider:
+        if not insider_present:
+            print(
+                f"swarph ratify: {canonical} was ratified, but "
+                "not an insider: this gateway does not know the option",
+                file=sys.stderr,
+            )
+            return 2
+        if insider_val is not True:
+            print(
+                f"swarph ratify: {canonical} is not an insider "
+                f"(gateway returned insider={insider_val!r})",
+                file=sys.stderr,
+            )
+            return 2
+        insider_status = "insider=true"
+    elif insider_val is True:
+        insider_status = "insider=true"
+    elif insider_val is False:
+        insider_status = "insider=false"
+    elif not insider_present:
+        insider_status = "insider=false (not reported by gateway)"
+    else:
+        insider_status = f"insider={insider_val!r}"
+    print(f"      ok (ratified=true at {body.get('ratified_at')}, {insider_status})")
 
     # ── Step 5: audit row written by gateway as part of PATCH txn ────
     # Server-side §15.4a step 5 is atomic with step 4; we just verify
@@ -287,6 +322,6 @@ def run_ratify(argv: list[str]) -> int:
 
     print(
         f"\nratification complete: {canonical} ratified by {witness} "
-        f"(reason={args.reason!r}). audit-trail row stays forever."
+        f"({insider_status}, reason={args.reason!r}). audit-trail row stays forever."
     )
     return 0
