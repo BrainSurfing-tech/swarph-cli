@@ -119,6 +119,34 @@ def _is_standalone_secret(tok: str) -> bool:
     return True
 
 
+# ── Markers ───────────────────────────────────────────────────────────────────
+
+# Every class this module writes. A custom rule adds CUSTOM:<NAME>.
+CLASS_NAMES = (
+    "ANTHROPIC_KEY", "API_KEY", "AWS_KEY", "AWS_SECRET", "BEARER_TOKEN", "CLI_PASSWORD",
+    "DSN_CREDENTIAL", "GCP_API_KEY", "GITHUB_TOKEN", "HIGH_ENTROPY", "JWT", "PEM_PRIVATE_KEY",
+    "SLACK_TOKEN", "URI_CREDENTIAL",
+)
+_MARKERS = {name: f"[REDACTED:{name}]" for name in CLASS_NAMES}
+
+# A finished marker (card #2213): a class from above and its bracket right behind it, or the
+# plain "[REDACTED]" of other tools, which has nothing inside. The sender writes the text, so
+# an open marker or one with another name protects nothing. A custom name is short, so that no
+# usual random value fits in, and must not hide a key.
+_AWS_IN_NAME = r"[A-Z0-9_]*A[KS]IA[0-9A-Z]{16}"
+_AFTER_BRACKET = (  # (?-i: ...) because some rules ignore case and a class name does not
+    "(?-i:REDACTED(?::(?:" + "|".join(CLASS_NAMES)
+    + rf"|CUSTOM:(?!{_AWS_IN_NAME})[A-Z0-9_]{{1,32}}))?\])"
+)
+_FINISHED = rf"(?:\[{_AFTER_BRACKET})"
+FINISHED_MARKER_RE = re.compile(_FINISHED)
+# In front of a value: either no finished marker, or finished markers with more behind them.
+# Then only the rest is cut. Up to three closing signs at the end of the word are no rest.
+_BEFORE_VALUE = (
+    rf"(?:{_FINISHED}+(?!{_FINISHED})(?![.,;:!?)\]}}'\"`>*]{{0,3}}(?:\s|$))|(?!{_FINISHED}))"
+)
+
+
 # ── Patterns ──────────────────────────────────────────────────────────────────
 
 _PEM_RE = re.compile(
@@ -140,7 +168,7 @@ _GCP_FINAL_RE = re.compile(
 _SLACK_RE = re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{8,}\b")
 _AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
 _AWS_SECRET_RE = re.compile(
-    r"(?i)\b(aws_secret_access_key|aws_session_token)\b(\s*[:=]\s*)(['\"]?)(?!\[REDACTED)[A-Za-z0-9/+=]{20,}\3"
+    r"(?i)\b(aws_secret_access_key|aws_session_token)\b(\s*[:=]\s*)(['\"]?)[A-Za-z0-9/+=]{20,}\3"
 )
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_\-]{4,}\.eyJ[A-Za-z0-9_\-]{4,}(?:\.[A-Za-z0-9_\-]{4,})?\b")
 _JWT_LONG_DASH_RE = re.compile(r"-eyJ[A-Za-z0-9_\-]{36,}")
@@ -163,34 +191,36 @@ _JWT_AFTER_UNDERSCORE_RE = re.compile(
 _JWT_REST_RE = re.compile(
     r"\[REDACTED:HIGH_ENTROPY\](\.eyJ[A-Za-z0-9_\-]{4,}(?:\.[A-Za-z0-9_\-]{4,})?)"
 )
-_BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)(?!\[REDACTED)[A-Za-z0-9\-._~+/]{12,}=*")
+_BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9\-._~+/]{12,}=*")
 
 # URI & DSN credentials
 _URI_SCHEME_RE = re.compile(
-    r"\b([a-zA-Z][a-zA-Z0-9+.\-]*://[^/\s:@]+:)(?!\[REDACTED)([^@\s/]+)(@[^\s/]+)"
+    r"\b([a-zA-Z][a-zA-Z0-9+.\-]*://[^/\s:@]+:" + _BEFORE_VALUE + r")([^@\s/]+)(@[^\s/]+)"
 )
 _URI_SCHEME_LONG_RUN_RE = re.compile(r"(?<![a-zA-Z0-9+.\-])[a-zA-Z0-9+.\-]{128,}")
 _URI_SCHEME_START_RE = re.compile(r"\b[a-zA-Z]")
 _URI_SCHEME_MASK_TRANS = str.maketrans("+.-", "000")
 _URI_SCHEMELESS_RE = re.compile(
-    r"(?<!\[)(?<![a-zA-Z0-9/._\-:])(?!(?:REDACTED|CUSTOM):)([a-zA-Z0-9._\-]+:)(?!\[REDACTED)([^@\s:/]{2,})(@(?:localhost|(?:[a-zA-Z0-9\-]+\.)+[a-zA-Z]{2,}|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?)\b"
+    # Not the name inside a finished marker.
+    rf"(?<![a-zA-Z0-9/._\-:])(?!(?<=\[){_AFTER_BRACKET})([a-zA-Z0-9._\-]+:" + _BEFORE_VALUE
+    + r")([^@\s:/]{2,})(@(?:localhost|(?:[a-zA-Z0-9\-]+\.)+[a-zA-Z]{2,}|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?)\b"
 )
 _DSN_KEY_VALUE_RE = re.compile(
-    r"(?i)(?<![a-zA-Z0-9_])(?<!--)(password|passwd|pwd|api[_-]?key|auth[_-]?token|access[_-]?token|mesh_gateway_token|pgpassword|rediscli_auth|client_secret|secret)\b(\s*[:=]\s*)(?!\[REDACTED)(['\"]?)([^\s'\"&;,)]+)\3"
+    r"(?i)(?<![a-zA-Z0-9_])(?<!--)(password|passwd|pwd|api[_-]?key|auth[_-]?token|access[_-]?token|mesh_gateway_token|pgpassword|rediscli_auth|client_secret|secret)\b(\s*[:=]\s*)(['\"]?)(" + _BEFORE_VALUE + r")([^\s'\"&;,)]+)\3"
 )
 
 # CLI passwords
-_MYSQL_ATTACHED_RE = re.compile(r"\b(mysql(?:dump|admin)?(?:\s+[^\n;|]+?)?\s+-p)(?!\[REDACTED)(\S+)")
-_MYSQL_LONG_RE = re.compile(r"\b(mysql(?:dump|admin)?(?:\s+[^\n;|]+?)?\s+--password(?:=|\s+))(?!\[REDACTED)(\S+)")
+_MYSQL_ATTACHED_RE = re.compile(r"\b(mysql(?:dump|admin)?(?:\s+[^\n;|]+?)?\s+-p" + _BEFORE_VALUE + r")(\S+)")
+_MYSQL_LONG_RE = re.compile(r"\b(mysql(?:dump|admin)?(?:\s+[^\n;|]+?)?\s+--password(?:=|\s+)" + _BEFORE_VALUE + r")(\S+)")
 _DOCKER_LOGIN_RE = re.compile(
-    r"\b(docker\s+login(?:\s+[^\n;|]+?)?\s+(?:-p|--password)(?:=|\s+))(?!\[REDACTED)(?!-|--password-stdin\b)(\S+)"
+    r"\b(docker\s+login(?:\s+[^\n;|]+?)?\s+(?:-p|--password)(?:=|\s+)(?!-)" + _BEFORE_VALUE + r")(\S+)"
 )
-_SSHPASS_RE = re.compile(r"\b(sshpass\s+-p\s*)(?!\[REDACTED)(\S+)")
-_CURL_RE = re.compile(r"\b(curl(?:\s+[^\n;|]+?)?\s+(?:-u|--user)\s+[^:\s]+:)(?!\[REDACTED)(\S+)")
+_SSHPASS_RE = re.compile(r"\b(sshpass\s+-p\s*" + _BEFORE_VALUE + r")(\S+)")
+_CURL_RE = re.compile(r"\b(curl(?:\s+[^\n;|]+?)?\s+(?:-u|--user)\s+[^:\s]+:" + _BEFORE_VALUE + r")(\S+)")
 
 # Shannon entropy secret-assignment
 _SECRET_ASSIGN_RE = re.compile(
-    r"(?i)\b([a-z0-9_]*(?:token|secret|key|pass|cred|auth|private)[a-z0-9_]*)\b(\s*[:=]\s*)(['\"]?)(?!\[REDACTED)([A-Za-z0-9/+=\-_]{16,})\3"
+    r"(?i)\b([a-z0-9_]*(?:token|secret|key|pass|cred|auth|private)[a-z0-9_]*)\b(\s*[:=]\s*)(['\"]?)([A-Za-z0-9/+=\-_]{16,})\3"
 )
 
 # Standalone high-entropy secret token candidates: '=' only at trailing padding
@@ -212,8 +242,7 @@ _RUN_PIECE_RE = re.compile(r"([-_]*)(?:[0-9a-fA-F]{7,}|[A-Z]?[a-z]+|[A-Z]+|[0-9]
 # A new start follows a word character. Check the left context after the
 # literal prefix so the regex can skip to a possible prefix first.
 _GLUED_PROVIDER_RE = re.compile(
-    # An unterminated marker cannot rescan past another open or whitespace.
-    r"\[REDACTED:[^\[\]\s]*\]"
+    _FINISHED +
     r"|g(?:(?<=\wg)ithub_pat_|h(?:(?<=\wgh)(?<![a-zA-Z]gh)|(?<=\\[nrt]gh))[opusr]_)"
     r"(?P<GITHUB_TOKEN>[A-Za-z0-9_]{20,})"
     r"|sk-(?<=\wsk-)(?:"
@@ -228,7 +257,7 @@ _GLUED_PROVIDER_RE = re.compile(
 # Every versioned form named in Anthropic's documentation or in its Claude Code client.
 # A pattern of its own: in the one above, its body could take in a key that is cut today.
 _GLUED_ANTHROPIC_RE = re.compile(
-    r"\[REDACTED:[^\[\]\s]*\]"
+    _FINISHED +
     r"|sk-(?<=\wsk-)ant-(?=(?:api|admin|sid|oat|ort|apst)[0-9]{2}-)(?P<ANTHROPIC_KEY>[A-Za-z0-9_-]{8,})"
 )
 _GLUED_PROVIDER_PREFIXES = (
@@ -253,7 +282,7 @@ def _replace_glued_provider_keys(text: str, pattern=_GLUED_PROVIDER_RE) -> str:
             continue
         if label == "XAI_KEY":
             label = "API_KEY"
-        parts.extend((text[copied_until:start], f"[REDACTED:{label}]"))
+        parts.extend((text[copied_until:start], _MARKERS[label]))
         copied_until = end
     if not parts:
         return text
@@ -261,13 +290,20 @@ def _replace_glued_provider_keys(text: str, pattern=_GLUED_PROVIDER_RE) -> str:
     return "".join(parts)
 
 
-def _marker_for(run: str, otherwise: str = "[REDACTED:HIGH_ENTROPY]") -> str:
+def _marker_for(run: str, otherwise: str = _MARKERS["HIGH_ENTROPY"]) -> str:
     """The marker for a run that is cut whole: the class of each known key inside it, if any.
 
     secret_guard lets an id pass if HIGH_ENTROPY is all it finds, so no known key may get it.
     """
     named = _replace_glued_provider_keys(_replace_glued_provider_keys(run), _GLUED_ANTHROPIC_RE)
     return "".join(re.findall(r"\[REDACTED:\w+\]", named)) or otherwise
+
+
+def _custom_name(name) -> str:
+    safe_name = re.sub(r"[^A-Za-z0-9]", "_", str(name)).upper()[:32]
+    if re.match(_AWS_IN_NAME, safe_name):
+        return "UNNAMED"  # no error: a caller that fails open would let the text through
+    return safe_name
 
 
 def _normalize_custom_rules(custom_rules) -> list[tuple[str, re.Pattern]]:
@@ -284,7 +320,7 @@ def _normalize_custom_rules(custom_rules) -> list[tuple[str, re.Pattern]]:
                 raise ValueError(f"Invalid custom redaction rule: {item!r}")
             if not str(name).strip():
                 raise ValueError(f"Custom rule name cannot be empty: {item!r}")
-            safe_name = re.sub(r"[^A-Za-z0-9]", "_", str(name)).upper()
+            safe_name = _custom_name(name)
             if isinstance(pat, str):
                 pat = re.compile(pat)
             rules.append((safe_name, pat))
@@ -303,7 +339,7 @@ def _normalize_custom_rules(custom_rules) -> list[tuple[str, re.Pattern]]:
                 raise ValueError(f"Invalid custom redaction rule in SWARPH_REDACT_CUSTOM_RULES: {item!r}")
             if not str(name).strip():
                 raise ValueError(f"Custom rule name cannot be empty: {item!r}")
-            safe_name = re.sub(r"[^A-Za-z0-9]", "_", str(name)).upper()
+            safe_name = _custom_name(name)
             if isinstance(pat, str):
                 pat = re.compile(pat)
             rules.append((safe_name, pat))
@@ -341,7 +377,7 @@ def _replace_jwts(text: str) -> str:
     if ".eyJ" not in text:
         return text
     if "-eyJ" not in text:
-        return _JWT_RE.sub("[REDACTED:JWT]", text)
+        return _JWT_RE.sub(_MARKERS["JWT"], text)
     runs: list[tuple[int, int]] = []
     append_run = runs.append
     find = text.find
@@ -354,10 +390,10 @@ def _replace_jwts(text: str) -> str:
             continue
         masked_chars += end - start
         if masked_chars > dense_limit:
-            return _JWT_ONCE_RE.sub(lambda match: f"{match[1]}[REDACTED:JWT]", text)
+            return _JWT_ONCE_RE.sub(lambda match: match[1] + _MARKERS["JWT"], text)
         append_run((start, end))
     if not runs:
-        return _JWT_RE.sub("[REDACTED:JWT]", text)
+        return _JWT_RE.sub(_MARKERS["JWT"], text)
     parts: list[str] = []
     append = parts.append
     copied_until = 0
@@ -372,7 +408,7 @@ def _replace_jwts(text: str) -> str:
     out_pos = 0
     for m in _JWT_RE.finditer(masked):
         out_append(text[out_pos:m.start()])
-        out_append("[REDACTED:JWT]")
+        out_append(_MARKERS["JWT"])
         out_pos = m.end()
     out_append(text[out_pos:])
     return "".join(out_parts)
@@ -394,7 +430,7 @@ def _replace_scheme_credentials(text: str) -> str:
     if "://" not in text or "@" not in text:
         return text
     if "-" not in text and "." not in text and "+" not in text:
-        return _URI_SCHEME_RE.sub(r"\1[REDACTED:URI_CREDENTIAL]\3", text)
+        return _URI_SCHEME_RE.sub(rf"\1{_MARKERS['URI_CREDENTIAL']}\3", text)
     runs: list[tuple[int, int]] = []
     append_run = runs.append
     find = text.find
@@ -421,7 +457,7 @@ def _replace_scheme_credentials(text: str) -> str:
             continue
         append_run((s, lim))
     if not runs:
-        return _URI_SCHEME_RE.sub(r"\1[REDACTED:URI_CREDENTIAL]\3", text)
+        return _URI_SCHEME_RE.sub(rf"\1{_MARKERS['URI_CREDENTIAL']}\3", text)
     parts: list[str] = []
     append = parts.append
     copied_until = 0
@@ -437,7 +473,7 @@ def _replace_scheme_credentials(text: str) -> str:
     for m in _URI_SCHEME_RE.finditer(masked):
         out_append(text[out_pos : m.start(1)])
         out_append(text[m.start(1) : m.end(1)])
-        out_append("[REDACTED:URI_CREDENTIAL]")
+        out_append(_MARKERS["URI_CREDENTIAL"])
         out_append(text[m.start(3) : m.end(3)])
         out_pos = m.end()
     out_append(text[out_pos:])
@@ -467,24 +503,14 @@ def _holds_urlsafe_token(run: str) -> bool:
 def _replace_standalone_tokens(
     text: str, candidates=_STANDALONE_CANDIDATE_RE, is_secret=_is_standalone_secret
 ) -> str:
+    # No marker needs protection here: a finished one holds no lower case, and both checks
+    # ask for it. An open one must not hide what stands behind it (card #2213).
     parts = []
     copied_until = 0
-    marker = "[REDACTED:"
-    next_marker = text.find(marker)
-    marker_end = -1
     for m in candidates.finditer(text):
-        start, end = m.start(1), m.end(1)
-        # Walk existing markers once, including any nested opens before the same close.
-        while next_marker >= 0 and next_marker + len(marker) <= start:
-            marker_end = text.find("]", next_marker)
-            if marker_end == -1:
-                marker_end = len(text)
-                next_marker = -1
-            else:
-                next_marker = text.find(marker, marker_end + 1)
-        if start > marker_end and is_secret(m.group(1)):
-            parts.extend((text[copied_until:start], _marker_for(m.group(1))))
-            copied_until = end
+        if is_secret(m.group(1)):
+            parts.extend((text[copied_until:m.start(1)], _marker_for(m.group(1))))
+            copied_until = m.end(1)
     if not parts:
         return text
     parts.append(text[copied_until:])
@@ -525,37 +551,37 @@ def _apply_redaction_layers(text: str, *, custom_rules=None) -> str:
         out = pat.sub(f"[REDACTED:CUSTOM:{safe_name}]", out)
 
     # Layer 2: PEM Private Keys
-    out = _PEM_RE.sub("[REDACTED:PEM_PRIVATE_KEY]", out)
+    out = _PEM_RE.sub(_MARKERS["PEM_PRIVATE_KEY"], out)
 
     # Layer 3: Known Secret Patterns
-    out = _GITHUB_RE.sub("[REDACTED:GITHUB_TOKEN]", out)
-    out = _ANTHROPIC_RE.sub("[REDACTED:ANTHROPIC_KEY]", out)
-    out = _OPENAI_RE.sub("[REDACTED:API_KEY]", out)
-    out = _XAI_RE.sub("[REDACTED:API_KEY]", out)
-    out = _GCP_RE.sub("[REDACTED:GCP_API_KEY]", out)
-    out = _SLACK_RE.sub("[REDACTED:SLACK_TOKEN]", out)
-    out = _AWS_KEY_RE.sub("[REDACTED:AWS_KEY]", out)
-    out = _AWS_SECRET_RE.sub(r"\1\2[REDACTED:AWS_SECRET]", out)
+    out = _GITHUB_RE.sub(_MARKERS["GITHUB_TOKEN"], out)
+    out = _ANTHROPIC_RE.sub(_MARKERS["ANTHROPIC_KEY"], out)
+    out = _OPENAI_RE.sub(_MARKERS["API_KEY"], out)
+    out = _XAI_RE.sub(_MARKERS["API_KEY"], out)
+    out = _GCP_RE.sub(_MARKERS["GCP_API_KEY"], out)
+    out = _SLACK_RE.sub(_MARKERS["SLACK_TOKEN"], out)
+    out = _AWS_KEY_RE.sub(_MARKERS["AWS_KEY"], out)
+    out = _AWS_SECRET_RE.sub(rf"\1\2{_MARKERS['AWS_SECRET']}", out)
     out = _replace_jwts(out)
-    out = _BEARER_RE.sub(r"\1[REDACTED:BEARER_TOKEN]", out)
+    out = _BEARER_RE.sub(rf"\1{_MARKERS['BEARER_TOKEN']}", out)
 
     # Layer 4: URI & DSN Credentials
     out = _replace_scheme_credentials(out)
-    out = _URI_SCHEMELESS_RE.sub(r"\1[REDACTED:URI_CREDENTIAL]\3", out)
-    out = _DSN_KEY_VALUE_RE.sub(r"\1\2[REDACTED:DSN_CREDENTIAL]", out)
+    out = _URI_SCHEMELESS_RE.sub(rf"\1{_MARKERS['URI_CREDENTIAL']}\3", out)
+    out = _DSN_KEY_VALUE_RE.sub(rf"\1\2\4{_MARKERS['DSN_CREDENTIAL']}", out)
 
     # Layer 5: Low-Entropy CLI Passwords
-    out = _MYSQL_ATTACHED_RE.sub(r"\1[REDACTED:CLI_PASSWORD]", out)
-    out = _MYSQL_LONG_RE.sub(r"\1[REDACTED:CLI_PASSWORD]", out)
-    out = _DOCKER_LOGIN_RE.sub(r"\1[REDACTED:CLI_PASSWORD]", out)
-    out = _SSHPASS_RE.sub(r"\1[REDACTED:CLI_PASSWORD]", out)
-    out = _CURL_RE.sub(r"\1[REDACTED:CLI_PASSWORD]", out)
+    out = _MYSQL_ATTACHED_RE.sub(rf"\1{_MARKERS['CLI_PASSWORD']}", out)
+    out = _MYSQL_LONG_RE.sub(rf"\1{_MARKERS['CLI_PASSWORD']}", out)
+    out = _DOCKER_LOGIN_RE.sub(rf"\1{_MARKERS['CLI_PASSWORD']}", out)
+    out = _SSHPASS_RE.sub(rf"\1{_MARKERS['CLI_PASSWORD']}", out)
+    out = _CURL_RE.sub(rf"\1{_MARKERS['CLI_PASSWORD']}", out)
 
     # Layer 6: Shannon Entropy Scoring
     out = _SECRET_ASSIGN_RE.sub(_replace_secret_assignment, out)
-    out = _JWT_REST_RE.sub(lambda m: _marker_for(m.group(1), "[REDACTED:JWT]"), out)
+    out = _JWT_REST_RE.sub(lambda m: _marker_for(m.group(1), _MARKERS["JWT"]), out)
     out = _replace_standalone_tokens(out)
-    out = _GCP_FINAL_RE.sub("[REDACTED:GCP_API_KEY]", out)
+    out = _GCP_FINAL_RE.sub(_MARKERS["GCP_API_KEY"], out)
 
     # The extra pass only replaces literal text between main's redaction
     # markers. It cannot preempt, overlap or relabel an earlier replacement.
@@ -571,9 +597,9 @@ def _apply_added_passes(text: str) -> str:
     gives this class comes last.
     """
     text = _replace_glued_provider_keys(text, _GLUED_ANTHROPIC_RE)
-    text = _JWT_AFTER_ESCAPE_RE.sub("[REDACTED:JWT]", text)
+    text = _JWT_AFTER_ESCAPE_RE.sub(_MARKERS["JWT"], text)
     if ".eyJ" in text:
-        text = _JWT_AFTER_UNDERSCORE_RE.sub(r"\1[REDACTED:JWT]", text)
+        text = _JWT_AFTER_UNDERSCORE_RE.sub(rf"\1{_MARKERS['JWT']}", text)
     return _replace_standalone_tokens(text, _URLSAFE_RUN_RE, _holds_urlsafe_token)
 
 
