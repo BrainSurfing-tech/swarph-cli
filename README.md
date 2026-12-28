@@ -873,7 +873,7 @@ swarph mesh reply <message-id> --as alice --gateway http://127.0.0.1:18788 --con
 swarph mesh inbox --as bob --gateway http://127.0.0.1:18788
 ```
 
-For a **newcomer on another machine**, `127.0.0.1` only listens on the operator's machine, so bind a reachable private or tailnet address with `swarph gateway serve --host <tailnet-or-private-ip> --port 18788` (or sit behind HTTPS) and pass that `http://<tailnet-or-private-ip>:18788` or `https://...` URL in `--gateway`. Plain HTTP belongs inside a private or encrypted network (such as a tailnet) or on local loopback, never exposed without HTTPS.
+For a **newcomer on another machine**, `127.0.0.1` only listens on the operator's machine, so bind a reachable private or tailnet address with `swarph gateway serve --host <tailnet-or-private-ip> --port 18788` (or sit behind HTTPS) and pass `--gateway http://<tailnet-or-private-ip>:18788` (or `--gateway https://...`). Plain HTTP belongs inside a private or encrypted network (such as a tailnet) or on local loopback, never exposed without HTTPS.
 
 #### Using `swarph join` on servers that support device join
 
