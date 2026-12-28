@@ -943,3 +943,319 @@ def test_r2_printed_command_executes_against_standin_gateway_with_spaces_and_quo
         assert len(registers) == 1, f"{label} expected 1 register call, got {calls!r}"
         assert registers[0][2]["name"] == PEER
         assert registers[0][3] == f"Bearer {TOKEN}"
+
+
+# ── Card #2209 / Obligation #10749: 404 against bundled `swarph gateway serve` ─
+
+def _free_loopback_port() -> int:
+    for _ in range(20):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        if port != 8788:
+            return port
+    raise RuntimeError("could not allocate a non-8788 loopback port")
+
+
+@pytest.fixture
+def package_gateway_serve(tmp_path):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("uvicorn")
+    import http.client
+    import site
+
+    repo_root = Path(__file__).resolve().parents[1]
+    port = _free_loopback_port()
+    db_path = tmp_path / "gateway.db"
+    op_token = "O" * 43
+    op_token_file = tmp_path / "operator.token"
+    op_token_file.write_text(op_token + "\n", encoding="utf-8")
+    op_token_file.chmod(0o600)
+
+    py_paths = [str(repo_root / "src")]
+    if os.environ.get("PYTHONPATH"):
+        py_paths.append(os.environ["PYTHONPATH"])
+    user_site = site.getusersitepackages()
+    if user_site and os.path.isdir(user_site):
+        py_paths.append(user_site)
+
+    env = _env(tmp_path)
+    env["PYTHONPATH"] = os.pathsep.join(py_paths)
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "swarph_cli",
+            "gateway",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--db",
+            str(db_path),
+            "--token",
+            op_token,
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        ready = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                out, err = proc.communicate(timeout=2)
+                raise RuntimeError(f"gateway serve exited early ({proc.returncode}):\n{out}\n{err}")
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
+                conn.request("GET", "/health")
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                if resp.status == 200:
+                    ready = True
+                    break
+            except OSError:
+                time.sleep(0.05)
+        if not ready:
+            proc.terminate()
+            out, err = proc.communicate(timeout=3)
+            raise RuntimeError(f"gateway serve never returned 200 on /health:\n{out}\n{err}")
+        yield f"http://127.0.0.1:{port}", op_token_file, env
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+
+
+def _run_cli_with_home(home: Path, base_env: dict[str, str], *args: str, input_text: str = "") -> subprocess.CompletedProcess:
+    env = dict(base_env)
+    env["HOME"] = str(home)
+    env["USERPROFILE"] = str(home)
+    return subprocess.run(
+        [sys.executable, "-m", "swarph_cli", *args],
+        env=env,
+        input=input_text,
+        text=True,
+        capture_output=True,
+        timeout=20,
+    )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX credential storage")
+def test_join_404_text_against_package_gateway_serve(tmp_path, package_gateway_serve):
+    url, _op_file, base_env = package_gateway_serve
+    carol_home = tmp_path / "carol_home"
+    carol_home.mkdir()
+
+    res = _run_cli_with_home(
+        carol_home, base_env, "join", url, "--name", "carol", "--allow-unsafe-http"
+    )
+    assert res.returncode == 1
+    assert "does not support device join" in res.stderr
+    assert "HTTP 404 on /join/requests" in res.stderr
+    assert "swarph onboard" in res.stderr
+    assert "~/.config/swarph/carol.peer_token" in res.stderr
+    assert "mode 600" in res.stderr
+    # swarph_mesh.attribution creates an empty ~/.swarph dir at import time
+    # (before run_join executes); swarph join itself leaves zero files and no .config/.
+    assert not (carol_home / ".config").exists()
+    assert [p for p in carol_home.rglob("*") if p != carol_home / ".swarph"] == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX credential storage")
+def test_join_404_json_against_package_gateway_serve(tmp_path, package_gateway_serve):
+    url, _op_file, base_env = package_gateway_serve
+    carol_home = tmp_path / "carol_home"
+    carol_home.mkdir()
+
+    res = _run_cli_with_home(
+        carol_home, base_env, "join", url, "--name", "carol", "--allow-unsafe-http", "--json"
+    )
+    assert res.returncode == 1
+    assert res.stderr == ""
+    lines = res.stdout.splitlines()
+    assert len(lines) == 1
+    ev = json.loads(lines[0])
+    assert ev["event"] == "failed"
+    assert ev["error"] == "join_unsupported"
+    assert ev["credential_kept"] is False
+    assert ev["token_file"] is None
+    assert ev["config_file"] is None
+    assert "onboard" in ev["message"]
+    assert ".peer_token" in ev["message"]
+    assert "600" in ev["message"]
+    # swarph_mesh.attribution creates an empty ~/.swarph dir at import time
+    # (before run_join executes); swarph join itself leaves zero files and no .config/.
+    assert not (carol_home / ".config").exists()
+    assert [p for p in carol_home.rglob("*") if p != carol_home / ".swarph"] == []
+
+
+def test_mesh_approve_404_against_package_gateway_serve(tmp_path, package_gateway_serve):
+    url, op_file, base_env = package_gateway_serve
+    op_home = tmp_path / "op_home"
+    op_home.mkdir()
+
+    res = _run_cli_with_home(
+        op_home,
+        base_env,
+        "mesh",
+        "approve",
+        "ABCD-EFGH",
+        "--gateway",
+        url,
+        "--token-file",
+        str(op_file),
+        "--witness",
+        "alice",
+        "--allow-unsafe-http",
+    )
+    assert res.returncode == 1
+    assert "has no device join" in res.stderr
+    assert "404" in res.stderr
+    assert "refused or no longer pending" not in res.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX credential storage")
+def test_404_distinguished_from_refusal_and_request_not_found(tmp_path, monkeypatch, capsys):
+    import argparse
+    from swarph_cli.commands import join as join_mod
+
+    # (a) approve_join with 404 {"error": "request_not_found"} keeps existing refusal
+    server_a, thread_a, url_a, _, responses_a, _ = _make_gateway()
+    try:
+        responses_a["/join/requests/preview"] = (404, {"error": "request_not_found"})
+        op_file = tmp_path / "op.token"
+        op_file.write_text("O" * 43 + "\n", encoding="utf-8")
+        op_file.chmod(0o600)
+        args = argparse.Namespace(
+            code="ABCD-EFGH",
+            witness="alice",
+            gateway=url_a,
+            token_file=str(op_file),
+            allow_unsafe_http=True,
+            refuse=False,
+        )
+        assert join_mod.approve_join(args) == 1
+        cap = capsys.readouterr()
+        assert "refused or request is no longer pending" in cap.err
+        assert "has no device join" not in cap.err
+
+        # (b) run_join with 403 {"error": "browser_join_not_allowed"} keeps code="request_refused"
+        home_b = tmp_path / "home_b"
+        home_b.mkdir()
+        responses_a["/join/requests"] = (403, {"error": "browser_join_not_allowed"})
+        monkeypatch.setenv("HOME", str(home_b))
+        monkeypatch.setattr(sys, "stdin", io.StringIO())
+        assert join_mod.run_join([url_a, "--name", PEER, "--allow-unsafe-http", "--json"]) == 1
+        cap = capsys.readouterr()
+        assert cap.err == ""
+        ev_b = json.loads(cap.out.splitlines()[0])
+        assert ev_b["event"] == "failed"
+        assert ev_b["error"] == "request_refused"
+        assert ev_b["error"] != "join_unsupported"
+        assert list(home_b.rglob("*")) == []
+    finally:
+        server_a.shutdown()
+        server_a.server_close()
+        thread_a.join(timeout=2)
+
+    # (c) run_join with plain-text 404 emits code="join_unsupported" and leaves nothing on disk
+    class PlainText404Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length:
+                self.rfile.read(length)
+            body = b"Not Found"
+            self.send_response(404)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    server_c = ThreadingHTTPServer(("127.0.0.1", 0), PlainText404Handler)
+    thread_c = threading.Thread(target=server_c.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread_c.start()
+    try:
+        url_c = f"http://127.0.0.1:{server_c.server_port}"
+        home_c = tmp_path / "home_c"
+        home_c.mkdir()
+        monkeypatch.setenv("HOME", str(home_c))
+        monkeypatch.setattr(sys, "stdin", io.StringIO())
+        assert join_mod.run_join([url_c, "--name", PEER, "--allow-unsafe-http", "--json"]) == 1
+        cap = capsys.readouterr()
+        assert cap.err == ""
+        ev_c = json.loads(cap.out.splitlines()[0])
+        assert ev_c["event"] == "failed"
+        assert ev_c["error"] == "join_unsupported"
+        assert list(home_c.rglob("*")) == []
+    finally:
+        server_c.shutdown()
+        server_c.server_close()
+        thread_c.join(timeout=2)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX credential storage")
+def test_readme_gateway_serve_handoff_against_package_server(tmp_path, package_gateway_serve):
+    import shutil
+
+    url, op_file, base_env = package_gateway_serve
+    op_home = tmp_path / "op_home"
+    new_home = tmp_path / "new_home"
+    op_home.mkdir()
+    new_home.mkdir()
+
+    res_alice = _run_cli_with_home(
+        op_home, base_env, "onboard", "alice", "--gateway", url, "--token-file", str(op_file)
+    )
+    assert res_alice.returncode == 0, res_alice.stdout + res_alice.stderr
+
+    res_bob = _run_cli_with_home(
+        op_home, base_env, "onboard", "bob", "--gateway", url, "--token-file", str(op_file)
+    )
+    assert res_bob.returncode == 0, res_bob.stdout + res_bob.stderr
+
+    src_bob_token = op_home / ".config" / "swarph" / "bob.peer_token"
+    assert src_bob_token.exists()
+    assert src_bob_token.stat().st_mode & 0o777 == 0o600
+
+    dst_dir = new_home / ".config" / "swarph"
+    dst_dir.mkdir(parents=True, mode=0o700)
+    dst_bob_token = dst_dir / "bob.peer_token"
+    shutil.copy2(src_bob_token, dst_bob_token)
+    dst_bob_token.chmod(0o600)
+    assert dst_bob_token.stat().st_mode & 0o777 == 0o600
+
+    res_send = _run_cli_with_home(
+        new_home,
+        base_env,
+        "mesh",
+        "send",
+        "alice",
+        "--as",
+        "bob",
+        "--gateway",
+        url,
+        "--kind",
+        "fyi",
+        "--content",
+        "hello from bob",
+    )
+    assert res_send.returncode == 0, res_send.stdout + res_send.stderr
+
+    res_inbox = _run_cli_with_home(
+        op_home, base_env, "mesh", "inbox", "--as", "alice", "--gateway", url
+    )
+    assert res_inbox.returncode == 0, res_inbox.stdout + res_inbox.stderr
+    assert "hello from bob" in res_inbox.stdout

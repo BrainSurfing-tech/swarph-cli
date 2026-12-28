@@ -822,6 +822,42 @@ swarph add swarph://skill/swarph-builtin/swarph-intro     # install a builtin sk
 
 ### `swarph join`
 
+**Which servers support `swarph join`:** servers that expose the device-code endpoints (`/join/requests`, `/join/requests/preview`, `/join/requests/decision`, `/join/token`), such as the separate gateway deployment.
+
+**`swarph gateway serve` (the server bundled in this package) does NOT support device join yet.** Calling `swarph join` or `swarph mesh approve` against `swarph gateway serve` returns HTTP `404` and stops without writing anything to disk.
+
+#### Adding a newcomer on `swarph gateway serve`
+
+Use `swarph onboard` with the operator token instead:
+
+**Step 1 (Operator)** starts the server and saves the printed operator token (`mode 600`):
+
+```bash
+swarph gateway serve --host 127.0.0.1 --port 18788
+# Copy the printed operator token to ~/operator.token and lock permissions:
+# printf '%s\n' '<operator-token>' > ~/operator.token && chmod 600 ~/operator.token
+```
+
+**Step 2 (Operator)** creates the operator's and newcomer's tokens:
+
+```bash
+swarph onboard alice --gateway http://127.0.0.1:18788 --token-file ~/operator.token
+swarph onboard bob --gateway http://127.0.0.1:18788 --token-file ~/operator.token
+```
+
+On a fresh `swarph gateway serve` (before any peer is ratified), `swarph onboard bob` writes the once-only token file `~/.config/swarph/bob.peer_token` (mode `600`) in the operator's home directory. Transfer `bob.peer_token` to the newcomer out of band. *(On an established server that already has a ratified peer and `/whoami`, `swarph onboard` defers token minting and `swarph mesh mint <name> --gateway <url> --token-file ~/operator.token --out ./<name>.peer_token` creates the handoff file instead.)*
+
+**Step 3 (Newcomer)** saves the file in their own home as `~/.config/swarph/bob.peer_token` (mode `600`), then sends and reads messages:
+
+```bash
+mkdir -p -m 700 ~/.config/swarph
+install -m 600 /path/to/bob.peer_token ~/.config/swarph/bob.peer_token
+swarph mesh send alice --as bob --gateway http://127.0.0.1:18788 --kind fyi --content "hello from bob"
+swarph mesh inbox --as alice --gateway http://127.0.0.1:18788
+```
+
+#### Using `swarph join` on servers that support device join
+
 On a new machine, run `swarph join` first, then `swarph onboard`. It performs device-code onboarding without a human-mediated token handoff:
 
 ```bash
@@ -837,7 +873,7 @@ What a newcomer sees:
 - **`--json` NDJSON events:** emits only compact single-line JSON objects to stdout (`flush=True`), with no prose on stdout/stderr and no interactive prompts:
   - `code` — emitted immediately after `POST /join/requests` succeeds (`name`, `gateway`, `user_code`, `expires_in`, `interval`, `transport`, `approve_command`)
   - `approved` — emitted on exit `0` (`name`, `gateway`, `witness`, `registered_unratified`, `credential_kept`, `token_file`, `config_file`, `handshake_sent`, `questions`, `next_command`)
-  - `failed` — emitted on exit `1` (`name`, `gateway`, `error`, `message`, `credential_kept`, `token_file`, `config_file`)
+  - `failed` — emitted on exit `1` (`name`, `gateway`, `error`, `message`, `credential_kept`, `token_file`, `config_file`), including `error: "join_unsupported"` when `/join/requests` returns HTTP `404`
 
 `peer_token` and `device_code` are never printed in text or `--json` output.
 

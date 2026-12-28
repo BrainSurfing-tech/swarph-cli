@@ -114,11 +114,19 @@ def _request(url, method, path, body=None, token=None, timeout=15):
         raw = response.read(16385)
         if len(raw) > 16384:
             raise JoinError("gateway response too large", code="gateway_error")
+        retry = response.getheader("Retry-After", "5")
+        retry = max(5, min(int(retry), 900)) if retry.isdecimal() else 5
+        if response.status == 404:
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                return 404, {}, retry
+            if type(payload) is not dict:
+                return 404, {}, retry
+            return 404, payload, retry
         payload = json.loads(raw)
         if type(payload) is not dict:
             raise JoinError("invalid gateway response", code="gateway_error")
-        retry = response.getheader("Retry-After", "5")
-        retry = max(5, min(int(retry), 900)) if retry.isdecimal() else 5
         return response.status, payload, retry
     except (OSError, ValueError, http.client.HTTPException):
         raise JoinError("gateway request failed; check the URL and tailnet connectivity; do not blindly retry a token pickup", code="gateway_error") from None
@@ -189,6 +197,8 @@ def run_join(argv):
     reservations = []
     token_saved = config_saved = existing_token = onboard_printed = False
     token = device = None
+    folder = None
+    config_parent_existed = config_folder_existed = True
     token_path = config_path = None
     prior_sigterm = None
     sigterm_installed = False
@@ -218,6 +228,8 @@ def run_join(argv):
         for parent in (Path.home(), folder.parent, folder):
             if parent.is_symlink():
                 raise JoinError("symlinked credential directory refused", code="storage_error")
+        config_parent_existed = folder.parent.exists()
+        config_folder_existed = folder.exists()
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         if folder.stat().st_uid != os.geteuid():
             raise JoinError("credential directory must belong to this user", code="storage_error")
@@ -247,6 +259,19 @@ def run_join(argv):
             reservations.append((config_path, fd, info))
         status, created, _ = _request(url, "POST", "/join/requests", {"name": args.name})
         if status != 201:
+            if status == 404:
+                gw = shlex.quote(args.gateway.rstrip("/"))
+                peer = shlex.quote(args.name)
+                raise JoinError(
+                    f"this server does not support device join (HTTP 404 on /join/requests; "
+                    f"`swarph gateway serve` does not include it yet). "
+                    f"Ask the server operator to create your token with "
+                    f"`swarph onboard {peer} --gateway {gw} --token-file <operator-token-file>` "
+                    f"(which writes `~/.config/swarph/{args.name}.peer_token` on a fresh server), "
+                    f"hand that file over, and save it in your home as "
+                    f"`~/.config/swarph/{args.name}.peer_token` with mode 600",
+                    code="join_unsupported",
+                )
             err_val = created.get("error") if isinstance(created.get("error"), str) else created.get("detail")
             if status == 409 and err_val == "name_unavailable":
                 raise JoinError(
@@ -405,6 +430,17 @@ def run_join(argv):
                 os.close(fd)
                 if not (token_saved if index == 0 else config_saved):
                     _remove_ours(path, info)
+            if folder is not None and not token_saved and not config_saved and not existing_token:
+                if not config_folder_existed:
+                    try:
+                        folder.rmdir()
+                    except OSError:
+                        pass
+                if not config_parent_existed:
+                    try:
+                        folder.parent.rmdir()
+                    except OSError:
+                        pass
         finally:
             if sigterm_installed:
                 signal.signal(signal.SIGTERM, prior_sigterm)
@@ -424,6 +460,11 @@ def approve_join(args):
         if resolved is None or not resolved.token:
             raise JoinError("operator credential required; use --token-file")
         status, preview, _ = _request(url, "POST", "/join/requests/preview", {"user_code": code}, resolved.token)
+        if status == 404 and preview.get("error") != "request_not_found":
+            raise JoinError(
+                "this server has no device join (HTTP 404 on /join/requests/preview); create the newcomer's token with `swarph onboard` instead",
+                code="join_unsupported",
+            )
         if status != 200 or preview.get("state") != "pending":
             raise JoinError("approval preview refused or request is no longer pending")
         if (not isinstance(preview.get("name"), str) or not _NEW_PEER.fullmatch(preview["name"])
@@ -441,6 +482,11 @@ def approve_join(args):
             body["witness"] = args.witness
         status, result, _ = _request(url, "POST", "/join/requests/decision", body, resolved.token)
         expected = "refused" if args.refuse else "approved"
+        if status == 404 and result.get("error") != "request_not_found":
+            raise JoinError(
+                "this server has no device join (HTTP 404 on /join/requests/decision); create the newcomer's token with `swarph onboard` instead",
+                code="join_unsupported",
+            )
         if status != 200 or result.get("state") != expected:
             raise JoinError("decision refused; re-read the request before retrying")
         print("Request " + expected + ". No newcomer credential was received by this operator.")
