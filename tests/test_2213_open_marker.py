@@ -120,6 +120,20 @@ def test_a_long_scheme_keeps_the_marker_and_cuts_the_rest():
         f"{scheme}://user:[REDACTED:JWT][REDACTED:URI_CREDENTIAL]@db.example.com")
 
 
+def test_a_custom_name_is_short_and_in_capitals():
+    word = "HUNTER_" + "7" * 25
+    for name, stays in ((word, True), (word + "7", False), (word[:-1] + "a", False), ("hunter2", False)):
+        for text in (f"password=[REDACTED:CUSTOM:{name}]", f"sshpass -p [REDACTED:CUSTOM:{name}]"):
+            assert (cut(text) == text) is stays
+            assert (name in cut(text)) is stays
+
+
+def test_a_long_rule_name_is_cut_to_a_finished_marker():
+    out = cut("password=zebra", custom_rules=[("my rule " * 5, "zebra")])
+    assert out == "password=[REDACTED:CUSTOM:" + ("MY_RULE_" * 4) + "]"
+    assert cut(out) == out
+
+
 def test_brackets_or_the_word_redacted_do_not_shield_a_login():
     word = "Hunter" + secrets.token_hex(2)
     for text in (f"[user:{word}@db.example.com]", f"REDACTED:{word}@db.example.com",

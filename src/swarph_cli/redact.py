@@ -131,11 +131,12 @@ _MARKERS = {name: f"[REDACTED:{name}]" for name in CLASS_NAMES}
 
 # A finished marker (card #2213): a class from above and its bracket right behind it, or the
 # plain "[REDACTED]" of other tools, which has nothing inside. The sender writes the text, so
-# an open marker or one with another name protects nothing. A custom name must not hide a key.
+# an open marker or one with another name protects nothing. A custom name is short, so that no
+# usual random value fits in, and must not hide a key.
 _AWS_IN_NAME = r"[A-Z0-9_]*A[KS]IA[0-9A-Z]{16}"
 _AFTER_BRACKET = (  # (?-i: ...) because some rules ignore case and a class name does not
     "(?-i:REDACTED(?::(?:" + "|".join(CLASS_NAMES)
-    + rf"|CUSTOM:(?!{_AWS_IN_NAME})[A-Z0-9_]+))?\])"
+    + rf"|CUSTOM:(?!{_AWS_IN_NAME})[A-Z0-9_]{{1,32}}))?\])"
 )
 _FINISHED = rf"(?:\[{_AFTER_BRACKET})"
 FINISHED_MARKER_RE = re.compile(_FINISHED)
@@ -299,7 +300,7 @@ def _marker_for(run: str, otherwise: str = _MARKERS["HIGH_ENTROPY"]) -> str:
 
 
 def _custom_name(name) -> str:
-    safe_name = re.sub(r"[^A-Za-z0-9]", "_", str(name)).upper()
+    safe_name = re.sub(r"[^A-Za-z0-9]", "_", str(name)).upper()[:32]
     if re.match(_AWS_IN_NAME, safe_name):
         return "UNNAMED"  # no error: a caller that fails open would let the text through
     return safe_name
