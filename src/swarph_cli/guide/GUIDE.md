@@ -606,7 +606,7 @@ answers `--help`; hook-plumbing verbs are the callbacks hooks invoke, not comman
 - `swarph peer-reply-drain` -- deliver only receipt-validated pending peer-service replies.
 - `swarph postcompact-hook-output` -- hook plumbing: PostCompact recall from the timeline.
 - `swarph protocol-handler` -- register `swarph://` as an OS URL-scheme handler.
-- `swarph ratify` -- witness flip that admits an onboarded peer; takes the peer name and `--reason`.
+- `swarph ratify` -- witness flip that admits an onboarded peer; takes the peer name and `--reason`, plus optional `--insider` to ask the gateway to add the peer to the `insiders` group in the same transaction (requires group-admin authority).
 - `swarph rights` -- RBAC rights over the gateway (companion of `swarph group`).
 - `swarph roster` -- the gateway capacity table (card #1061): who builds, who reviews, quota, who is out until when. `swarph roster --peer <peer>`, `swarph roster set <peer> --roles build` (operators only).
 - `swarph rowclear-hook` -- SessionStart hook (card #432): when `source` is `clear`, write the new session id into the role's `<role>.session-id` pin so the next spawn resumes the cleared session.

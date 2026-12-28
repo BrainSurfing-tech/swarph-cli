@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- ratify (card #1447): add optional `--insider` flag to `swarph ratify` to request adding the ratified peer to the `insiders` group in the same gateway transaction (requires group-admin authority). When omitted, the outbound PATCH payload is byte-for-byte unchanged (no `insider` key) and the output reports whether the gateway made the peer an insider (`insider=true`, `insider=false`, or `insider=false (not reported by gateway)`). When `--insider` is passed, an older gateway response lacking `insider`, a non-`true` `insider` value, or a non-200 status (e.g. `403`) exits non-zero without printing `ratification complete`.
 - gateway (card #472): **`swarph gateway serve` checks names by default.** A request with a cell's token that names another cell is now refused with 403 before it changes anything (the mismatch is still recorded); until now it was only recorded unless `MESH_CALLER_BINDING_ENFORCE=1` was set. **The way back:** start the gateway with `MESH_CALLER_BINDING_ENFORCE=0`; any other value, or none, keeps the refusal on. At the start the gateway says in one line which of the two it does. What can need a change: a script that sends, claims a task or posts health events under a name that is not its token's name; let it use that cell's own token, or the operator token if the operator runs it. The operator token (`MESH_GATEWAY_TOKEN`) belongs to no name and may still act for any, so do not give it to cells; the line printed when a token is minted now says so (it used to say the opposite).
 
 ## 0.79.0 -- 2026-11-11
