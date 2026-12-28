@@ -48,6 +48,7 @@ from .. import _credential_args
 from ._content import ContentError, add_content_args, resolve_content
 from ._display import sanitize_terminal
 from swarph_cli.gateway_default import GatewayNotConfigured, env_gateway
+from swarph_cli.session_header import add_session_header
 
 
 def _format_inbox_line(dm: dict) -> str:
@@ -529,6 +530,7 @@ def _post_json(
             "Content-Type": "application/json",
         },
     )
+    add_session_header(req)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8") or "{}")
