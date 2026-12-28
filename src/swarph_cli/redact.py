@@ -153,6 +153,7 @@ _PEM_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
     re.DOTALL,
 )
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
 
 # Known secret patterns
 _GITHUB_RE = re.compile(r"\b(?:gh[opusr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
@@ -209,18 +210,31 @@ _DSN_KEY_VALUE_RE = re.compile(
     r"(?i)(?<![a-zA-Z0-9_])(?<!--)(password|passwd|pwd|api[_-]?key|auth[_-]?token|access[_-]?token|mesh_gateway_token|pgpassword|rediscli_auth|client_secret|secret)\b(\s*[:=]\s*)(['\"]?)(" + _BEFORE_VALUE + r")([^\s'\"&;,)]+)\3"
 )
 
-# CLI passwords
-_MYSQL_ATTACHED_RE = re.compile(r"\b(mysql(?:dump|admin)?(?:\s+[^\n;|]+?)?\s+-p" + _BEFORE_VALUE + r")(\S+)")
-_MYSQL_LONG_RE = re.compile(r"\b(mysql(?:dump|admin)?(?:\s+[^\n;|]+?)?\s+--password(?:=|\s+)" + _BEFORE_VALUE + r")(\S+)")
-_DOCKER_LOGIN_RE = re.compile(
-    r"\b(docker\s+login(?:\s+[^\n;|]+?)?\s+(?:-p|--password)(?:=|\s+)(?!-)" + _BEFORE_VALUE + r")(\S+)"
+# CLI passwords: program -> (its name, its flag up to the value and the value). A quoted value
+# may hold blanks. The limit of 200 keeps a stray quote from taking the rest of a long line.
+_CLI_VALUE = r"""((?:'[^'\n]{0,200}'|"(?:\\.|[^"\\\n]){0,200}")\S*|\S+)"""
+_CLI_PROGRAMS = {
+    "mysql": (r"mysql(?:dump|admin)?", rf"(?:-p|--password(?:=|\s+)){_BEFORE_VALUE}{_CLI_VALUE}"),
+    "docker": (r"docker\s+login", rf"(?:-p|--password)(?:=|\s+)(?!-){_BEFORE_VALUE}{_CLI_VALUE}"),
+    "sshpass": (r"sshpass", rf"-p\s*{_BEFORE_VALUE}{_CLI_VALUE}"),
+    # Here the quote stands before the user: -u 'user:pass word'
+    "curl": (r"curl", r"(?:-u|--user)\s+(?:(?P<q>['\"])(?=\S))?"
+             # The user up to the colon, or up to a finished marker with more behind it.
+             + rf"(?:(?:{_FINISHED}|(?!{_FINISHED})[^:\s])+:|(?:(?!{_FINISHED})[^:\s])*(?={_FINISHED}))"
+             + _BEFORE_VALUE
+             + r"((?(q)[^\n]{0,200}?(?P=q)\S*|(?!))|\S+)"),
+}
+_CLI_EVENT_RE = re.compile(
+    r"\b(?:" + "|".join(f"(?P<{name}>{command})" for name, (command, _) in _CLI_PROGRAMS.items())
+    + r")(?=\s)|(?<=\s)(?P<flag>--password|--user|-p|-u)|(?P<end>[\n;|])"
 )
-_SSHPASS_RE = re.compile(r"\b(sshpass\s+-p\s*" + _BEFORE_VALUE + r")(\S+)")
-_CURL_RE = re.compile(r"\b(curl(?:\s+[^\n;|]+?)?\s+(?:-u|--user)\s+[^:\s]+:" + _BEFORE_VALUE + r")(\S+)")
+_CLI_FLAG_RES = {name: re.compile(flag) for name, (_, flag) in _CLI_PROGRAMS.items()}
+_SPACE_RE = re.compile(r"\s*")
 
 # Shannon entropy secret-assignment
 _SECRET_ASSIGN_RE = re.compile(
-    r"(?i)\b([a-z0-9_]*(?:token|secret|key|pass|cred|auth|private)[a-z0-9_]*)\b(\s*[:=]\s*)(['\"]?)([A-Za-z0-9/+=\-_]{16,})\3"
+    # The lookahead takes the whole name once; "\1" cannot give a part of it back.
+    r"(?i)\b(?=[a-z0-9_]*(?:token|secret|key|pass|cred|auth|private))(?=([a-z0-9_]+))\1\b(\s*[:=]\s*)(['\"]?)([A-Za-z0-9/+=\-_]{16,})\3"
 )
 
 # Standalone high-entropy secret token candidates: '=' only at trailing padding
@@ -362,6 +376,58 @@ def _replace_secret_assignment(m: re.Match) -> str:
     if shannon_entropy(val) >= 3.6:
         return f"{key}{sep}{quote}{_marker_for(val)}{quote}"
     return m.group(0)
+
+
+def _replace_private_keys(text: str) -> str:
+    """Look only up to the last END: behind it every BEGIN would search the whole rest."""
+    last = 0
+    for end in _PEM_END_RE.finditer(text):
+        last = end.end()
+    return _PEM_RE.sub(_MARKERS["PEM_PRIVATE_KEY"], text[:last]) + text[last:]
+
+
+def _replace_cli_passwords(text: str) -> str:
+    """Cut every password on a command line, in one walk from left to right.
+
+    A flag belongs to a program if between them stands no newline, ";" or "|", but for a
+    newline right after the program or right before the flag. A sign inside a value that is
+    cut does not end the command.
+    """
+    if not any(name in text for name in _CLI_PROGRAMS):
+        return text
+    first: dict[str, int] = {}  # open command -> where its first word starts
+    last_flag: dict[str, int] = {}  # command that ended at a newline -> the one flag it still has
+    cuts: list[tuple[int, int]] = []
+    cut_until = 0
+    for event in _CLI_EVENT_RE.finditer(text):
+        kind, pos = event.lastgroup, event.start()
+        if kind == "end":
+            if pos < cut_until:
+                continue
+            for name, word in list(first.items()):
+                if pos >= word:
+                    del first[name]
+                    if text[pos] == "\n":
+                        last_flag[name] = _SPACE_RE.match(text, pos).end()
+        elif kind != "flag":
+            first[kind] = _SPACE_RE.match(text, event.end()).end()
+        else:
+            for name, flag_re in _CLI_FLAG_RES.items():
+                if last_flag.get(name) == pos:
+                    first[name] = pos
+                if name not in first or name == "sshpass" and first[name] != pos:
+                    continue
+                m = flag_re.match(text, pos)
+                if m is not None:
+                    cuts.append(m.span(m.lastindex))
+                    cut_until = max(cut_until, m.end())
+    parts: list[str] = []
+    copied_until = 0
+    for start, end in sorted(cuts):
+        if start >= copied_until:
+            parts.extend((text[copied_until:start], _MARKERS["CLI_PASSWORD"]))
+        copied_until = max(copied_until, end)
+    return "".join(parts) + text[copied_until:]
 
 
 def _replace_jwts(text: str) -> str:
@@ -551,7 +617,7 @@ def _apply_redaction_layers(text: str, *, custom_rules=None) -> str:
         out = pat.sub(f"[REDACTED:CUSTOM:{safe_name}]", out)
 
     # Layer 2: PEM Private Keys
-    out = _PEM_RE.sub(_MARKERS["PEM_PRIVATE_KEY"], out)
+    out = _replace_private_keys(out)
 
     # Layer 3: Known Secret Patterns
     out = _GITHUB_RE.sub(_MARKERS["GITHUB_TOKEN"], out)
@@ -571,11 +637,7 @@ def _apply_redaction_layers(text: str, *, custom_rules=None) -> str:
     out = _DSN_KEY_VALUE_RE.sub(rf"\1\2\4{_MARKERS['DSN_CREDENTIAL']}", out)
 
     # Layer 5: Low-Entropy CLI Passwords
-    out = _MYSQL_ATTACHED_RE.sub(rf"\1{_MARKERS['CLI_PASSWORD']}", out)
-    out = _MYSQL_LONG_RE.sub(rf"\1{_MARKERS['CLI_PASSWORD']}", out)
-    out = _DOCKER_LOGIN_RE.sub(rf"\1{_MARKERS['CLI_PASSWORD']}", out)
-    out = _SSHPASS_RE.sub(rf"\1{_MARKERS['CLI_PASSWORD']}", out)
-    out = _CURL_RE.sub(rf"\1{_MARKERS['CLI_PASSWORD']}", out)
+    out = _replace_cli_passwords(out)
 
     # Layer 6: Shannon Entropy Scoring
     out = _SECRET_ASSIGN_RE.sub(_replace_secret_assignment, out)

@@ -158,7 +158,7 @@ def test_ids_stay():
 def test_every_marker_is_built_from_the_one_list():
     source = Path(redact.__file__).read_text(encoding="utf-8")
     code = "\n".join(line.split("#")[0] for line in source.splitlines())
-    names = set(re.findall(r"_MARKERS\[['\"](\w+)['\"]\]", code)) | set(re.findall(r"\?P<(\w+)>", code))
+    names = set(re.findall(r"_MARKERS\[['\"](\w+)['\"]\]", code)) | set(re.findall(r"\?P<([A-Z]\w+)>", code))
     assert names - {"XAI_KEY"} == set(redact.CLASS_NAMES)
     # What is left spelled out: the constructor, the custom marker, and the head of _JWT_REST_RE.
     assert set(re.findall(r"\[REDACTED:([A-Z_]+)\\?\]", code)) == {"HIGH_ENTROPY"}
