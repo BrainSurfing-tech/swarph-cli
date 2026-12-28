@@ -81,15 +81,32 @@ def _gateway(value, allow_unsafe=False):
                 or url.password or url.query or url.fragment or url.path not in {"", "/"}):
             raise ValueError
         url.port
-        host = url.hostname.rstrip(".").lower()
+        raw_host = url.hostname.lower()
+        host = raw_host.rstrip(".")
         tailnet = host.endswith(".ts.net")
+        loopback = False
         try:
-            tailnet = tailnet or ipaddress.ip_address(host) in _TAILNET_CGNAT
+            ip = ipaddress.ip_address(raw_host)
         except ValueError:
             pass
-        if url.scheme == "http" and not tailnet and not allow_unsafe:
-            raise JoinError("non-tailnet HTTP requires --allow-unsafe-http; HTTPS is preferred", code="unsafe_http")
-        return url, url.scheme == "http" and tailnet
+        else:
+            tailnet = tailnet or ip in _TAILNET_CGNAT
+            loopback = (
+                ip.is_loopback
+                and getattr(ip, "ipv4_mapped", None) is None
+                and getattr(ip, "scope_id", None) is None
+            )
+        if url.scheme == "http" and not tailnet and not loopback and not allow_unsafe:
+            raise JoinError("non-tailnet, non-loopback HTTP requires --allow-unsafe-http; HTTPS is preferred", code="unsafe_http")
+        if url.scheme == "https":
+            transport = "https"
+        elif tailnet:
+            transport = "tailnet_http"
+        elif loopback:
+            transport = "loopback_http"
+        else:
+            transport = "unsafe_http"
+        return url, transport
     except (ValueError, TypeError):
         raise JoinError("invalid gateway URL", code="invalid_gateway_url") from None
 
@@ -191,7 +208,7 @@ def run_join(argv):
         ))
     parser.add_argument("gateway")
     parser.add_argument("--name", required=True)
-    parser.add_argument("--allow-unsafe-http", action="store_true", help="UNSAFE: permit non-tailnet cleartext HTTP")
+    parser.add_argument("--allow-unsafe-http", action="store_true", help="UNSAFE: permit non-tailnet, non-loopback cleartext HTTP")
     parser.add_argument("--json", action="store_true", help="emit compact single-line JSON events to stdout with no prose or prompts")
     args = parser.parse_args(argv)
     reservations = []
@@ -219,9 +236,12 @@ def run_join(argv):
         if isinstance(mapped, str) and mapped != args.name:
             raise JoinError(args.name + " is an onboard alias for " + mapped
                             + "; choose another name", code="onboard_alias")
-        url, tailnet = _gateway(args.gateway, args.allow_unsafe_http)
-        if tailnet and not args.json:
-            print("Transport: the tailnet's encrypted tunnel, not TLS.", flush=True)
+        url, transport = _gateway(args.gateway, args.allow_unsafe_http)
+        if not args.json:
+            if transport == "tailnet_http":
+                print("Transport: the tailnet's encrypted tunnel, not TLS.", flush=True)
+            elif transport == "loopback_http":
+                print("Transport: local loopback HTTP (this machine only).", flush=True)
         folder = Path.home() / ".config" / "swarph"
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in str(folder)):
             raise JoinError("invalid credential storage path", code="storage_error")
@@ -286,7 +306,6 @@ def run_join(argv):
                 or type(created.get("expires_in")) is not int or created["expires_in"] != 900
                 or type(created.get("interval")) is not int or created["interval"] != 5):
             raise JoinError("invalid join response", code="invalid_join_response")
-        transport = "https" if url.scheme == "https" else ("tailnet_http" if tailnet else "unsafe_http")
         if args.json:
             _emit_json({
                 "event": "code",
@@ -452,9 +471,11 @@ def approve_join(args):
         code = args.code.upper()
         if not _CODE.fullmatch(code) or (args.witness and not _NAME.fullmatch(args.witness)):
             raise JoinError("invalid approval code or witness")
-        url, tailnet = _gateway(args.gateway or "", args.allow_unsafe_http)
-        if tailnet:
+        url, transport = _gateway(args.gateway or "", args.allow_unsafe_http)
+        if transport == "tailnet_http":
             print("Transport: the tailnet's encrypted tunnel, not TLS.")
+        elif transport == "loopback_http":
+            print("Transport: local loopback HTTP (this machine only).")
         resolved = tokens.resolve_token(None, args.token_file, env_keys=("MESH_GATEWAY_TOKEN",),
                                         identity_is_explicit=False, allow_peer_token=False, secrets_path=None)
         if resolved is None or not resolved.token:

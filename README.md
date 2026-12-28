@@ -830,31 +830,50 @@ swarph add swarph://skill/swarph-builtin/swarph-intro     # install a builtin sk
 
 Use `swarph onboard` with the operator token instead:
 
-**Step 1 (Operator)** starts the server and saves the printed operator token (`mode 600`):
+**Step 1 (Operator)** starts the server in the operator's home and saves the printed operator token (`mode 600`):
 
 ```bash
+# Run in the operator's home:
 swarph gateway serve --host 127.0.0.1 --port 18788
 # Copy the printed operator token to ~/operator.token and lock permissions:
 # printf '%s\n' '<operator-token>' > ~/operator.token && chmod 600 ~/operator.token
 ```
 
-**Step 2 (Operator)** creates the operator's and newcomer's tokens:
+**Step 2 (Operator)** creates the operator's and newcomer's tokens in the operator's home:
 
 ```bash
+# Run in the operator's home:
 swarph onboard alice --gateway http://127.0.0.1:18788 --token-file ~/operator.token
 swarph onboard bob --gateway http://127.0.0.1:18788 --token-file ~/operator.token
 ```
 
 On a fresh `swarph gateway serve` (before any peer is ratified), `swarph onboard bob` writes the once-only token file `~/.config/swarph/bob.peer_token` (mode `600`) in the operator's home directory. Transfer `bob.peer_token` to the newcomer out of band. *(On an established server that already has a ratified peer and `/whoami`, `swarph onboard` defers token minting and `swarph mesh mint <name> --gateway <url> --token-file ~/operator.token --out ./<name>.peer_token` creates the handoff file instead.)*
 
-**Step 3 (Newcomer)** saves the file in their own home as `~/.config/swarph/bob.peer_token` (mode `600`), then sends and reads messages:
+**Step 3 (Newcomer)** saves the file in the newcomer's home as `~/.config/swarph/bob.peer_token` (mode `600`) and sends a message to `alice`:
 
 ```bash
+# Run in the newcomer's home:
 mkdir -p -m 700 ~/.config/swarph
 install -m 600 /path/to/bob.peer_token ~/.config/swarph/bob.peer_token
 swarph mesh send alice --as bob --gateway http://127.0.0.1:18788 --kind fyi --content "hello from bob"
-swarph mesh inbox --as alice --gateway http://127.0.0.1:18788
 ```
+
+**Step 4 (Operator)** reads `alice`'s inbox in the operator's home and answers using the `<message-id>` shown by `inbox`:
+
+```bash
+# Run in the operator's home:
+swarph mesh inbox --as alice --gateway http://127.0.0.1:18788
+swarph mesh reply <message-id> --as alice --gateway http://127.0.0.1:18788 --content "hello bob"
+```
+
+**Step 5 (Newcomer)** reads the answer in the newcomer's home:
+
+```bash
+# Run in the newcomer's home:
+swarph mesh inbox --as bob --gateway http://127.0.0.1:18788
+```
+
+For a **newcomer on another machine**, `127.0.0.1` only listens on the operator's machine, so bind a reachable private or tailnet address with `swarph gateway serve --host <tailnet-or-private-ip> --port 18788` (or sit behind HTTPS) and pass that `http://<tailnet-or-private-ip>:18788` or `https://...` URL in `--gateway`. Plain HTTP belongs inside a private or encrypted network (such as a tailnet) or on local loopback, never exposed without HTTPS.
 
 #### Using `swarph join` on servers that support device join
 

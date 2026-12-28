@@ -170,9 +170,13 @@ def test_fault1_code_line_flushed_immediately_on_pipe(tmp_path, gateway):
     release = threading.Event()
     events["/join/token"] = {"entered": entered, "wait": release}
 
-    proc = _spawn_join(tmp_path, url, "--name", PEER, "--allow-unsafe-http")
+    proc = _spawn_join(tmp_path, url, "--name", PEER)
     try:
         assert entered.wait(timeout=3.0), "subprocess never reached /join/token"
+        first = _read_line_with_timeout(proc.stdout, timeout=2.0)
+        assert first is not None and "local loopback HTTP (this machine only)." in first, (
+            f"expected flushed loopback transport line before /join/token released, got {first!r}"
+        )
         line = _read_line_with_timeout(proc.stdout, timeout=2.0)
         assert line is not None and "Code: ABCD-EFGH" in line, (
             f"expected flushed 'Code: ABCD-EFGH' before /join/token released, got {line!r}"
@@ -180,8 +184,8 @@ def test_fault1_code_line_flushed_immediately_on_pipe(tmp_path, gateway):
         release.set()
         rest_out, err = proc.communicate(timeout=5.0)
         assert proc.returncode == 0, err
-        assert TOKEN not in line + rest_out + err
-        assert DEVICE not in line + rest_out + err
+        assert TOKEN not in first + line + rest_out + err
+        assert DEVICE not in first + line + rest_out + err
     finally:
         release.set()
         if proc.poll() is None:
@@ -530,7 +534,7 @@ def test_fault6_json_success_stream_flushes_code_then_approved(tmp_path, gateway
     release = threading.Event()
     events["/join/token"] = {"entered": entered, "wait": release}
 
-    proc = _spawn_join(tmp_path, url + "/", "--name", PEER, "--allow-unsafe-http", "--json")
+    proc = _spawn_join(tmp_path, url + "/", "--name", PEER, "--json")
     try:
         assert entered.wait(timeout=3.0), "subprocess never reached /join/token"
         first_line = _read_line_with_timeout(proc.stdout, timeout=2.0)
@@ -543,7 +547,7 @@ def test_fault6_json_success_stream_flushes_code_then_approved(tmp_path, gateway
             "user_code": "ABCD-EFGH",
             "expires_in": 900,
             "interval": 5,
-            "transport": "unsafe_http",
+            "transport": "loopback_http",
             "approve_command": f"swarph mesh approve ABCD-EFGH --gateway {shlex.quote(url + '/')} --witness <peer>",
         }
         release.set()
@@ -1057,7 +1061,7 @@ def test_join_404_text_against_package_gateway_serve(tmp_path, package_gateway_s
     carol_home.mkdir()
 
     res = _run_cli_with_home(
-        carol_home, base_env, "join", url, "--name", "carol", "--allow-unsafe-http"
+        carol_home, base_env, "join", url, "--name", "carol"
     )
     assert res.returncode == 1
     assert "does not support device join" in res.stderr
@@ -1078,7 +1082,7 @@ def test_join_404_json_against_package_gateway_serve(tmp_path, package_gateway_s
     carol_home.mkdir()
 
     res = _run_cli_with_home(
-        carol_home, base_env, "join", url, "--name", "carol", "--allow-unsafe-http", "--json"
+        carol_home, base_env, "join", url, "--name", "carol", "--json"
     )
     assert res.returncode == 1
     assert res.stderr == ""
@@ -1116,7 +1120,6 @@ def test_mesh_approve_404_against_package_gateway_serve(tmp_path, package_gatewa
         str(op_file),
         "--witness",
         "alice",
-        "--allow-unsafe-http",
     )
     assert res.returncode == 1
     assert "has no device join" in res.stderr
@@ -1141,7 +1144,7 @@ def test_404_distinguished_from_refusal_and_request_not_found(tmp_path, monkeypa
             witness="alice",
             gateway=url_a,
             token_file=str(op_file),
-            allow_unsafe_http=True,
+            allow_unsafe_http=False,
             refuse=False,
         )
         assert join_mod.approve_join(args) == 1
@@ -1155,7 +1158,7 @@ def test_404_distinguished_from_refusal_and_request_not_found(tmp_path, monkeypa
         responses_a["/join/requests"] = (403, {"error": "browser_join_not_allowed"})
         monkeypatch.setenv("HOME", str(home_b))
         monkeypatch.setattr(sys, "stdin", io.StringIO())
-        assert join_mod.run_join([url_a, "--name", PEER, "--allow-unsafe-http", "--json"]) == 1
+        assert join_mod.run_join([url_a, "--name", PEER, "--json"]) == 1
         cap = capsys.readouterr()
         assert cap.err == ""
         ev_b = json.loads(cap.out.splitlines()[0])
@@ -1193,7 +1196,7 @@ def test_404_distinguished_from_refusal_and_request_not_found(tmp_path, monkeypa
         home_c.mkdir()
         monkeypatch.setenv("HOME", str(home_c))
         monkeypatch.setattr(sys, "stdin", io.StringIO())
-        assert join_mod.run_join([url_c, "--name", PEER, "--allow-unsafe-http", "--json"]) == 1
+        assert join_mod.run_join([url_c, "--name", PEER, "--json"]) == 1
         cap = capsys.readouterr()
         assert cap.err == ""
         ev_c = json.loads(cap.out.splitlines()[0])
@@ -1208,6 +1211,7 @@ def test_404_distinguished_from_refusal_and_request_not_found(tmp_path, monkeypa
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX credential storage")
 def test_readme_gateway_serve_handoff_against_package_server(tmp_path, package_gateway_serve):
+    import re
     import shutil
 
     url, op_file, base_env = package_gateway_serve
@@ -1216,6 +1220,7 @@ def test_readme_gateway_serve_handoff_against_package_server(tmp_path, package_g
     op_home.mkdir()
     new_home.mkdir()
 
+    # Step 2 (Operator): onboard alice and bob in op_home.
     res_alice = _run_cli_with_home(
         op_home, base_env, "onboard", "alice", "--gateway", url, "--token-file", str(op_file)
     )
@@ -1230,6 +1235,7 @@ def test_readme_gateway_serve_handoff_against_package_server(tmp_path, package_g
     assert src_bob_token.exists()
     assert src_bob_token.stat().st_mode & 0o777 == 0o600
 
+    # Transfer bob.peer_token out of band to new_home (mode 600).
     dst_dir = new_home / ".config" / "swarph"
     dst_dir.mkdir(parents=True, mode=0o700)
     dst_bob_token = dst_dir / "bob.peer_token"
@@ -1237,6 +1243,7 @@ def test_readme_gateway_serve_handoff_against_package_server(tmp_path, package_g
     dst_bob_token.chmod(0o600)
     assert dst_bob_token.stat().st_mode & 0o777 == 0o600
 
+    # Step 3 (Newcomer): send from bob in new_home.
     res_send = _run_cli_with_home(
         new_home,
         base_env,
@@ -1254,8 +1261,309 @@ def test_readme_gateway_serve_handoff_against_package_server(tmp_path, package_g
     )
     assert res_send.returncode == 0, res_send.stdout + res_send.stderr
 
+    # Step 4 (Operator): read alice's inbox and reply in op_home.
     res_inbox = _run_cli_with_home(
         op_home, base_env, "mesh", "inbox", "--as", "alice", "--gateway", url
     )
     assert res_inbox.returncode == 0, res_inbox.stdout + res_inbox.stderr
     assert "hello from bob" in res_inbox.stdout
+    match = re.search(r"\bid=(\d+)\b", res_inbox.stdout)
+    assert match is not None, f"expected id=<n> in alice inbox output:\n{res_inbox.stdout}"
+    msg_id = match.group(1)
+
+    res_reply = _run_cli_with_home(
+        op_home,
+        base_env,
+        "mesh",
+        "reply",
+        msg_id,
+        "--as",
+        "alice",
+        "--gateway",
+        url,
+        "--content",
+        "hello bob",
+    )
+    assert res_reply.returncode == 0, res_reply.stdout + res_reply.stderr
+
+    # Step 5 (Newcomer): read bob's inbox in new_home.
+    res_bob_inbox = _run_cli_with_home(
+        new_home, base_env, "mesh", "inbox", "--as", "bob", "--gateway", url
+    )
+    assert res_bob_inbox.returncode == 0, res_bob_inbox.stdout + res_bob_inbox.stderr
+    assert "hello bob" in res_bob_inbox.stdout
+
+
+# ── Card #2209 / Obligation #10755: literal loopback HTTP & transport hardening ─
+
+@pytest.mark.parametrize("url,expected_transport", [
+    ("http://127.0.0.1:18788", "loopback_http"),
+    ("http://127.0.0.2:18788", "loopback_http"),
+    ("http://[::1]:18788", "loopback_http"),
+    ("https://127.0.0.1:18788", "https"),
+    ("https://gateway.example:18788", "https"),
+    ("http://100.64.0.1:18788", "tailnet_http"),
+    ("http://peer.ts.net.:18788", "tailnet_http"),
+])
+def test_gateway_classifies_transport(url, expected_transport):
+    from swarph_cli.commands import join as join_mod
+
+    _parsed, transport = join_mod._gateway(url, allow_unsafe=False)
+    assert transport == expected_transport
+
+
+@pytest.mark.parametrize("host", [
+    "localhost",
+    "0.0.0.0",
+    "10.0.0.1",
+    "128.0.0.1",
+    "127.0.0.1.example.com",
+    "127.0.0.1.",
+    "127.1",
+    "2130706433",
+    "0177.0.0.1",
+    "0x7f000001",
+    "[::ffff:127.0.0.1]",
+    "[::1%25lo]",
+])
+def test_gateway_rejects_non_loopback_and_non_literal_http_without_unsafe(host):
+    from swarph_cli.commands import join as join_mod
+
+    with pytest.raises(join_mod.JoinError) as exc_info:
+        join_mod._gateway(f"http://{host}:18788", allow_unsafe=False)
+    assert exc_info.value.code == "unsafe_http"
+    assert "--allow-unsafe-http" in str(exc_info.value)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX credential storage")
+@pytest.mark.parametrize("host", ["localhost", "0.0.0.0", "127.0.0.1.", "127.1", "[::ffff:127.0.0.1]", "[::1%25lo]"])
+def test_run_join_rejects_non_literal_loopback_before_http(tmp_path, monkeypatch, capsys, host):
+    from swarph_cli.commands import join as join_mod
+
+    def fail_request(*_a, **_kw):
+        raise AssertionError("_request must not be called for rejected HTTP gateway")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
+    monkeypatch.setattr(join_mod, "_request", fail_request)
+    rc = join_mod.run_join([f"http://{host}:18788", "--name", PEER, "--json"])
+    cap = capsys.readouterr()
+    assert rc == 1
+    assert cap.err == ""
+    ev = json.loads(cap.out.splitlines()[0])
+    assert ev["event"] == "failed"
+    assert ev["error"] == "unsafe_http"
+    assert "--allow-unsafe-http" in ev["message"]
+    assert not (tmp_path / ".config").exists()
+
+
+def _make_bound_gateway(bind_host: str, ipv6: bool = False):
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def _handle(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            raw = self.rfile.read(length) if length else b""
+            body_in = json.loads(raw) if raw else None
+            calls.append((self.command, self.path, body_in))
+            defaults = {
+                "/join/requests": (201, {
+                    "request_id": "fixture-request",
+                    "device_code": DEVICE,
+                    "user_code": "ABCD-EFGH",
+                    "expires_in": 900,
+                    "interval": 5,
+                }),
+                "/join/token": (200, {
+                    "name": PEER,
+                    "peer_token": TOKEN,
+                    "witness": WITNESS,
+                    "registered_unratified": True,
+                }),
+                "/whoami": (200, {"peer": PEER}),
+                "/join/requests/preview": (200, {
+                    "name": PEER,
+                    "source": "local socket",
+                    "expires_at": 1800000900,
+                    "state": "pending",
+                }),
+                "/join/requests/decision": (200, {"state": "approved"}),
+            }
+            status, payload_obj = defaults.get(self.path, (404, {"error": "unknown"}))
+            payload = json.dumps(payload_obj).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        do_GET = do_POST = _handle
+
+        def log_message(self, *_):
+            pass
+
+    if ipv6:
+        class V6Server(ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+        server = V6Server((bind_host, 0), Handler)
+        url = f"http://[{bind_host}]:{server.server_port}"
+    else:
+        server = ThreadingHTTPServer((bind_host, 0), Handler)
+        url = f"http://{bind_host}:{server.server_port}"
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    return server, thread, url, calls
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX credential storage")
+@pytest.mark.parametrize("bind_host,ipv6", [
+    ("127.0.0.1", False),
+    ("127.0.0.2", False),
+    ("::1", True),
+])
+def test_literal_loopback_join_and_approve_report_loopback_transport(tmp_path, monkeypatch, capsys, bind_host, ipv6):
+    import argparse
+    from swarph_cli.commands import join as join_mod
+
+    try:
+        server, thread, url, calls = _make_bound_gateway(bind_host, ipv6=ipv6)
+    except OSError:
+        pytest.skip(f"loopback address {bind_host} cannot bind on this host")
+    try:
+        # Text-mode join without --allow-unsafe-http
+        text_home = tmp_path / "text_home"
+        text_home.mkdir()
+        monkeypatch.setenv("HOME", str(text_home))
+        monkeypatch.setattr(sys, "stdin", io.StringIO())
+        assert join_mod.run_join([url, "--name", PEER]) == 0
+        cap = capsys.readouterr()
+        assert "local loopback HTTP (this machine only)." in cap.out
+        assert "tailnet" not in cap.out.lower()
+        assert len(calls) == 3
+
+        # JSON-mode join without --allow-unsafe-http
+        calls.clear()
+        json_home = tmp_path / "json_home"
+        json_home.mkdir()
+        monkeypatch.setenv("HOME", str(json_home))
+        assert join_mod.run_join([url, "--name", PEER, "--json"]) == 0
+        cap = capsys.readouterr()
+        assert cap.err == ""
+        events = [json.loads(ln) for ln in cap.out.splitlines()]
+        assert events[0]["event"] == "code"
+        assert events[0]["transport"] == "loopback_http"
+        assert events[1]["event"] == "approved"
+
+        # approve_join without --allow-unsafe-http
+        calls.clear()
+        op_file = tmp_path / "op.token"
+        op_file.write_text("O" * 43 + "\n", encoding="utf-8")
+        op_file.chmod(0o600)
+        monkeypatch.setattr("builtins.input", lambda _prompt="": "yes")
+        args = argparse.Namespace(
+            code="ABCD-EFGH",
+            witness=WITNESS,
+            gateway=url,
+            token_file=str(op_file),
+            allow_unsafe_http=False,
+            refuse=False,
+        )
+        assert join_mod.approve_join(args) == 0
+        cap = capsys.readouterr()
+        assert "local loopback HTTP (this machine only)." in cap.out
+        assert "tailnet" not in cap.out.lower()
+        assert [c[:2] for c in calls] == [
+            ("POST", "/join/requests/preview"),
+            ("POST", "/join/requests/decision"),
+        ]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+@pytest.mark.parametrize("status", [302, 307])
+def test_request_refuses_redirects(status):
+    from swarph_cli.commands import join as join_mod
+
+    followed = []
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length:
+                self.rfile.read(length)
+            if self.path == "/target":
+                followed.append(self.path)
+                payload = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(status)
+            self.send_header("Location", "/target")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        parsed, _ = join_mod._gateway(f"http://127.0.0.1:{server.server_port}")
+        with pytest.raises(join_mod.JoinError) as exc_info:
+            join_mod._request(parsed, "POST", "/join/requests", {"name": PEER})
+        assert exc_info.value.code == "gateway_error"
+        assert "redirect refused" in str(exc_info.value)
+        assert followed == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX credential storage")
+def test_request_and_run_join_ignore_proxy_env(tmp_path, gateway):
+    url, calls, _, _ = gateway
+    proxy_hits = []
+
+    class ProxyTrapHandler(BaseHTTPRequestHandler):
+        def _trap(self):
+            proxy_hits.append((self.command, self.path))
+            self.send_response(502)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = do_POST = do_CONNECT = _trap
+
+        def log_message(self, *_):
+            pass
+
+    proxy = ThreadingHTTPServer(("127.0.0.1", 0), ProxyTrapHandler)
+    proxy_thread = threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    proxy_thread.start()
+    try:
+        proxy_url = f"http://127.0.0.1:{proxy.server_port}"
+        env = _env(tmp_path)
+        env["HTTP_PROXY"] = proxy_url
+        env["HTTPS_PROXY"] = proxy_url
+        env["http_proxy"] = proxy_url
+        env["https_proxy"] = proxy_url
+        res = subprocess.run(
+            [sys.executable, "-m", "swarph_cli.main", "join", url, "--name", PEER, "--json"],
+            env=env,
+            input="",
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert proxy_hits == []
+        assert [c[1] for c in calls] == ["/join/requests", "/join/token", "/whoami"]
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+        proxy_thread.join(timeout=2)
