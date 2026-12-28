@@ -118,8 +118,10 @@ def test_the_older_check_does_not_start_to_cut_before_a_full_stop(size, line):
 
 
 @pytest.mark.parametrize("tail", ["]", ".]", ". x]"])
-def test_a_value_inside_an_existing_marker_is_left_alone(tail):
-    assert sum(redact_text(f"[REDACTED:CUSTOM:{v}{tail}") != f"[REDACTED:CUSTOM:{v}{tail}" for v in _values()) == 0
+def test_a_value_inside_a_made_up_marker_is_cut(tail):
+    # Until card #2213 it was left alone: the sender could shield it.
+    values = list(_values())
+    assert sum(v in redact_text(f"[REDACTED:CUSTOM:{v}{tail}") for v in values) < len(values) / 100
 
 
 # Invented keys whose whole run, with an id prefix in front, is 43 to 63 characters long.

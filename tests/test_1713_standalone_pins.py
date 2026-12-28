@@ -2,7 +2,8 @@
 
 Pins the five unpinned paths in ``_STANDALONE_CANDIDATE_RE`` and
 ``_replace_standalone_tokens``:
-1. Two or more closed ``[REDACTED:...]`` markers before a candidate.
+1. Two or more closed ``[REDACTED:...]`` markers before a candidate. Since card #2213 a
+   marker with a made-up name shields nothing.
 2. One-character gaps between replaced candidates, including ``=``-backtracking.
 3. Empty string input.
 4. Non-Latin-1 (BMP > U+00FF and astral > U+FFFF) boundaries and markers.
@@ -42,16 +43,15 @@ def _synthetic_tokens() -> dict[str, str]:
 @pytest.mark.parametrize(
     ("before", "after"),
     [
-        # Kills `while` -> `if` at redact.py:246 and `next_marker = -1` at :252.
-        ("[REDACTED:a] [REDACTED:{k1}] {k2}", "[REDACTED:a] [REDACTED:{k1}] {mask}"),
-        # Zero-gap adjacent closed markers; pins `marker_end + 1` at redact.py:252.
-        ("[REDACTED:a][REDACTED:{k1}] {k2}", "[REDACTED:a][REDACTED:{k1}] {mask}"),
-        # Zero-gap between marker close and following candidate; pins `start > marker_end`.
+        ("[REDACTED:a] [REDACTED:{k1}] {k2}", "[REDACTED:a] [REDACTED:{mask}] {mask}"),
+        # Zero-gap adjacent closed markers.
+        ("[REDACTED:a][REDACTED:{k1}] {k2}", "[REDACTED:a][REDACTED:{mask}] {mask}"),
+        # Zero-gap between marker close and following candidate.
         ("[REDACTED:a]{k1}", "[REDACTED:a]{mask}"),
         # Sequential markers separated by a replaced candidate.
-        ("[REDACTED:{k1}] {k2} [REDACTED:{k3}] {k4}", "[REDACTED:{k1}] {mask} [REDACTED:{k3}] {mask}"),
+        ("[REDACTED:{k1}] {k2} [REDACTED:{k3}] {k4}", "[REDACTED:{mask}] {mask} [REDACTED:{mask}] {mask}"),
         # Three sequential closed markers before a candidate.
-        ("[REDACTED:a] [REDACTED:b] [REDACTED:{k1}] {k2}", "[REDACTED:a] [REDACTED:b] [REDACTED:{k1}] {mask}"),
+        ("[REDACTED:a] [REDACTED:b] [REDACTED:{k1}] {k2}", "[REDACTED:a] [REDACTED:b] [REDACTED:{mask}] {mask}"),
     ],
 )
 def test_multiple_closed_markers_before_candidate(before: str, after: str) -> None:
@@ -98,12 +98,12 @@ def test_empty_string_returns_empty() -> None:
         # CJK (> U+4E00) around and inside [REDACTED:...].
         (
             "\u79d8\u5bc6[REDACTED:\u9375{k1}\u4e2d]\u5024{k2}\u7d42",
-            "\u79d8\u5bc6[REDACTED:\u9375{k1}\u4e2d]\u5024{mask}\u7d42",
+            "\u79d8\u5bc6[REDACTED:\u9375{mask}\u4e2d]\u5024{mask}\u7d42",
         ),
         # Astral emoji (> U+FFFF) around and inside [REDACTED:...].
         (
             "\U0001f511{k1}\U0001f512[REDACTED:\U0001f9ea{k2}\U0001f9ea]\U0001f680{k3}\U0001f3af",
-            "\U0001f511{mask}\U0001f512[REDACTED:\U0001f9ea{k2}\U0001f9ea]\U0001f680{mask}\U0001f3af",
+            "\U0001f511{mask}\U0001f512[REDACTED:\U0001f9ea{mask}\U0001f9ea]\U0001f680{mask}\U0001f3af",
         ),
     ],
 )

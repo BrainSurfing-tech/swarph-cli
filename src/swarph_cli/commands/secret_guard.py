@@ -516,6 +516,15 @@ def _atomic_units(text: str) -> Iterator[tuple[bool, str]]:
             yield False, line
 
 
+def _before_marker(text: str, cut: int) -> int:
+    """Move a cut inside a finished marker in front of it (card #2213): half a
+    marker protects nothing, so the guard would see a credential there."""
+    for m in redact.FINISHED_MARKER_RE.finditer(text, max(0, cut - 64), cut + 64):
+        if m.start() < cut < m.end():
+            return m.start()
+    return cut
+
+
 def _slice_long(unit: str) -> Iterator[str]:
     """Slice a >``_CHUNK_CHARS`` unit on non-token boundaries within
     ``_BOUNDARY_WINDOW`` (R1, #5735)."""
@@ -529,6 +538,8 @@ def _slice_long(unit: str) -> Iterator[str]:
                 if unit[k - 1] not in _TOKEN_CHARS:
                     end = k
                     break
+        if end < n:
+            end = _before_marker(unit, end)
         yield unit[start:end]
         if end >= n:
             break
@@ -539,7 +550,7 @@ def _slice_long(unit: str) -> Iterator[str]:
                 if unit[k - 1] not in _TOKEN_CHARS:
                     next_start = k
                     break
-        start = next_start
+        start = _before_marker(unit, next_start)
 
 
 def _carry_tail(buf: str) -> str:
@@ -555,7 +566,7 @@ def _carry_tail(buf: str) -> str:
             if k == 0 or buf[k - 1] not in _TOKEN_CHARS:
                 cut = k
                 break
-    return buf[cut:]
+    return buf[_before_marker(buf, cut):]
 
 
 def _iter_chunks(text: str) -> Iterator[str]:
