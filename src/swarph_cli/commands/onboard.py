@@ -836,7 +836,8 @@ def run_onboard(argv: list[str]) -> int:
     # planning/dry-run line for operator clarity.
     # Card #958. Without --capability the default is still can_claim_tasks true,
     # which is what a new peer gets. A stored false is not overwritten by that
-    # default, and an unreadable registry sends no can_claim_tasks at all.
+    # default. An unreadable registry leaves out only that unasked default;
+    # every setting --capability names is still sent.
     asked = [c for c in args.capability] if args.capability else []
     capabilities = dict(_parse_capability(c) for c in asked) if asked else {
         "can_claim_tasks": True
@@ -880,7 +881,8 @@ def run_onboard(argv: list[str]) -> int:
             print_safe(f"      merged stored capability keys {dropped} into "
                        "the re-register — a partial payload replaces nothing")
     elif gstatus != 404:
-        capabilities.pop("can_claim_tasks", None)
+        if not asked:
+            capabilities.pop("can_claim_tasks", None)
     # >>> #564-C: WHO IS THIS REGISTER FOR? <<< The same shared token serves
     # the operator and the bootstrapping cell, so the gateway cannot tell the
     # contexts apart from the credential — the CLIENT asserts it. Cell-context
@@ -1053,12 +1055,19 @@ def run_onboard(argv: list[str]) -> int:
 
     if isinstance(body, dict) and body.get("capabilities_applied") is False:
         kept = body.get("capabilities") if isinstance(body.get("capabilities"), dict) else {}
+        absent = False
         for key, value in capabilities.items():
-            if kept.get(key) != value:
+            sent = json.dumps(value, sort_keys=True)
+            held = json.dumps(kept.get(key), sort_keys=True)
+            if held != sent:
                 print_safe(
                     f"      not taken: {key}={value!r} "
                     f"(gateway kept {kept.get(key)!r})"
                 )
+                if asked and key not in kept:
+                    absent = True
+        if absent:
+            print_safe("      the cell's own first onboard sets it")
         if asked:
             unapplied_exit = 1
 

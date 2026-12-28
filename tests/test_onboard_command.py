@@ -316,17 +316,56 @@ def test_other_registry_answers_omit_can_claim_tasks(monkeypatch, tmp_path, caps
     assert "can_claim_tasks" not in reg["body"]["capabilities"]
 
 
-def test_unreadable_registry_omits_can_claim_tasks_even_when_asked(
+def test_unreadable_registry_still_sends_a_named_capability(
     monkeypatch, tmp_path, capsys
 ):
-    """Card #958: any answer but 200 and 404 sends no can_claim_tasks,
-    including when the user named that setting with --capability."""
+    """Card #958: an unreadable registry drops only the unasked default.
+    A setting the user named with --capability is still sent."""
     rc, reg, _out = _onboard_with_registry(
         monkeypatch, tmp_path, capsys, lambda url, token: (500, {}),
         ["--capability", "can_claim_tasks=false", "--capability", "role=witness"])
     assert rc == 0
-    assert "can_claim_tasks" not in reg["body"]["capabilities"]
+    assert reg["body"]["capabilities"]["can_claim_tasks"] is False
     assert reg["body"]["capabilities"]["role"] == "witness"
+
+
+def test_new_peer_asked_key_names_the_next_step(monkeypatch, tmp_path, capsys):
+    """A new peer's deferred register keeps nothing. An asked key is named,
+    and the screen says the cell's own first onboard sets it."""
+    def get(url, token):
+        if url.rstrip("/").endswith("/peers"):
+            return 200, {"peers": [{"name": "lab-ovh", "ratified": True}]}
+        return 404, {}
+
+    body = {
+        "status": "registered", "name": "test-peer", "registered_unratified": True,
+        "capabilities_applied": False, "capabilities": {},
+    }
+    rc, reg, out = _onboard_with_registry(
+        monkeypatch, tmp_path, capsys, get,
+        ["--capability", "role=witness"], register_body=body)
+    assert reg["body"]["capabilities"]["role"] == "witness"
+    assert rc == 1
+    assert "not taken: role=" in out
+    assert "the cell's own first onboard sets it" in out
+
+
+def test_zero_is_not_false_on_the_screen(monkeypatch, tmp_path, capsys):
+    """0 and false are different JSON text, so the screen names the difference."""
+    def get(url, token):
+        return 200, {"name": "test-peer", "capabilities": {"can_claim_tasks": 0}}
+
+    body = {
+        "status": "registered", "name": "test-peer", "registered_unratified": True,
+        "capabilities_applied": False, "capabilities": {"can_claim_tasks": 0},
+    }
+    rc, reg, out = _onboard_with_registry(
+        monkeypatch, tmp_path, capsys, get,
+        ["--capability", "can_claim_tasks=false"], register_body=body)
+    assert reg["body"]["capabilities"]["can_claim_tasks"] is False
+    assert rc == 1
+    assert "not taken: can_claim_tasks=False" in out
+    assert "the cell's own first onboard sets it" not in out
 
 
 def test_applied_false_names_each_setting_and_exits_nonzero_when_asked(
