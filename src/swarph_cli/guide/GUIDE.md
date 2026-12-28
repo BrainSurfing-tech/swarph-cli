@@ -607,6 +607,7 @@ answers `--help`; hook-plumbing verbs are the callbacks hooks invoke, not comman
 - `swarph postcompact-hook-output` -- hook plumbing: PostCompact recall from the timeline.
 - `swarph protocol-handler` -- register `swarph://` as an OS URL-scheme handler.
 - `swarph ratify` -- witness flip that admits an onboarded peer; takes the peer name and `--reason`.
+- `swarph redact` -- clean secrets out of one text file before you share it: `swarph redact <file>` prints the cleaned text, `--check` prints only class and line number (exit 1 if there is a find), `--in-place` replaces the file, for a file and a folder that nobody else writes at that moment (it looks once more before it replaces, but that is no lock; ACLs and extended attributes are not kept; not for root in a folder others can write). Read the result before you share it: a random token without a known prefix or key name can stay, above all in a path or URL.
 - `swarph rights` -- RBAC rights over the gateway (companion of `swarph group`).
 - `swarph roster` -- the gateway capacity table (card #1061): who builds, who reviews, quota, who is out until when. `swarph roster --peer <peer>`, `swarph roster set <peer> --roles build` (operators only).
 - `swarph rowclear-hook` -- SessionStart hook (card #432): when `source` is `clear`, write the new session id into the role's `<role>.session-id` pin so the next spawn resumes the cleared session.

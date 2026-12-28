@@ -327,7 +327,7 @@ def test_r2_cut_short_inside_pem_wrapped_slow_line_emits_system_message(capsys, 
     slow = "mysql " * (200_000 // 6)
     sep = "" if one_line else "\n"
     prompt = f"-----BEGIN NOTES-----{sep}{slow}{sep}-----END NOTES-----{sep}"
-    monkeypatch.setattr(secret_guard, "_SCAN_BUDGET_SECONDS", 0.05)
+    monkeypatch.setattr(secret_guard, "_SCAN_BUDGET_SECONDS", 0.005)  # a scan takes about 0.1 s
     started = time.monotonic()
     rc, out, err = _run({"hook_event_name": "UserPromptSubmit", "prompt": prompt}, capsys)
     took = time.monotonic() - started
@@ -338,15 +338,17 @@ def test_r2_cut_short_inside_pem_wrapped_slow_line_emits_system_message(capsys, 
     assert "not fully scanned" in parsed["systemMessage"]
 
 
-def test_r2_1mb_slow_line_inside_pem_markers_cli_returns_under_5s_with_system_message():
+def test_r2_1mb_line_inside_pem_markers_cli_is_scanned_whole_under_5s():
+    # Card #2216: no slow line any more. The test above keeps the case of a scan cut short.
     slow = "mysql " * (1_000_000 // 6)
     prompt = "-----BEGIN NOTES-----\n" + slow + "\n-----END NOTES-----\n"
     rc, out, err, took = _run_cli(prompt, timeout=5.0)
     assert rc == 0
     assert took < 5.0
-    parsed = json.loads(out)
-    assert "decision" not in parsed
-    assert "not fully scanned" in parsed["systemMessage"]
+    assert (out, err) == ("", "")
+    key = "gh" + "p_" + "".join(random.Random(2216).choices(_B64[:52], k=36))
+    rc, out, err, took = _run_cli(prompt + key, timeout=5.0)
+    assert rc == 0 and json.loads(out)["decision"] == "block"  # scanned to its last line
 
 
 # --- keep: PEM 3..51 lines, straddling keys, 10k corpus, harness envelopes --
