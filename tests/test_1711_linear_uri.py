@@ -117,11 +117,11 @@ def test_scheme_character_classes_normal_and_long_run_paths(
         ("a-" * 15 + "a://u:p@h", "a-" * 15 + f"a://u:{MASK}@h"),
         ("a-" * 64 + "://u:p@h", "a-" * 64 + f"://u:{MASK}@h"),
         ("a-" * 64 + "a://u:p@h", "a-" * 64 + f"a://u:{MASK}@h"),
-        # [REDACTED negative lookahead
+        # A finished marker stays; an open one shields nothing (card #2213)
         ("s://u:[REDACTED:URI_CREDENTIAL]@h", "s://u:[REDACTED:URI_CREDENTIAL]@h"),
-        ("s://u:[REDACTED:X]@h", "s://u:[REDACTED:X]@h"),
-        ("a-" * 70 + "://u:[REDACTED:X]@h", "a-" * 70 + "://u:[REDACTED:X]@h"),
-        ("a-" * 70 + "://u:[REDACTED@h", "a-" * 70 + "://u:[REDACTED@h"),
+        ("s://u:[REDACTED:JWT]@h", "s://u:[REDACTED:JWT]@h"),
+        ("a-" * 70 + "://u:[REDACTED:JWT]@h", "a-" * 70 + "://u:[REDACTED:JWT]@h"),
+        ("a-" * 70 + "://u:[REDACTED@h", "a-" * 70 + f"://u:{MASK}@h"),
         # Host consuming into a subsequent long masked run and vice versa
         (
             "s://u:p@" + "a-" * 70 + "://v:q@w",

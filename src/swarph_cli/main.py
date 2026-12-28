@@ -103,6 +103,8 @@ _VERB_HANDLERS: dict[str, str] = {
     "hooks": "swarph_cli.commands.hooks.run_hooks",
     "gh-route": "swarph_cli.commands.gh_route.run_gh_route",
     "secret-guard": "swarph_cli.commands.secret_guard.run_secret_guard",
+    # card #470: clean one file before it is shared.
+    "redact": "swarph_cli.commands.redact_file.run_redact",
     "protocol-handler": "swarph_cli.commands.protocol_handler.run_protocol_handler",
     "memory-sync": "swarph_cli.commands.memory_sync.run_memory_sync",
     "memory": "swarph_cli.commands.memory.run_memory",

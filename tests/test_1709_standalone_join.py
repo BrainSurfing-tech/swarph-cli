@@ -13,9 +13,10 @@ from swarph_cli.redact import redact_text
     ("before", "after"),
     [
         ("\t{key}, ordinary\n{key}  ", "\t{mask}, ordinary\n{mask}  "),
-        ("[REDACTED:{key}] {key}", "[REDACTED:{key}] {mask}"),
-        ("[REDACTED:note [REDACTED:{key}] {key}]", "[REDACTED:note [REDACTED:{key}] {mask}]"),
-        ("{key} [REDACTED:unclosed {key} {key}", "{mask} [REDACTED:unclosed {key} {key}"),
+        # Card #2213: a made-up or open marker shields nothing.
+        ("[REDACTED:{key}] {key}", "[REDACTED:{mask}] {mask}"),
+        ("[REDACTED:note [REDACTED:{key}] {key}]", "[REDACTED:note [REDACTED:{mask}] {mask}]"),
+        ("{key} [REDACTED:unclosed {key} {key}", "{mask} [REDACTED:unclosed {mask} {mask}"),
         ("[OTHER:{key}]\u00a0{key}]", "[OTHER:{mask}]\u00a0{mask}]"),
     ],
 )

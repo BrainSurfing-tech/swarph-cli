@@ -1,5 +1,6 @@
 """Synthetic examples for the glued-provider pass."""
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -80,14 +81,17 @@ def test_glued_key_does_not_preempt_uri_credentials():
     assert "[REDACTED:URI_CREDENTIAL]@db.example.com" in out
 
 
-def test_late_pass_does_not_edit_custom_marker():
-    name = "V7" + "AK" + "IA" + "M" * 16
-    assert redact_text("custom", custom_rules=[(name, "custom")]) == f"[REDACTED:CUSTOM:{name}]"
+def test_a_custom_rule_named_like_an_aws_key_loses_its_name(monkeypatch):
+    # Card #2213: else its marker could not be told from one that shields a real key.
+    rule = ("V7" + "AK" + "IA" + "M" * 16, "custom")
+    assert redact_text("custom", custom_rules=[rule]) == "[REDACTED:CUSTOM:UNNAMED]"
+    monkeypatch.setenv("SWARPH_REDACT_CUSTOM_RULES", json.dumps([rule, ["b", "zebra"]]))
+    assert redact_text("custom zebra") == "[REDACTED:CUSTOM:UNNAMED] [REDACTED:CUSTOM:B]"
 
 
-def test_late_pass_does_not_edit_existing_marker():
+def test_late_pass_cuts_a_key_inside_a_made_up_marker():
     text = "[REDACTED:field7" + "AK" + "IA" + "M" * 16 + "]"
-    assert redact_text(text) == text
+    assert redact_text(text) == "[REDACTED:field7[REDACTED:AWS_KEY]]"
 
 
 @pytest.mark.parametrize("lead", ["field", "value9"])
