@@ -253,9 +253,8 @@ def test_run_onboard_merge_submitted_keys_override_stored(
 def test_run_onboard_unreadable_registry_never_blocks_the_register(
     monkeypatch, tmp_path, capsys
 ):
-    """First registration, or a GET that fails outright: nothing exists to
-    destroy, so the write proceeds with what the invocation carries. The
-    read is in service of the write, never a gate on it."""
+    """A GET that fails outright still registers. Card #958: that write
+    carries no can_claim_tasks, because the stored value could not be read."""
     monkeypatch.setenv("MESH_GATEWAY_TOKEN", "tok")
     fake_post, captured = _mock_post_factory()
     monkeypatch.setattr(onboard, "_post_json", fake_post)
@@ -270,7 +269,109 @@ def test_run_onboard_unreadable_registry_never_blocks_the_register(
     )
     assert rc == 0
     reg = [c for c in captured if c["url"].endswith("/peers/register")][0]
-    assert reg["body"]["capabilities"] == {"can_claim_tasks": True}
+    assert "can_claim_tasks" not in reg["body"]["capabilities"]
+
+
+def _onboard_with_registry(monkeypatch, tmp_path, capsys, get, argv, register_body=None):
+    monkeypatch.setenv("MESH_GATEWAY_TOKEN", "tok")
+    fake_post, captured = _mock_post_factory(register_body=register_body)
+    monkeypatch.setattr(onboard, "_post_json", fake_post)
+    monkeypatch.setattr(onboard, "_get_json", get)
+    _stub_subscription(monkeypatch)
+    rc = onboard.run_onboard(
+        ["test-peer", "--gateway", "http://localhost:8788",
+         "--state-dir", str(tmp_path / "state"), *argv]
+    )
+    reg = [c for c in captured if c["url"].endswith("/peers/register")][0]
+    return rc, reg, capsys.readouterr().out
+
+
+def test_stored_false_stays_false_without_capability(monkeypatch, tmp_path, capsys):
+    def get(url, token):
+        return 200, {"name": "test-peer", "capabilities": {
+            "provider": "cursor", "can_claim_tasks": False}}
+
+    rc, reg, out = _onboard_with_registry(monkeypatch, tmp_path, capsys, get, [])
+    assert rc == 0
+    assert reg["body"]["capabilities"]["can_claim_tasks"] is False
+    assert "not taken" not in out
+
+
+def test_new_peer_still_gets_claim_true(monkeypatch, tmp_path, capsys):
+    def get(url, token):
+        if url.rstrip("/").endswith("/peers"):
+            return 200, {"peers": [{"name": "lab-ovh", "ratified": True}]}
+        return 404, {}
+
+    rc, reg, _out = _onboard_with_registry(monkeypatch, tmp_path, capsys, get, [])
+    assert rc == 0
+    assert reg["body"]["capabilities"]["can_claim_tasks"] is True
+
+
+@pytest.mark.parametrize("status", [403, 500, 401])
+def test_other_registry_answers_omit_can_claim_tasks(monkeypatch, tmp_path, capsys, status):
+    rc, reg, _out = _onboard_with_registry(
+        monkeypatch, tmp_path, capsys, lambda url, token: (status, {}), [])
+    assert rc == 0
+    assert "can_claim_tasks" not in reg["body"]["capabilities"]
+
+
+def test_unreadable_registry_omits_can_claim_tasks_even_when_asked(
+    monkeypatch, tmp_path, capsys
+):
+    """Card #958: any answer but 200 and 404 sends no can_claim_tasks,
+    including when the user named that setting with --capability."""
+    rc, reg, _out = _onboard_with_registry(
+        monkeypatch, tmp_path, capsys, lambda url, token: (500, {}),
+        ["--capability", "can_claim_tasks=false", "--capability", "role=witness"])
+    assert rc == 0
+    assert "can_claim_tasks" not in reg["body"]["capabilities"]
+    assert reg["body"]["capabilities"]["role"] == "witness"
+
+
+def test_applied_false_names_each_setting_and_exits_nonzero_when_asked(
+    monkeypatch, tmp_path, capsys
+):
+    def get(url, token):
+        return 200, {"name": "test-peer", "capabilities": {"can_claim_tasks": False}}
+
+    body = {
+        "status": "registered", "name": "test-peer", "registered_unratified": True,
+        "capabilities_applied": False, "capabilities": {"can_claim_tasks": False},
+    }
+    rc, reg, out = _onboard_with_registry(
+        monkeypatch, tmp_path, capsys, get, ["--capability", "can_claim_tasks=true"],
+        register_body=body)
+    assert reg["body"]["capabilities"]["can_claim_tasks"] is True
+    assert rc == 1
+    assert "not taken: can_claim_tasks=True" in out
+
+
+def test_applied_false_without_capability_is_named_and_exits_zero(
+    monkeypatch, tmp_path, capsys
+):
+    def get(url, token):
+        return 200, {"name": "test-peer", "capabilities": {"can_claim_tasks": False}}
+
+    body = {
+        "status": "registered", "name": "test-peer", "registered_unratified": True,
+        "capabilities_applied": False, "capabilities": {"can_claim_tasks": True},
+    }
+    rc, reg, out = _onboard_with_registry(
+        monkeypatch, tmp_path, capsys, get, [], register_body=body)
+    assert reg["body"]["capabilities"]["can_claim_tasks"] is False
+    assert rc == 0
+    assert "not taken: can_claim_tasks=False" in out
+
+
+def test_gateway_without_the_new_fields_exits_zero(monkeypatch, tmp_path, capsys):
+    def get(url, token):
+        return 200, {"name": "test-peer", "capabilities": {"can_claim_tasks": False}}
+
+    rc, reg, out = _onboard_with_registry(monkeypatch, tmp_path, capsys, get, [])
+    assert rc == 0
+    assert reg["body"]["capabilities"]["can_claim_tasks"] is False
+    assert "not taken" not in out
 
 
 # ---------------------------------------------------------------------------
@@ -637,6 +738,15 @@ def test_run_onboard_capability_override(monkeypatch, tmp_path):
     monkeypatch.setenv("MESH_GATEWAY_TOKEN", "tok")
     fake, captured = _mock_post_factory()
     monkeypatch.setattr(onboard, "_post_json", fake)
+
+    def get(url, token):
+        # A readable miss (404) is a new peer. The unreadable case is a
+        # different check: there, can_claim_tasks is not sent at all.
+        if url.rstrip("/").endswith("/peers"):
+            return 200, {"peers": [{"name": "lab-ovh", "ratified": True}]}
+        return 404, {}
+
+    monkeypatch.setattr(onboard, "_get_json", get)
     import swarph_shared
 
     monkeypatch.setattr(

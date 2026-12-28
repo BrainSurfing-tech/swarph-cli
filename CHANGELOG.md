@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- onboard (card #958): without `--capability`, a stored `can_claim_tasks: false` stays false. A new peer (registry 404) still gets today's default, true. Any other answer from the registry (not 200 and not 404) sends no `can_claim_tasks` at all. A gateway that answers `capabilities_applied: false` is told, one line per setting that was not kept; the command exits non-zero when those settings were asked for with `--capability`. A gateway that does not send the new fields behaves as before. **The way back:** revert this release.
+
 - gateway (card #472): **`swarph gateway serve` checks names by default.** A request with a cell's token that names another cell is now refused with 403 before it changes anything (the mismatch is still recorded); until now it was only recorded unless `MESH_CALLER_BINDING_ENFORCE=1` was set. **The way back:** start the gateway with `MESH_CALLER_BINDING_ENFORCE=0`; any other value, or none, keeps the refusal on. At the start the gateway says in one line which of the two it does. What can need a change: a script that sends, claims a task or posts health events under a name that is not its token's name; let it use that cell's own token, or the operator token if the operator runs it. The operator token (`MESH_GATEWAY_TOKEN`) belongs to no name and may still act for any, so do not give it to cells; the line printed when a token is minted now says so (it used to say the opposite).
 
 ## 0.79.0 -- 2026-11-11
