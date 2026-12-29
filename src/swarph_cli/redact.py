@@ -153,6 +153,7 @@ _PEM_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
     re.DOTALL,
 )
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
 
 # Known secret patterns
 _GITHUB_RE = re.compile(r"\b(?:gh[opusr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
@@ -209,18 +210,50 @@ _DSN_KEY_VALUE_RE = re.compile(
     r"(?i)(?<![a-zA-Z0-9_])(?<!--)(password|passwd|pwd|api[_-]?key|auth[_-]?token|access[_-]?token|mesh_gateway_token|pgpassword|rediscli_auth|client_secret|secret)\b(\s*[:=]\s*)(['\"]?)(" + _BEFORE_VALUE + r")([^\s'\"&;,)]+)\3"
 )
 
-# CLI passwords
-_MYSQL_ATTACHED_RE = re.compile(r"\b(mysql(?:dump|admin)?(?:\s+[^\n;|]+?)?\s+-p" + _BEFORE_VALUE + r")(\S+)")
-_MYSQL_LONG_RE = re.compile(r"\b(mysql(?:dump|admin)?(?:\s+[^\n;|]+?)?\s+--password(?:=|\s+)" + _BEFORE_VALUE + r")(\S+)")
-_DOCKER_LOGIN_RE = re.compile(
-    r"\b(docker\s+login(?:\s+[^\n;|]+?)?\s+(?:-p|--password)(?:=|\s+)(?!-)" + _BEFORE_VALUE + r")(\S+)"
+# CLI passwords: program -> (its name, its flag up to the value and the value). A quoted value
+# may hold blanks. The limit of 200 keeps a stray quote from taking the rest of a long line.
+# The marks of _CLI_MARKS do not count.
+_M = r"[\x1c-\x1f]*"
+_CLI_VALUE = (
+    rf"((?:'{_M}(?:[^'\n\x1c-\x1f]{_M}){{0,200}}'"
+    rf'|"{_M}(?:(?:\\.|[^"\\\n\x1c-\x1f]){_M}){{0,200}}")\S*|\S+)'
 )
-_SSHPASS_RE = re.compile(r"\b(sshpass\s+-p\s*" + _BEFORE_VALUE + r")(\S+)")
-_CURL_RE = re.compile(r"\b(curl(?:\s+[^\n;|]+?)?\s+(?:-u|--user)\s+[^:\s]+:" + _BEFORE_VALUE + r")(\S+)")
+_CLI_PROGRAMS = {
+    "mysql": (r"mysql(?:dump|admin)?", rf"(?:-p|--password(?:=|\s+)){_BEFORE_VALUE}{_CLI_VALUE}"),
+    "docker": (r"docker\s+login", rf"(?:-p|--password)(?:=|\s+)(?!-){_BEFORE_VALUE}{_CLI_VALUE}"),
+    "sshpass": (r"sshpass", rf"-p\s*{_BEFORE_VALUE}{_CLI_VALUE}"),
+    # Here the quote stands before the user: -u 'user:pass word'
+    "curl": (r"curl", r"(?:-u|--user)\s+(?:(?P<q>['\"])(?=\S))?"
+             # The user up to the colon, or up to a finished marker with more behind it.
+             + rf"(?:(?:{_FINISHED}|(?!{_FINISHED})[^:\s])+:|(?:(?!{_FINISHED})[^:\s])*(?={_FINISHED}(?!{_FINISHED}*:)))"
+             + _BEFORE_VALUE
+             + rf"((?(q){_M}(?:[^\n\x1c-\x1f]{_M}){{0,200}}?(?P=q)\S*|(?!))|\S+)"),
+}
+# Other layers may cut the name of a program with a value: secret=$(mysql -p..., or a key glued to
+# it. So before them a mark of control characters goes behind each name. They count as blanks, so
+# no value takes them in. A mark right behind a marker stands for a name that was cut.
+_CLI_MARK_OF = {"mysql": "\x1c", "docker": "\x1d", "sshpass": "\x1e\x1c", "curl": "\x1e\x1d"}
+_CLI_MARKS = {mark: name for name, mark in _CLI_MARK_OF.items()}
+_CLI_MARK = "(?:" + "|".join(_CLI_MARKS) + ")"
+# The same four characters in the sent text stand behind \x1f, spelled with usual blanks.
+_ESCAPES = {ord(own): "\x1f" + blank for own, blank in zip("\x1c\x1d\x1e\x1f", "\t\v\f\r")}
+_UNESCAPED = {escape: chr(own) for own, escape in _ESCAPES.items()}
+_MARK_OR_ESCAPE_RE = re.compile(rf"{_CLI_MARK}|\x1f[\t\v\f\r]")
+_CLI_NAME_RE = re.compile(
+    "(?:" + "|".join(f"(?P<{name}>{command})" for name, (command, _) in _CLI_PROGRAMS.items()) + r")(?=\s)"
+)
+_CLI_EVENT_RE = re.compile(  # no \b in front: a key or a word may be glued to the name
+    r"(?:" + "|".join(f"(?P<{name}>{command})" for name, (command, _) in _CLI_PROGRAMS.items())
+    + r")(?=\s)|(?<=\s)(?P<flag>--password|--user|-p|-u)|(?P<end>[\n;|])"
+    + rf"|(?<=\])(?P<marks>{_CLI_MARK}+|\s+login{_CLI_MARK_OF['docker']})"
+)
+_CLI_FLAG_RES = {name: re.compile(flag) for name, (_, flag) in _CLI_PROGRAMS.items()}
+_SPACE_RE = re.compile(r"\s*")
 
 # Shannon entropy secret-assignment
 _SECRET_ASSIGN_RE = re.compile(
-    r"(?i)\b([a-z0-9_]*(?:token|secret|key|pass|cred|auth|private)[a-z0-9_]*)\b(\s*[:=]\s*)(['\"]?)([A-Za-z0-9/+=\-_]{16,})\3"
+    # The lookahead takes the whole name once; "\1" cannot give a part of it back.
+    r"(?i)\b(?=[a-z0-9_]*(?:token|secret|key|pass|cred|auth|private))(?=([a-z0-9_]+))\1\b(\s*[:=]\s*)(['\"]?)([A-Za-z0-9/+=\-_]{16,})\3"
 )
 
 # Standalone high-entropy secret token candidates: '=' only at trailing padding
@@ -362,6 +395,104 @@ def _replace_secret_assignment(m: re.Match) -> str:
     if shannon_entropy(val) >= 3.6:
         return f"{key}{sep}{quote}{_marker_for(val)}{quote}"
     return m.group(0)
+
+
+def _replace_private_keys(text: str) -> str:
+    """Look only up to the last END: behind it every BEGIN would search the whole rest."""
+    last = 0
+    for end in _PEM_END_RE.finditer(text):
+        last = end.end()
+    return _PEM_RE.sub(_MARKERS["PEM_PRIVATE_KEY"], text[:last]) + text[last:]
+
+
+def _replace_custom(text: str, rules) -> tuple[str, list[tuple[int, str]]]:
+    """Apply the custom rules. Also return where in the new text the names of programs end.
+
+    A custom pattern may ask for anything, so it sees the text as it was sent, without marks. If
+    it cuts the name of a program, the place is behind its marker.
+    """
+    names = [(m.end(), m.lastgroup) for m in _CLI_NAME_RE.finditer(text)]
+    for safe_name, pat in rules:
+        marker = f"[REDACTED:CUSTOM:{safe_name}]"
+        parts: list[str] = []
+        moved: list[tuple[int, str]] = []
+        copied_until = length = done = 0
+        for m in pat.finditer(text):
+            while done < len(names) and names[done][0] < m.start():
+                moved.append((names[done][0] - copied_until + length, names[done][1]))
+                done += 1
+            parts.extend((text[copied_until:m.start()], marker))
+            length += m.start() - copied_until + len(marker)
+            copied_until = m.end()
+            while done < len(names) and names[done][0] <= m.end():
+                moved.append((length, names[done][1]))
+                done += 1
+        if parts:
+            names = moved + [(pos - copied_until + length, name) for pos, name in names[done:]]
+            text = "".join(parts) + text[copied_until:]
+    return text, names
+
+
+def _set_marks(text: str, names: list[tuple[int, str]]) -> str:
+    parts: list[str] = []
+    copied_until = 0
+    for pos, name in names:
+        # A custom rule may have cut the blank behind the name. A mark there would part a word.
+        if text[pos:pos + 1].isspace() or text.startswith("-", pos):
+            parts.extend((text[copied_until:pos].translate(_ESCAPES), _CLI_MARK_OF[name]))
+            copied_until = pos
+    return "".join(parts) + text[copied_until:].translate(_ESCAPES)
+
+
+def _remove_marks(text: str) -> str:
+    return _MARK_OR_ESCAPE_RE.sub(lambda m: _UNESCAPED.get(m[0], ""), text)
+
+
+def _replace_cli_passwords(text: str) -> str:
+    """Cut every password on a command line, in one walk from left to right.
+
+    A flag belongs to a program if between them stands no newline, ";" or "|", but for a
+    newline right after the program or right before the flag. A sign inside a value that is
+    cut does not end the command.
+    """
+    if not any(word in text for word in (*_CLI_PROGRAMS, *_CLI_MARKS)):
+        return text
+    first: dict[str, int] = {}  # open command -> where its first word starts
+    last_flag: dict[str, int] = {}  # command that ended at a newline -> the one flag it still has
+    cuts: list[tuple[int, int]] = []
+    cut_until = 0
+    for event in _CLI_EVENT_RE.finditer(text):
+        kind, pos = event.lastgroup, event.start()
+        if kind == "end":
+            if pos < cut_until:
+                continue
+            for name, word in list(first.items()):
+                if pos >= word:
+                    del first[name]
+                    if text[pos] == "\n":
+                        last_flag[name] = _SPACE_RE.match(text, pos).end()
+        elif kind == "marks":
+            for mark in re.findall(_CLI_MARK, event["marks"]):
+                first[_CLI_MARKS[mark]] = _SPACE_RE.match(text, event.end()).end()
+        elif kind != "flag":
+            first[kind] = _SPACE_RE.match(text, event.end()).end()
+        else:
+            for name, flag_re in _CLI_FLAG_RES.items():
+                if last_flag.get(name) == pos:
+                    first[name] = pos
+                if name not in first or name == "sshpass" and first[name] != pos:
+                    continue
+                m = flag_re.match(text, pos)
+                if m is not None:
+                    cuts.append(m.span(m.lastindex))
+                    cut_until = max(cut_until, m.end())
+    parts: list[str] = []
+    copied_until = 0
+    for start, end in sorted(cuts):
+        if start >= copied_until:
+            parts.extend((text[copied_until:start], _MARKERS["CLI_PASSWORD"]))
+        copied_until = max(copied_until, end)
+    return "".join(parts) + text[copied_until:]
 
 
 def _replace_jwts(text: str) -> str:
@@ -541,66 +672,66 @@ def _handle_opt_out(text: str, caller: str, opt_out_reason: str) -> None:
             pass
 
 
+def _known_secrets(pattern: re.Pattern, replacement: str):
+    return lambda text: pattern.sub(replacement, text)
+
+
 def _apply_redaction_layers(text: str, *, custom_rules=None) -> str:
     """Apply all redaction layers unconditionally to a non-None string."""
-    out = text
-
-    # Layer 1: Custom Rules
     rules = _normalize_custom_rules(custom_rules)
-    for safe_name, pat in rules:
-        out = pat.sub(f"[REDACTED:CUSTOM:{safe_name}]", out)
+    out = _set_marks(*_replace_custom(text, rules))
+    for _, layer in _LAYERS:
+        out = layer(out)
+    return _remove_marks(_apply_added_passes(out))
 
-    # Layer 2: PEM Private Keys
-    out = _PEM_RE.sub(_MARKERS["PEM_PRIVATE_KEY"], out)
 
-    # Layer 3: Known Secret Patterns
-    out = _GITHUB_RE.sub(_MARKERS["GITHUB_TOKEN"], out)
-    out = _ANTHROPIC_RE.sub(_MARKERS["ANTHROPIC_KEY"], out)
-    out = _OPENAI_RE.sub(_MARKERS["API_KEY"], out)
-    out = _XAI_RE.sub(_MARKERS["API_KEY"], out)
-    out = _GCP_RE.sub(_MARKERS["GCP_API_KEY"], out)
-    out = _SLACK_RE.sub(_MARKERS["SLACK_TOKEN"], out)
-    out = _AWS_KEY_RE.sub(_MARKERS["AWS_KEY"], out)
-    out = _AWS_SECRET_RE.sub(rf"\1\2{_MARKERS['AWS_SECRET']}", out)
-    out = _replace_jwts(out)
-    out = _BEARER_RE.sub(rf"\1{_MARKERS['BEARER_TOKEN']}", out)
-
-    # Layer 4: URI & DSN Credentials
-    out = _replace_scheme_credentials(out)
-    out = _URI_SCHEMELESS_RE.sub(rf"\1{_MARKERS['URI_CREDENTIAL']}\3", out)
-    out = _DSN_KEY_VALUE_RE.sub(rf"\1\2\4{_MARKERS['DSN_CREDENTIAL']}", out)
-
-    # Layer 5: Low-Entropy CLI Passwords
-    out = _MYSQL_ATTACHED_RE.sub(rf"\1{_MARKERS['CLI_PASSWORD']}", out)
-    out = _MYSQL_LONG_RE.sub(rf"\1{_MARKERS['CLI_PASSWORD']}", out)
-    out = _DOCKER_LOGIN_RE.sub(rf"\1{_MARKERS['CLI_PASSWORD']}", out)
-    out = _SSHPASS_RE.sub(rf"\1{_MARKERS['CLI_PASSWORD']}", out)
-    out = _CURL_RE.sub(rf"\1{_MARKERS['CLI_PASSWORD']}", out)
-
-    # Layer 6: Shannon Entropy Scoring
-    out = _SECRET_ASSIGN_RE.sub(_replace_secret_assignment, out)
-    out = _JWT_REST_RE.sub(lambda m: _marker_for(m.group(1), _MARKERS["JWT"]), out)
-    out = _replace_standalone_tokens(out)
-    out = _GCP_FINAL_RE.sub(_MARKERS["GCP_API_KEY"], out)
-
-    # The extra pass only replaces literal text between main's redaction
-    # markers. It cannot preempt, overlap or relabel an earlier replacement.
-    return _apply_added_passes(_replace_glued_provider_keys(out))
+def _replace_jwts_after_underscore(text: str) -> str:
+    if ".eyJ" not in text:
+        return text
+    return _JWT_AFTER_UNDERSCORE_RE.sub(rf"\1{_MARKERS['JWT']}", text)
 
 
 def _apply_added_passes(text: str) -> str:
-    """Passes added by card #1690. They see only what the passes above left.
+    for _, layer in _ADDED_LAYERS:
+        text = layer(text)
+    return text
 
-    A new pattern goes here, not into one of those above, so that nothing they cut is
-    kept and no class is lost. Callers may decide by the class, not only by the text:
-    secret_guard lets an id pass if HIGH_ENTROPY is all it finds. So the check that
-    gives this class comes last.
-    """
-    text = _replace_glued_provider_keys(text, _GLUED_ANTHROPIC_RE)
-    text = _JWT_AFTER_ESCAPE_RE.sub(_MARKERS["JWT"], text)
-    if ".eyJ" in text:
-        text = _JWT_AFTER_UNDERSCORE_RE.sub(rf"\1{_MARKERS['JWT']}", text)
-    return _replace_standalone_tokens(text, _URLSAFE_RUN_RE, _holds_urlsafe_token)
+
+# Every layer behind the custom rules, in order. test_2216 reads these two lists: a new layer
+# needs an example there, which is tried with every command line.
+_LAYERS = (
+    ("private key", _replace_private_keys),
+    ("github", _known_secrets(_GITHUB_RE, _MARKERS["GITHUB_TOKEN"])),
+    ("anthropic", _known_secrets(_ANTHROPIC_RE, _MARKERS["ANTHROPIC_KEY"])),
+    ("openai", _known_secrets(_OPENAI_RE, _MARKERS["API_KEY"])),
+    ("xai", _known_secrets(_XAI_RE, _MARKERS["API_KEY"])),
+    ("gcp", _known_secrets(_GCP_RE, _MARKERS["GCP_API_KEY"])),
+    ("slack", _known_secrets(_SLACK_RE, _MARKERS["SLACK_TOKEN"])),
+    ("aws key", _known_secrets(_AWS_KEY_RE, _MARKERS["AWS_KEY"])),
+    ("aws secret", _known_secrets(_AWS_SECRET_RE, rf"\1\2{_MARKERS['AWS_SECRET']}")),
+    ("jwt", _replace_jwts),
+    ("bearer", _known_secrets(_BEARER_RE, rf"\1{_MARKERS['BEARER_TOKEN']}")),
+    ("address", _replace_scheme_credentials),
+    ("address without scheme", _known_secrets(_URI_SCHEMELESS_RE, rf"\1{_MARKERS['URI_CREDENTIAL']}\3")),
+    ("key=value", _known_secrets(_DSN_KEY_VALUE_RE, rf"\1\2\4{_MARKERS['DSN_CREDENTIAL']}")),
+    ("command line", _replace_cli_passwords),
+    ("assignment", _known_secrets(_SECRET_ASSIGN_RE, _replace_secret_assignment)),
+    ("rest of a jwt", _known_secrets(_JWT_REST_RE, lambda m: _marker_for(m.group(1), _MARKERS["JWT"]))),
+    ("long random value", _replace_standalone_tokens),
+    ("gcp at an edge", _known_secrets(_GCP_FINAL_RE, _MARKERS["GCP_API_KEY"])),
+    # From here on only what stands between the markers of the layers above is replaced. That
+    # cannot preempt, overlap or relabel an earlier replacement.
+    ("glued key", _replace_glued_provider_keys),
+)
+# Card #1690. A new pattern goes here, not into one of those above, so that nothing they cut is
+# kept and no class is lost. Callers may decide by the class, not only by the text: secret_guard
+# lets an id pass if HIGH_ENTROPY is all it finds. So the check that gives this class comes last.
+_ADDED_LAYERS = (
+    ("glued anthropic", lambda text: _replace_glued_provider_keys(text, _GLUED_ANTHROPIC_RE)),
+    ("jwt after an escape", _known_secrets(_JWT_AFTER_ESCAPE_RE, _MARKERS["JWT"])),
+    ("jwt after an underscore", _replace_jwts_after_underscore),
+    ("glued random value", lambda text: _replace_standalone_tokens(text, _URLSAFE_RUN_RE, _holds_urlsafe_token)),
+)
 
 
 def redact_text_forced(
