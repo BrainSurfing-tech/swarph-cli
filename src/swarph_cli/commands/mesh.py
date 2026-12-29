@@ -6903,8 +6903,19 @@ def _run_wait(args: argparse.Namespace) -> int:
                 encoding="utf-8",
             )
     deadline = time.monotonic() + float(args.max_wait_s)
+    last_stat = None
     while True:
-        pending = _wait_pending(inbox.read_text(encoding="utf-8", errors="replace"), cell, last_id)
+        try:
+            st = inbox.stat()
+            cur_stat = (st.st_ino, st.st_size, st.st_mtime_ns)
+        except OSError:
+            cur_stat = None
+        if cur_stat is not None and last_stat == cur_stat:
+            pending = []
+        else:
+            if cur_stat is not None:
+                last_stat = cur_stat
+            pending = _wait_pending(inbox.read_text(encoding="utf-8", errors="replace"), cell, last_id)
         if pending:
             delivered = _emit_wait(cell, pending)
             if delivered is not None:
