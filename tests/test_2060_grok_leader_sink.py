@@ -42,6 +42,10 @@ log.write(json.dumps({"argv": sys.argv[1:], "home": os.environ.get("HOME"),
                       "cwd": os.getcwd()}) + "\n"); log.flush()
 def out(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def close_output_then_exit(code, after):
+    os.close(1)  # the reader sees the end now, the exit code comes later
+    time.sleep(after)
+    os._exit(code)
 for line in sys.stdin:
     m = json.loads(line)
     log.write(json.dumps(m) + "\n"); log.flush()
@@ -53,6 +57,8 @@ for line in sys.stdin:
     if meth == "initialize":
         if mode == "exit_after_init":
             sys.exit(3)
+        if mode == "late_exit_after_init":
+            close_output_then_exit(3, 0.4)
         if mode == "nonobject":
             sys.stdout.write("[1, 2]\n"); sys.stdout.flush()
             continue
@@ -84,6 +90,10 @@ for line in sys.stdin:
                  "error": {"code": -32000, "message": "busy"}})
         elif mode == "exit_after_prompt":
             sys.exit(23)  # wrote nothing back: no admission, no turn
+        elif mode == "late_exit_after_prompt":
+            close_output_then_exit(23, 0.4)
+        elif mode == "closed_but_alive":
+            close_output_then_exit(23, 30)
         elif mode == "silent":
             pass  # alive, but never admits the prompt
         elif mode == "foreign_only":
@@ -327,6 +337,30 @@ def test_f1_exit_after_prompt_is_uncertain_not_delivered(cell, monkeypatch):
     ok, why = _send(cell)
     assert ok is None and why.startswith("uncertain:")
     assert "exited" in why and "rc=23" in why
+
+
+@_needs_shebang_client
+@pytest.mark.parametrize("mode, verdict, words", [
+    ("late_exit_after_init", False, "initialize: leader client exited (rc=3)"),
+    ("late_exit_after_prompt", None, "uncertain: leader client exited (rc=23)"),
+])
+def test_2221_exit_code_that_comes_after_the_output_ends_is_named(
+        cell, monkeypatch, mode, verdict, words):
+    monkeypatch.setenv("FAKE_GROK_MODE", mode)
+    ok, why = _send(cell)
+    assert ok is verdict and words in why
+
+
+@_needs_shebang_client
+@pytest.mark.parametrize("wait, timeout", [(0.3, 60.0), (60.0, 1.5)])
+def test_2221_a_client_that_never_exits_is_not_waited_for_past_the_limit(
+        cell, monkeypatch, wait, timeout):
+    monkeypatch.setenv("FAKE_GROK_MODE", "closed_but_alive")
+    monkeypatch.setattr(mesh, "_GROK_LEADER_EXIT_WAIT_S", wait)
+    t0 = time.monotonic()
+    ok, why = _send(cell, _timeout=timeout)
+    assert ok is None and why.startswith("uncertain:") and "rc=None" in why
+    assert time.monotonic() - t0 < min(wait, timeout) + 6  # plus the terminate wait
 
 
 @_needs_shebang_client

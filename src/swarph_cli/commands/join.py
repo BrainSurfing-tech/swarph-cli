@@ -12,6 +12,7 @@ import time
 from urllib.parse import urlsplit
 
 from ._display import sanitize_terminal
+from swarph_cli.session_header import session_headers
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 # Gateway server.PEER_NAME_RE; legacy witness names are validated separately.
@@ -61,6 +62,8 @@ def _request(url, method, path, body=None, token=None, timeout=15):
         headers = {"Accept": "application/json"}
         if token:
             headers["Authorization"] = "Bearer " + token
+            if method == "POST":
+                headers.update(session_headers())
         data = None
         if body is not None:
             data = json.dumps(body).encode()

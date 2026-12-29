@@ -36,6 +36,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from swarph_cli.redact import encode_outbound_json
+from swarph_cli.session_header import add_session_header
 
 # card #1061 role vocabulary — mirrors the gateway's _ROSTER_ROLES. A role
 # the gateway does not know is refused here (exit 2) before its 400; when the
@@ -350,6 +351,7 @@ def _post_message(gateway: str, token: str, to_node: str, content: str) -> bool:
         f"{gateway}/messages", data=data, method="POST",
         headers={"Authorization": f"Bearer {token}",
                  "Content-Type": "application/json"})
+    add_session_header(req)
     try:
         with urllib.request.urlopen(req, timeout=10.0) as resp:
             return 200 <= resp.status < 300
