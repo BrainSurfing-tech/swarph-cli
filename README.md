@@ -824,20 +824,25 @@ swarph add swarph://skill/swarph-builtin/swarph-intro     # install a builtin sk
 
 **Which servers support `swarph join`:** servers that expose the device-code endpoints (`/join/requests`, `/join/requests/preview`, `/join/requests/decision`, `/join/token`), such as the separate gateway deployment.
 
-**`swarph gateway serve` (the server bundled in this package) does NOT support device join yet.** Calling `swarph join` or `swarph mesh approve` against `swarph gateway serve` returns HTTP `404` and stops without writing anything to disk.
+**`swarph gateway serve` (the server bundled in this package) does NOT support device join yet.** Calling `swarph join` or `swarph mesh approve` against `swarph gateway serve` returns HTTP `404` and saves no credential.
 
 #### Adding a newcomer on `swarph gateway serve`
 
 Use `swarph onboard` with the operator token instead:
 
-**Step 1 (Operator)** starts the server in the operator's home and saves the printed operator token (`mode 600`):
+**Step 1 (Operator)** starts the server in the operator's home (it stays running in that terminal) and saves the printed operator token (`mode 600`) in a second terminal:
 
 ```bash
-# Run in the operator's home:
+# Run in the operator's home (stays running in this terminal):
 swarph gateway serve --host 127.0.0.1 --port 18788
-# Copy the printed operator token to ~/operator.token and lock permissions:
-# printf '%s\n' '<operator-token>' > ~/operator.token && chmod 600 ~/operator.token
 ```
+
+```bash
+# Run in a second terminal in the operator's home (paste the printed token, press Enter, then Ctrl-D):
+(set -C; umask 077; cat > ~/operator.token)
+```
+
+The server generates a new operator token on each start unless you pass one, so after a restart remove the old `~/operator.token` first.
 
 **Step 2 (Operator)** creates the operator's and newcomer's tokens in the operator's home:
 

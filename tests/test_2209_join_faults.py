@@ -1069,10 +1069,9 @@ def test_join_404_text_against_package_gateway_serve(tmp_path, package_gateway_s
     assert "swarph onboard" in res.stderr
     assert "~/.config/swarph/carol.peer_token" in res.stderr
     assert "mode 600" in res.stderr
-    # swarph_mesh.attribution creates an empty ~/.swarph dir at import time
-    # (before run_join executes); swarph join itself leaves zero files and no .config/.
-    assert not (carol_home / ".config").exists()
-    assert [p for p in carol_home.rglob("*") if p != carol_home / ".swarph"] == []
+    assert [p for p in carol_home.rglob("*") if p.is_file()] == []
+    assert not (carol_home / ".config" / "swarph" / "carol.peer_token").exists()
+    assert not (carol_home / ".config" / "swarph" / "carol.join.json").exists()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX credential storage")
@@ -1097,10 +1096,51 @@ def test_join_404_json_against_package_gateway_serve(tmp_path, package_gateway_s
     assert "onboard" in ev["message"]
     assert ".peer_token" in ev["message"]
     assert "600" in ev["message"]
-    # swarph_mesh.attribution creates an empty ~/.swarph dir at import time
-    # (before run_join executes); swarph join itself leaves zero files and no .config/.
-    assert not (carol_home / ".config").exists()
-    assert [p for p in carol_home.rglob("*") if p != carol_home / ".swarph"] == []
+    assert [p for p in carol_home.rglob("*") if p.is_file()] == []
+    assert not (carol_home / ".config" / "swarph" / "carol.peer_token").exists()
+    assert not (carol_home / ".config" / "swarph" / "carol.join.json").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX credential storage")
+def test_preexisting_empty_config_dir_preserved_after_404_without_credentials(tmp_path, package_gateway_serve):
+    url, op_file, base_env = package_gateway_serve
+    carol_home = tmp_path / "carol_home"
+    config_dir = carol_home / ".config" / "swarph"
+    config_dir.mkdir(parents=True, mode=0o700)
+    config_dir.chmod(0o700)
+
+    res_text = _run_cli_with_home(
+        carol_home, base_env, "join", url, "--name", "carol"
+    )
+    assert res_text.returncode == 1
+    assert "HTTP 404 on /join/requests" in res_text.stderr
+
+    res_json = _run_cli_with_home(
+        carol_home, base_env, "join", url, "--name", "carol", "--json"
+    )
+    assert res_json.returncode == 1
+    assert json.loads(res_json.stdout.splitlines()[0])["error"] == "join_unsupported"
+
+    res_approve = _run_cli_with_home(
+        carol_home,
+        base_env,
+        "mesh",
+        "approve",
+        "ABCD-EFGH",
+        "--gateway",
+        url,
+        "--token-file",
+        str(op_file),
+        "--witness",
+        "alice",
+    )
+    assert res_approve.returncode == 1
+    assert "has no device join" in res_approve.stderr
+
+    assert config_dir.is_dir()
+    assert config_dir.stat().st_mode & 0o777 == 0o700
+    assert [p for p in config_dir.rglob("*") if p.is_file()] == []
+    assert [p for p in carol_home.rglob("*") if p.is_file()] == []
 
 
 def test_mesh_approve_404_against_package_gateway_serve(tmp_path, package_gateway_serve):
@@ -1165,13 +1205,13 @@ def test_404_distinguished_from_refusal_and_request_not_found(tmp_path, monkeypa
         assert ev_b["event"] == "failed"
         assert ev_b["error"] == "request_refused"
         assert ev_b["error"] != "join_unsupported"
-        assert list(home_b.rglob("*")) == []
+        assert [p for p in home_b.rglob("*") if p.is_file()] == []
     finally:
         server_a.shutdown()
         server_a.server_close()
         thread_a.join(timeout=2)
 
-    # (c) run_join with plain-text 404 emits code="join_unsupported" and leaves nothing on disk
+    # (c) run_join with plain-text 404 emits code="join_unsupported" and saves no credential
     class PlainText404Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0") or "0")
@@ -1202,7 +1242,7 @@ def test_404_distinguished_from_refusal_and_request_not_found(tmp_path, monkeypa
         ev_c = json.loads(cap.out.splitlines()[0])
         assert ev_c["event"] == "failed"
         assert ev_c["error"] == "join_unsupported"
-        assert list(home_c.rglob("*")) == []
+        assert [p for p in home_c.rglob("*") if p.is_file()] == []
     finally:
         server_c.shutdown()
         server_c.server_close()

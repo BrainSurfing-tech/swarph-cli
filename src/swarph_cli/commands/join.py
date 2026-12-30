@@ -214,8 +214,6 @@ def run_join(argv):
     reservations = []
     token_saved = config_saved = existing_token = onboard_printed = False
     token = device = None
-    folder = None
-    config_parent_existed = config_folder_existed = True
     token_path = config_path = None
     prior_sigterm = None
     sigterm_installed = False
@@ -248,8 +246,6 @@ def run_join(argv):
         for parent in (Path.home(), folder.parent, folder):
             if parent.is_symlink():
                 raise JoinError("symlinked credential directory refused", code="storage_error")
-        config_parent_existed = folder.parent.exists()
-        config_folder_existed = folder.exists()
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         if folder.stat().st_uid != os.geteuid():
             raise JoinError("credential directory must belong to this user", code="storage_error")
@@ -449,17 +445,6 @@ def run_join(argv):
                 os.close(fd)
                 if not (token_saved if index == 0 else config_saved):
                     _remove_ours(path, info)
-            if folder is not None and not token_saved and not config_saved and not existing_token:
-                if not config_folder_existed:
-                    try:
-                        folder.rmdir()
-                    except OSError:
-                        pass
-                if not config_parent_existed:
-                    try:
-                        folder.parent.rmdir()
-                    except OSError:
-                        pass
         finally:
             if sigterm_installed:
                 signal.signal(signal.SIGTERM, prior_sigterm)
