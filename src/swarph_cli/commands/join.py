@@ -280,7 +280,7 @@ def run_join(argv):
                 peer = shlex.quote(args.name)
                 raise JoinError(
                     f"this server does not support device join (HTTP 404 on /join/requests; "
-                    f"`swarph gateway serve` does not include it yet). "
+                    f"older servers lack this route). "
                     f"Ask the server operator to create your token with "
                     f"`swarph onboard {peer} --gateway {gw} --token-file <operator-token-file>` "
                     f"(which writes `~/.config/swarph/{args.name}.peer_token` on a fresh server), "

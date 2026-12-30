@@ -669,8 +669,8 @@ def _probe_onboarding(peer: str, gateway: str) -> list:
                              f"identity route (or failed answering it), so the rung is "
                              f"UNDETERMINED. This says NOTHING about the token, which may "
                              f"be perfectly healthy -- token recovery is not indicated by "
-                             f"this result. /whoami shipped on the reference gateway; a "
-                             f"fork deployment predating it cannot be probed this way."))
+                             f"this result. Older servers without /whoami cannot be "
+                             f"probed this way."))
         except Exception as e:
             rows.append((_UNKNOWN, "token identifies as this peer",
                          f"could not determine: {type(e).__name__}"))

@@ -541,3 +541,23 @@ CREATE TABLE IF NOT EXISTS cockpit_credentials (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS cockpit_credentials_one_active
   ON cockpit_credentials((1)) WHERE revoked_at IS NULL;
+
+-- #2227: like #1645, table presence marks this fork-only addition.
+-- Version 13 belongs to another migration and would disable cockpit-credential.
+-- Both codes are digests. Expiry ends pending and uncollected requests.
+CREATE TABLE IF NOT EXISTS device_join_requests (
+  device_hash TEXT PRIMARY KEY NOT NULL,
+  user_hash TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  source TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending'
+    CHECK (state IN ('pending','approved','refused','redeemed','name_unavailable')),
+  witness TEXT,
+  created_at REAL NOT NULL,
+  expires_at REAL NOT NULL,
+  ended_at REAL,
+  next_poll REAL
+);
+CREATE INDEX IF NOT EXISTS join_source_time ON device_join_requests(source, created_at);
+CREATE INDEX IF NOT EXISTS join_live ON device_join_requests(expires_at) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS join_cleanup ON device_join_requests(COALESCE(ended_at, expires_at));
