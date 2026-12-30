@@ -5046,15 +5046,17 @@ def _tmux_wake(target: str, *, opencode_only: bool = False) -> Optional[bool]:
             prompt = _OPENCODE_WAKE_PROMPT
         else:
             prompt = _wake_prompt_for(seen)
-        bounded = {"timeout": 5} if opencode_only else {}
+        # Opencode keeps the short bound the settle loop was written around.
+        # Every other pane gets the command bound.
+        limit = 5 if opencode_only else proc_limit.COMMAND_S
         if inject:
             proc_limit.call(subprocess.run, 
                 ["tmux", "send-keys", "-t", target, "-l", prompt],
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                text=True, encoding="utf-8", errors="replace", **bounded,
-             timeout=proc_limit.COMMAND_S, role="command", site="mesh.5050")
+                text=True, encoding="utf-8", errors="replace",
+             timeout=limit, role="command", site="mesh.send-keys")
         time.sleep(_WAKE_SETTLE_S)
         for _ in range(_WAKE_SUBMIT_ATTEMPTS):
             proc_limit.call(subprocess.run, 
@@ -5062,8 +5064,8 @@ def _tmux_wake(target: str, *, opencode_only: bool = False) -> Optional[bool]:
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                text=True, encoding="utf-8", errors="replace", **bounded,
-             timeout=proc_limit.COMMAND_S, role="command", site="mesh.5059")
+                text=True, encoding="utf-8", errors="replace",
+             timeout=limit, role="command", site="mesh.send-enter")
             time.sleep(_WAKE_SETTLE_S)
             state = _composer_state(target)
             if state is None:

@@ -15,6 +15,8 @@ import signal
 import subprocess
 import sys
 
+from swarph_cli.console_safe import print_safe
+
 # Long enough that a loaded machine or a slow link still finishes.
 # A child that never answers returns inside this bound.
 LOOP_S = 30
@@ -44,7 +46,7 @@ def note_loop_timeout(site: str, argv, seconds, *, file=None) -> None:
     """One line each time. The third in a row is also louder, and only once."""
     cmd = command_text(argv)
     out = sys.stderr if file is None else file
-    print(
+    print_safe(
         f"timeout: {cmd} after {seconds}s; this tick given up",
         file=out, flush=True,
     )
@@ -52,7 +54,7 @@ def note_loop_timeout(site: str, argv, seconds, *, file=None) -> None:
     _streak[site] = count
     if count >= 3 and site not in _loud:
         _loud.add(site)
-        print(f"TIMEOUT: {cmd} three times in a row", file=out, flush=True)
+        print_safe(f"TIMEOUT: {cmd} three times in a row", file=out, flush=True)
 
 
 def note_loop_ok(site: str) -> None:
@@ -187,7 +189,7 @@ def call(runner, argv, *, timeout, role="command", site=None, group=False,
         if role == "loop":
             note_loop_timeout(where, argv, timeout)
         else:
-            print(command_sentence(argv, timeout), file=sys.stderr, flush=True)
+            print_safe(command_sentence(argv, timeout), file=sys.stderr, flush=True)
         raise
     if role == "loop":
         note_loop_ok(where)
