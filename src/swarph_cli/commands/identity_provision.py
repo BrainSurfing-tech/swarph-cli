@@ -28,6 +28,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+import swarph_cli.proc_limit as proc_limit
 
 # Test seams, the uidmove_lib --test-root pattern: production paths resolve under ROOT,
 # and a result file must be owned by TRUSTED_UID. Constants, never flags or env vars,
@@ -120,8 +121,8 @@ def _p(path):
 def _run(argv, timeout=120, env=None):
     """Every child process this tool starts. None of them is privileged."""
     try:
-        return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=timeout, env=env)
+        return proc_limit.call(subprocess.run, argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=timeout, env=env, role="command", site="identity_provision.123")
     except (OSError, subprocess.SubprocessError):
         return subprocess.CompletedProcess(argv, 127, "", "")
 
@@ -1107,7 +1108,10 @@ def _mcp(argv, env, timeout=60):
     finally:
         timer.cancel()
         proc.kill()
-        proc.wait()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def _tool(call, name, arguments):

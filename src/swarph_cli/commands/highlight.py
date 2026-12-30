@@ -35,6 +35,7 @@ from swarph_cli import identity
 from swarph_cli.commands.mesh import _post_json, _resolve_token
 from swarph_cli.redact import redact_text
 from swarph_cli.timeline_paths import timeline_dir
+import swarph_cli.proc_limit as proc_limit
 
 _PUSH_RETRIES = 8
 
@@ -245,9 +246,32 @@ def _now_ts() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
 
 
+_GIT_NETWORK = {"push", "pull", "fetch", "clone", "ls-remote"}
+_GIT_GROUP = {
+    "add", "commit", "push", "pull", "fetch", "rebase",
+    "rm", "reset", "merge", "stash", "clone",
+}
+
+
 def _git(repo: Path, *args: str, check: bool = False):
-    return subprocess.run(["git", "-C", str(repo), *args],
-                          capture_output=True, text=True, encoding="utf-8", errors="replace", check=check)
+    """Git writes run in their own session so a timeout can signal the group.
+
+    Read-only git (rev-parse, status, diff) keeps a plain timeout. A timeout
+    already printed its sentence; the caller sees a non-zero result and can
+    revert a half-written line.
+    """
+    kind = args[0] if args else ""
+    timeout = proc_limit.GIT_NETWORK_S if kind in _GIT_NETWORK else proc_limit.GIT_LOCAL_S
+    try:
+        return proc_limit.call(
+            subprocess.run,
+            ["git", "-C", str(repo), *args],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            check=check, timeout=timeout, role="command", site="highlight.git",
+            group=kind in _GIT_GROUP,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(["git", *args], 124, "", "timed out\n")
 
 
 def _resolve_dir(arg) -> Path:

@@ -1,6 +1,7 @@
 """ORGANIZE. The checker already existed and was read-only; R5 needs the trim."""
 from __future__ import annotations
 from pathlib import Path
+import swarph_cli.proc_limit as proc_limit
 
 BUDGET = 24985   # BYTES. GC6 -- never len(str).
 # Trim to a TARGET BELOW the ceiling, not to the ceiling. LIVED 2026-09-03:
@@ -19,9 +20,9 @@ def organize(clone: Path) -> dict:
     import subprocess, sys
     # --mem-dir, not an env override: the checker's own path is hardcoded and its
     # failure is on stderr, so a wrong pointer reads as a clean corpus.
-    check = subprocess.run(
+    check = proc_limit.call(subprocess.run, 
         [sys.executable, str(Path(__file__).parent / "index_check.py"), "--mem-dir=%s" % clone],
-        capture_output=True, text=True, encoding="utf-8", errors="replace")
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=proc_limit.COMMAND_S, role="command", site="organize.22")
     findings = [l for l in (check.stdout + check.stderr).split("\n") if l.strip()]
     idx = clone / "MEMORY.md"
     if not idx.exists():

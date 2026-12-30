@@ -38,6 +38,7 @@ import time
 import unicodedata
 from pathlib import Path
 from typing import Callable, Optional
+import swarph_cli.proc_limit as proc_limit
 
 try:
     import pwd
@@ -388,10 +389,10 @@ def _current_tmux_session() -> Optional[str]:
     if not os.environ.get("TMUX"):
         return None
     try:
-        out = subprocess.run(
+        out = proc_limit.call(subprocess.run, 
             ["tmux", "display-message", "-p", "#S"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-        )
+         timeout=proc_limit.COMMAND_S, role="command", site="spawn.391")
     except (OSError, subprocess.SubprocessError):
         return None
     if out.returncode != 0:
@@ -1526,11 +1527,11 @@ def _tmux_has_session(tmux: str, name: str) -> bool:
     creates one, which is the safe direction.
     """
     try:
-        result = subprocess.run(
+        result = proc_limit.call(subprocess.run, 
             [tmux, "has-session", "-t", f"={name}"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-        )
+         timeout=proc_limit.COMMAND_S, role="command", site="spawn.1529")
     except OSError:
         return False
     return result.returncode == 0
@@ -1749,12 +1750,12 @@ def _target_user_has_tmux_session(
     ``os_user``. It does not fall through to creating one as itself.
     """
     try:
-        result = subprocess.run(
+        result = proc_limit.call(subprocess.run, 
             _sudo_has_session_argv(sudo, tmux, os_user, session),
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-        )
+         timeout=proc_limit.COMMAND_S, role="command", site="spawn.1752")
     except OSError:
         return False
     return result.returncode == 0
@@ -1809,7 +1810,7 @@ def _spawn_as_os_user(
         return 0
     if not _target_user_has_tmux_session(sudo, tmux, os_user, session, env):
         try:
-            started = subprocess.run(start, env=env)
+            started = proc_limit.call(subprocess.run, start, env=env, timeout=proc_limit.COMMAND_S, role="command", site="spawn.1812")
         except OSError as exc:
             print(
                 f"swarph spawn: could not start the cell as {os_user}: {exc}",
@@ -1951,20 +1952,20 @@ def _tmux_create_session(
     )
     # Clear a stale (server-less) registration; harmless if the name is truly absent.
     try:
-        subprocess.run(
+        proc_limit.call(subprocess.run, 
             [tmux, "kill-session", "-t", f"={name}"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-        )
+         timeout=proc_limit.COMMAND_S, role="command", site="spawn.1954")
     except OSError:
         return False
     for attempt in range(6):
         try:
-            subprocess.run(
+            proc_limit.call(subprocess.run, 
                 create_cmd,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-            )
+             timeout=proc_limit.COMMAND_S, role="command", site="spawn.1963")
         except OSError:
             return False
         if _tmux_has_session(tmux, name):
@@ -2119,6 +2120,7 @@ def _launch_via_tmux(
             # console (parent PowerShell -> swarph -> tmux). Returns True once the
             # operator detaches; then run_spawn returns 0.
             try:
+                # lasting: tmux attach stays until the operator detaches
                 subprocess.run([tmux, "attach", "-t", session_name])
                 return True
             except OSError as exc:
@@ -2329,6 +2331,7 @@ class ProviderMembrane:
         env.update(_git_identity_env(cell))  # per-cell git author (RACI)
         if sys.platform == "win32":
             try:
+                # lasting: the cell runs in the foreground until it exits
                 return subprocess.run([binary, *argv[1:]], env=env).returncode
             except OSError as exc:
                 print(f"swarph spawn: launch failed: {exc}", file=sys.stderr)
@@ -3014,7 +3017,7 @@ def run_cursor_print(cell: Cell, prompt: str, *, timeout: Optional[float] = None
     env = _cursor_env(cell)
     env.update(_git_identity_env(cell))
     try:
-        completed = subprocess.run(
+        completed = proc_limit.call(subprocess.run, 
             [binary, *argv[1:]],
             cwd=str(cell.cwd),
             env=env,
@@ -3023,7 +3026,7 @@ def run_cursor_print(cell: Cell, prompt: str, *, timeout: Optional[float] = None
             text=True,
             encoding="utf-8",
             errors="replace",
-        )
+         role="command", site="spawn.3017")
     except subprocess.TimeoutExpired:
         return 124
     except OSError as exc:
@@ -3623,11 +3626,11 @@ def _opencode_prior_session(cell: Cell) -> Optional[str]:
     env["XDG_DATA_HOME"] = str(_opencode_data_dir(cell))
     env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
     try:
-        out = subprocess.run(
+        out = proc_limit.call(subprocess.run, 
             [binary, "--pure", "session", "list", "--format", "json"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=15, env=env,
-        )
+         role="command", site="spawn.3626")
     except (OSError, subprocess.SubprocessError):
         return None
     if out.returncode != 0:

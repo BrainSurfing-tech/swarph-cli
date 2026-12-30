@@ -59,6 +59,7 @@ import re
 import sqlite3
 import subprocess
 import time
+import swarph_cli.proc_limit as proc_limit
 
 DEFAULT_INDEX = os.path.expanduser("~/.swarph/codegraph/index.db")
 DEFAULT_FED_REPORT = os.path.expanduser("~/.swarph/codegraph/federation-report.txt")
@@ -616,12 +617,12 @@ def _same_commit(report_sha, ref_sha) -> bool:
 def _git(repo: str, args: list, timeout: int = 10):
     """One git invocation. None on timeout or if git cannot be started."""
     try:
-        return subprocess.run(
+        return proc_limit.call(subprocess.run, 
             ["git", "-C", repo, "-c", "core.hooksPath=/dev/null", *args],
             capture_output=True, text=True, timeout=timeout,
             encoding="utf-8", errors="replace",
             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-        )
+         role="command", site="dev_extract.619")
     except (OSError, subprocess.TimeoutExpired):
         return None
 

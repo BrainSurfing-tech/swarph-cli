@@ -14,24 +14,25 @@ from __future__ import annotations
 import os
 import subprocess
 from typing import List, Optional
+import swarph_cli.proc_limit as proc_limit
 
 
 def _tmux_has_session(holder: str) -> bool:
     try:
-        return subprocess.run(
+        return proc_limit.call(subprocess.run, 
             ["tmux", "has-session", "-t", holder],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        ).returncode == 0
+         timeout=proc_limit.LOOP_S, role="loop", site="liveness.21").returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
 
 def _pane_pids(holder: str) -> List[int]:
     try:
-        out = subprocess.run(
+        out = proc_limit.call(subprocess.run, 
             ["tmux", "list-panes", "-t", holder, "-F", "#{pane_pid}"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-        )
+         timeout=proc_limit.LOOP_S, role="loop", site="liveness.31")
     except (OSError, subprocess.SubprocessError):
         return []
     if out.returncode != 0:

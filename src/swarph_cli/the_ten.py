@@ -39,6 +39,7 @@ import re
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import swarph_cli.proc_limit as proc_limit
 
 _ITEM = re.compile(r"(?m)^\d+\.\s+\*\*([LB]\d+)\*\*\s+·\s+\*\*(.+?)\*\*")
 _STAMP = re.compile(r"(?m)^cycle\s+(\d+)\s+\(([^)]+)\):\s*(.+?)\s*$")
@@ -72,12 +73,12 @@ def discover_repo() -> Path | None:
 
 def _is_git(path: Path) -> bool:
     try:
-        subprocess.run(
+        proc_limit.call(subprocess.run, 
             ["git", "-C", str(path), "rev-parse", "--git-dir"],
             check=True,
             capture_output=True,
             timeout=3,
-        )
+         role="command", site="the_ten.75")
     except (OSError, subprocess.SubprocessError):
         return False
     return True
@@ -89,22 +90,22 @@ def read_commit(repo: Path, rev: str = "origin/main") -> tuple[str, str]:
     ``rev`` is resolved to a commit, then the blob is shown as
     ``<sha>:docs/THE_TEN.md``. That does not read the worktree file.
     """
-    sha = subprocess.check_output(
+    sha = proc_limit.call(subprocess.check_output, 
         ["git", "-C", str(repo), "rev-parse", f"{rev}^{{commit}}"],
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=5,
-    ).strip()
+     role="command", site="the_ten.92").strip()
     if len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
         raise ValueError(f"not a full commit sha: {sha!r}")
-    text = subprocess.check_output(
+    text = proc_limit.call(subprocess.check_output, 
         ["git", "-C", str(repo), "show", f"{sha}:docs/THE_TEN.md"],
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=5,
-    )
+     role="command", site="the_ten.101")
     return sha, text
 
 

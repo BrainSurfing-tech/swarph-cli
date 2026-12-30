@@ -49,6 +49,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse, urlunparse
+import swarph_cli.proc_limit as proc_limit
 
 # Keys worth comparing. Deliberately small — see SCOPE.
 _KEYS = ("state-dir", "cursor", "gateway", "token-file", "as", "cell")
@@ -747,7 +748,7 @@ def discover_surfaces(*, unit_dirs=None, system_cron_paths=None,
     # "no crontab" branch would tell grok and stay silent for a cell that HAS a
     # crontab and ALSO has a line under another user.
     try:
-        p = subprocess.run(["crontab", "-l"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
+        p = proc_limit.call(subprocess.run, ["crontab", "-l"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, role="command", site="cell_selfcheck.750")
         surfaces += user_crontab_surfaces(p.returncode, p.stdout, p.stderr)
     except FileNotFoundError:
         # NOT APPLICABLE — a THIRD state, distinct from read and from failed-to-read.
@@ -836,8 +837,8 @@ def _unit_live(unit: str, *, user: bool) -> bool:
     scope = ["--user"] if user else []
     def _q(verb: str) -> str:
         try:
-            return subprocess.run(["systemctl", *scope, verb, unit],
-                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10).stdout.strip()
+            return proc_limit.call(subprocess.run, ["systemctl", *scope, verb, unit],
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, role="command", site="cell_selfcheck.839").stdout.strip()
         except (OSError, subprocess.SubprocessError):
             return "unknown"
     return not (_q("is-active") != "active" and _q("is-enabled") in ("disabled", "masked"))

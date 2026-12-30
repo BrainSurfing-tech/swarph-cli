@@ -49,6 +49,7 @@ from ._content import ContentError, add_content_args, resolve_content
 from ._display import sanitize_terminal
 from swarph_cli.gateway_default import GatewayNotConfigured, env_gateway
 from swarph_cli.session_header import add_session_header
+import swarph_cli.proc_limit as proc_limit
 
 
 def _format_inbox_line(dm: dict) -> str:
@@ -4086,12 +4087,12 @@ def _capture_pane_lines(target: str) -> Optional[list[str]]:
     unknown. The composer is identified structurally instead — see
     _composer_line."""
     try:
-        r = subprocess.run(
+        r = proc_limit.call(subprocess.run, 
             ["tmux", "capture-pane", "-p", "-t", target],
             capture_output=True,
             timeout=5,
             text=True, encoding="utf-8", errors="replace",
-        )
+         role="command", site="mesh.4089")
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode != 0:
@@ -4955,11 +4956,11 @@ def _pane_in_mode(target: str) -> bool:
     on an unreadable pane.
     """
     try:
-        r = subprocess.run(
+        r = proc_limit.call(subprocess.run, 
             ["tmux", "display-message", "-p", "-t", target, "#{pane_in_mode}"],
             capture_output=True, timeout=5,
             text=True, encoding="utf-8", errors="replace",
-        )
+         role="command", site="mesh.4958")
     except (OSError, subprocess.TimeoutExpired):
         return False
     return r.returncode == 0 and (r.stdout or "").strip() == "1"
@@ -4980,11 +4981,11 @@ def _tmux_session_created(target: str) -> Optional[float]:
     we improvise around.
     """
     try:
-        r = subprocess.run(
+        r = proc_limit.call(subprocess.run, 
             ["tmux", "display-message", "-p", "-t", target, "#{session_created}"],
             capture_output=True, timeout=5,
             text=True, encoding="utf-8", errors="replace",
-        )
+         role="command", site="mesh.4983")
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode != 0:
@@ -4999,13 +5000,13 @@ def _tmux_enter(target: str) -> bool:
     """One bare Enter — the drain-edge gate's nudge for a wake that is
     OBSERVED still sitting in the composer. Never text, never blind."""
     try:
-        subprocess.run(
+        proc_limit.call(subprocess.run, 
             ["tmux", "send-keys", "-t", target, "Enter"],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
-        )
+         timeout=proc_limit.COMMAND_S, role="command", site="mesh.5002")
         return True
     except (OSError, subprocess.CalledProcessError):
         return False
@@ -5047,22 +5048,22 @@ def _tmux_wake(target: str, *, opencode_only: bool = False) -> Optional[bool]:
             prompt = _wake_prompt_for(seen)
         bounded = {"timeout": 5} if opencode_only else {}
         if inject:
-            subprocess.run(
+            proc_limit.call(subprocess.run, 
                 ["tmux", "send-keys", "-t", target, "-l", prompt],
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace", **bounded,
-            )
+             timeout=proc_limit.COMMAND_S, role="command", site="mesh.5050")
         time.sleep(_WAKE_SETTLE_S)
         for _ in range(_WAKE_SUBMIT_ATTEMPTS):
-            subprocess.run(
+            proc_limit.call(subprocess.run, 
                 ["tmux", "send-keys", "-t", target, "Enter"],
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace", **bounded,
-            )
+             timeout=proc_limit.COMMAND_S, role="command", site="mesh.5059")
             time.sleep(_WAKE_SETTLE_S)
             state = _composer_state(target)
             if state is None:
@@ -5107,14 +5108,14 @@ def _tmux_notify(target: str, dm_count: int) -> bool:
     """Show a transient tmux notice without sending any pane keystrokes."""
     plural = "s" if dm_count != 1 else ""
     try:
-        subprocess.run(
+        proc_limit.call(subprocess.run, 
             ["tmux", "display-message", "-t", target,
              f"mesh: {dm_count} new DM{plural}; inbox pending"],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
-        )
+         timeout=proc_limit.COMMAND_S, role="command", site="mesh.5110")
         return True
     except (OSError, subprocess.CalledProcessError) as exc:
         print(f"[monitor] tmux notification failed: {exc}", file=sys.stderr, flush=True)
@@ -5842,10 +5843,10 @@ def _type_slash_clear(target: str) -> bool:
         ["tmux", "send-keys", "-t", target, "Enter"],
     ):
         try:
-            r = subprocess.run(
+            r = proc_limit.call(subprocess.run, 
                 argv, capture_output=True, timeout=5,
                 text=True, encoding="utf-8", errors="replace",
-            )
+             role="command", site="mesh.5845")
         except (OSError, subprocess.TimeoutExpired):
             return False
         if r.returncode != 0:

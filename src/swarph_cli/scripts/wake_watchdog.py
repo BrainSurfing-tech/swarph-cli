@@ -37,6 +37,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Callable, Iterable
+import swarph_cli.proc_limit as proc_limit
 
 try:
     import fcntl
@@ -1034,9 +1035,9 @@ def _row_from_this_outage(row: dict, rec: dict) -> bool:
 
 def _run_board(argv: list[str], label: str, *, log_ok: bool = True) -> subprocess.CompletedProcess:
     try:
-        proc = subprocess.run(
+        proc = proc_limit.call(subprocess.run, 
             argv, capture_output=True, text=True, encoding="utf-8",
-            errors="replace", check=False, timeout=SUBPROCESS_TIMEOUT)
+            errors="replace", check=False, timeout=SUBPROCESS_TIMEOUT, role="loop", site="wake_watchdog.1037")
     except subprocess.TimeoutExpired:
         print(
             f"wake_watchdog: {label} timed out after {SUBPROCESS_TIMEOUT}s",
@@ -1064,9 +1065,9 @@ def _list_open_dead_wake_rows(swarph: str, sender: str, token_file: str) -> list
     if token_file:
         argv.extend(["--token-file", token_file])
     try:
-        listed = subprocess.run(
+        listed = proc_limit.call(subprocess.run, 
             argv, capture_output=True, text=True, encoding="utf-8",
-            errors="replace", check=False, timeout=SUBPROCESS_TIMEOUT)
+            errors="replace", check=False, timeout=SUBPROCESS_TIMEOUT, role="loop", site="wake_watchdog.1067")
     except subprocess.TimeoutExpired:
         print(
             f"wake_watchdog: obligations list timed out after {SUBPROCESS_TIMEOUT}s",
@@ -1437,10 +1438,10 @@ def save_state(path: Path, state: dict) -> None:
 def _listing(argv: list[str]) -> str:
     """A missing binary is an empty listing, which is also a host with no timers."""
     try:
-        listed = subprocess.run(
+        listed = proc_limit.call(subprocess.run, 
             argv, capture_output=True, text=True,
             encoding="utf-8", errors="replace", check=False,
-            timeout=SUBPROCESS_TIMEOUT)
+            timeout=SUBPROCESS_TIMEOUT, role="loop", site="wake_watchdog.1440")
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return ""
     return listed.stdout or ""
@@ -1502,7 +1503,7 @@ def mesh_send(swarph: str, to: str, sender: str, content: str,
     if token_file:
         argv.extend(["--token-file", token_file])
     try:
-        proc = subprocess.run(argv, check=False, timeout=SUBPROCESS_TIMEOUT)
+        proc = proc_limit.call(subprocess.run, argv, check=False, timeout=SUBPROCESS_TIMEOUT, role="loop", site="wake_watchdog.1505")
     except subprocess.TimeoutExpired:
         print(
             f"wake_watchdog: mesh send to {to} timed out after {SUBPROCESS_TIMEOUT}s",
@@ -1747,9 +1748,9 @@ def _names_cell(unit: str, cell: str) -> bool:
 def _systemctl_user_restart(unit: str) -> bool:
     """The ONLY process this leg starts: systemctl --user restart <unit>."""
     try:
-        proc = subprocess.run(["systemctl", "--user", "restart", unit],
+        proc = proc_limit.call(subprocess.run, ["systemctl", "--user", "restart", unit],
                               capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", check=False, timeout=SUBPROCESS_TIMEOUT)
+                              errors="replace", check=False, timeout=SUBPROCESS_TIMEOUT, role="loop", site="wake_watchdog.1750")
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"wake_watchdog: restart {unit} failed: {exc}", file=sys.stderr, flush=True)
         return False
@@ -1935,10 +1936,10 @@ def main(argv: list[str] | None = None) -> int:
 
     def _status(name: str, _sw: str = swarph) -> int:
         try:
-            proc = subprocess.run(
+            proc = proc_limit.call(subprocess.run, 
                 [_sw, "monitor", "status", "--as", name],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
-                check=False, timeout=SUBPROCESS_TIMEOUT)
+                check=False, timeout=SUBPROCESS_TIMEOUT, role="loop", site="wake_watchdog.1938")
         except (subprocess.TimeoutExpired, OSError):
             return 1
         return proc.returncode

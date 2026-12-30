@@ -17,6 +17,7 @@ SCOPE_FLOOR_S is about the instrument (`not_my_scope`), not the target.
 """
 from __future__ import annotations
 import json, re, subprocess, time, urllib.request
+import swarph_cli.proc_limit as proc_limit
 
 TIMEOUT = 10
 HTTP_TIMEOUT = 5
@@ -40,10 +41,10 @@ def _run(argv: list[str]) -> str:
         raise RuntimeError("verb not in the GC3 table: %r" % (argv[:2],))
     # No shell, ever. argv elements come only from candidates that passed
     # candidates.SAFE_REF.
-    r = subprocess.run(
+    r = proc_limit.call(subprocess.run, 
         argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
         timeout=TIMEOUT,
-    )
+     role="command", site="probes.43")
     return r.stdout
 
 

@@ -37,6 +37,8 @@ import pathlib
 import re
 import sys
 
+import swarph_cli.proc_limit as proc_limit
+
 MEM = pathlib.Path(
     next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--mem-dir=")),
          str(pathlib.Path.home() / ".claude/projects/-home-ubuntu/memory")))
@@ -148,11 +150,11 @@ def deployment_population() -> int:
         return -1
     written = datetime.datetime.fromtimestamp(st.stat().st_mtime)
     try:
-        out = subprocess.run(
+        out = proc_limit.call(subprocess.run, 
             ["ps", "-eo", "pid,lstart,args", "--no-headers"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=10,
-        ).stdout
+         role="command", site="index_check.151").stdout
     except Exception:
         return -1
     live = cov = 0

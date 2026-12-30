@@ -48,6 +48,7 @@ from swarph_cli import identity
 from swarph_cli.gateway_default import env_gateway
 
 from . import mesh
+import swarph_cli.proc_limit as proc_limit
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1135,10 +1136,10 @@ def _unit_identity(unit: str) -> "str | None":
     NOT ATTRIBUTABLE (a third state), never fold it into "not mine".
     """
     try:
-        out = subprocess.run(
+        out = proc_limit.call(subprocess.run, 
             ["systemctl", "show", unit, "-p", "ExecStart", "-p", "Environment"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-        )
+         timeout=proc_limit.LOOP_S, role="loop", site="monitor.1138")
         text = out.stdout or ""
     except OSError:
         text = ""
@@ -1164,20 +1165,20 @@ def _unit_exists(unit: str) -> bool:
     """Whether systemd knows this unit at all — used by the guard suite to tell
     a real negative from a vacuous one (no unit to misattribute is not a pass)."""
     try:
-        out = subprocess.run(
+        out = proc_limit.call(subprocess.run, 
             ["systemctl", "list-unit-files", unit, "--no-legend", "--no-pager"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-        )
+         timeout=proc_limit.LOOP_S, role="loop", site="monitor.1167")
     except OSError:
         return False
     if unit in (out.stdout or ""):
         return True
     # A unit can be loaded without a unit FILE (runtime/transient), so ask the
     # other way too rather than reporting a false absence.
-    probe = subprocess.run(
+    probe = proc_limit.call(subprocess.run, 
         ["systemctl", "show", unit, "-p", "LoadState", "--value"],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
-    )
+     timeout=proc_limit.LOOP_S, role="loop", site="monitor.1177")
     return (probe.stdout or "").strip() == "loaded"
 
 
@@ -1218,11 +1219,11 @@ def _partition_units(self_name: str) -> tuple:
     mine = [f"swarph-monitor@{self_name}.service"]
     unattributable = []
     try:
-        listing = subprocess.run(
+        listing = proc_limit.call(subprocess.run, 
             ["systemctl", "list-units", "swarph-monitor*", "--all",
              "--no-legend", "--no-pager", "--plain"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-        )
+         timeout=proc_limit.LOOP_S, role="loop", site="monitor.1221")
     except OSError:
         return mine, unattributable
     for line in (listing.stdout or "").splitlines():
@@ -1299,19 +1300,19 @@ def _classify_drain_failure(self_name: str, pidfile_status: str,
     units, unattributable = _partition_units(self_name)
     for unit in units:
         try:
-            probe = subprocess.run(
+            probe = proc_limit.call(subprocess.run, 
                 ["systemctl", "is-active", unit], capture_output=True, text=True,
                 encoding="utf-8", errors="replace",
-            )
+             timeout=proc_limit.LOOP_S, role="loop", site="monitor.1302")
         except OSError:
             continue
         if probe.returncode == 0 and probe.stdout.strip() == "active":
             try:
-                journal = subprocess.run(
+                journal = proc_limit.call(subprocess.run, 
                     ["journalctl", "-u", unit, "-n", "80", "--no-pager"],
                     capture_output=True, text=True, timeout=5,
                     encoding="utf-8", errors="replace",
-                )
+                 role="loop", site="monitor.1310")
                 text = journal.stdout or ""
             except (subprocess.SubprocessError, OSError):
                 text = ""
@@ -1329,10 +1330,10 @@ def _classify_drain_failure(self_name: str, pidfile_status: str,
     # in the shape this verb can express (lab-ovh, DM 25772).
     for unit in unattributable or []:
         try:
-            probe = subprocess.run(
+            probe = proc_limit.call(subprocess.run, 
                 ["systemctl", "is-active", unit], capture_output=True, text=True,
                 encoding="utf-8", errors="replace",
-            )
+             timeout=proc_limit.LOOP_S, role="loop", site="monitor.1332")
         except OSError:
             continue
         if probe.returncode == 0 and probe.stdout.strip() == "active":
@@ -1561,7 +1562,7 @@ def _cmd_install_task(args: argparse.Namespace) -> int:
         cmd += ["-SwarphBin", args.swarph_bin]
     if args.start:
         cmd.append("-Start")
-    return subprocess.run(cmd).returncode
+    return proc_limit.call(subprocess.run, cmd, timeout=proc_limit.LOOP_S, role="loop", site="monitor.1564").returncode
 
 
 # ── install-unit (#648 Linux supervision, #1686 macOS) ─────────────────────
@@ -1829,7 +1830,7 @@ def _installed_build() -> "tuple[str, str, str]":
 
 def _systemctl_run(unit_args: list[str]) -> int:
     """Seam for tests. Returns the systemctl exit code."""
-    return subprocess.run(["systemctl", *unit_args]).returncode
+    return proc_limit.call(subprocess.run, ["systemctl", *unit_args], timeout=proc_limit.LOOP_S, role="loop", site="monitor.1832").returncode
 
 
 def _sleep(seconds: float) -> None:
@@ -1846,11 +1847,11 @@ def _peer_from_monitor_unit(unit: str) -> "str | None":
     if unit.startswith("swarph-monitor@") and unit.endswith(".service"):
         return unit[len("swarph-monitor@"):-len(".service")]
     try:
-        proc = subprocess.run(
+        proc = proc_limit.call(subprocess.run, 
             ["systemctl", "show", unit, "-p", "ExecStart", "--value"],
             capture_output=True, text=True, check=True,
             encoding="utf-8", errors="replace", timeout=10,
-        )
+         role="loop", site="monitor.1849")
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return None
     text = proc.stdout.strip()
@@ -1868,11 +1869,11 @@ def _supervised_monitor_units() -> "list[tuple[str, str]]":
     ``swarph-monitor@*`` glob alone missed bespoke-named units (#665).
     """
     try:
-        out = subprocess.run(
+        out = proc_limit.call(subprocess.run, 
             ["systemctl", "list-units", "swarph-monitor*", "--state=running",
              "--no-legend", "--no-pager", "--plain"],
             capture_output=True, text=True, check=True,
-            encoding="utf-8", errors="replace").stdout
+            encoding="utf-8", errors="replace", timeout=proc_limit.LOOP_S, role="loop", site="monitor.1871").stdout
     except (OSError, subprocess.CalledProcessError) as exc:
         # Say WHY when the why is the platform: on Windows/macOS there is no
         # systemd, so "cannot list" is the expected abstention, not a fault. On
@@ -2062,9 +2063,9 @@ def _resolve_consumed_tree(swarph_bin: str, pythonpath: str = None) -> tuple:
     if pythonpath:
         env["PYTHONPATH"] = pythonpath
     try:
-        r = subprocess.run([interp, "-c", "import swarph_cli, sys; print(swarph_cli.__file__)"],
+        r = proc_limit.call(subprocess.run, [interp, "-c", "import swarph_cli, sys; print(swarph_cli.__file__)"],
                            capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=20, env=env)
+                           timeout=20, env=env, role="loop", site="monitor.2065")
     except (OSError, subprocess.SubprocessError) as e:
         return interp, None, f"{interp} could not be asked ({type(e).__name__})"
     if r.returncode != 0 or not r.stdout.strip():
@@ -2089,9 +2090,9 @@ def _owner_user_site(swarph_bin: str, interp: str):
     import pwd, subprocess
     try:
         home = pwd.getpwuid(Path(swarph_bin).stat().st_uid).pw_dir
-        r = subprocess.run([interp, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
+        r = proc_limit.call(subprocess.run, [interp, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
                            capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=20)
+                           timeout=20, role="loop", site="monitor.2092")
     except (OSError, KeyError, subprocess.SubprocessError):
         return None
     ver = r.stdout.strip()
@@ -2111,8 +2112,8 @@ def _condition_probe(interpreter: str, pythonpath: str = None) -> tuple:
     if pythonpath:
         env["PYTHONPATH"] = pythonpath
     try:
-        r = subprocess.run([interpreter, "-c", "import swarph_cli"], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=20, env=env)
+        r = proc_limit.call(subprocess.run, [interpreter, "-c", "import swarph_cli"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=20, env=env, role="loop", site="monitor.2114")
     except (OSError, subprocess.SubprocessError) as e:
         return False, f"{interpreter} could not be run ({type(e).__name__})"
     if r.returncode == 0:
@@ -2158,9 +2159,9 @@ def _resident_trees(state_root: Path) -> dict:
         if pp:
             env["PYTHONPATH"] = pp
         try:
-            r = subprocess.run([exe, "-c", "import swarph_cli; print(swarph_cli.__file__)"],
+            r = proc_limit.call(subprocess.run, [exe, "-c", "import swarph_cli; print(swarph_cli.__file__)"],
                                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               timeout=20, env=env)
+                               timeout=20, env=env, role="loop", site="monitor.2161")
         except (OSError, subprocess.SubprocessError) as e:
             unreadable.append((peer, f"pid {pid}: {exe} could not be asked ({type(e).__name__})"))
             continue
