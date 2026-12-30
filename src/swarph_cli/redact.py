@@ -210,6 +210,19 @@ _DSN_KEY_VALUE_RE = re.compile(
     r"(?i)(?<![a-zA-Z0-9_])(?<!--)(password|passwd|pwd|api[_-]?key|auth[_-]?token|access[_-]?token|mesh_gateway_token|pgpassword|rediscli_auth|client_secret|secret)\b(\s*[:=]\s*)(['\"]?)(" + _BEFORE_VALUE + r")([^\s'\"&;,)]+)\3"
 )
 
+# A bare key name with its separator, glued to a -p value: "-pPASSWORD=".
+# Card #2222: the command-line layer runs before the assignment layer, so it
+# cuts only "PASSWORD=" and the value behind it stays when nothing recognises
+# it without the name. The keywords mirror _SECRET_ASSIGN_RE on purpose: the
+# DSN layer would cut any word behind an unglued key (even "shop"), but here
+# the key is already gone, so only a secret-looking value may follow.
+_BARE_KEY_WORDS = ("token", "secret", "key", "pass", "cred", "auth", "private")
+_BARE_KEY_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+# What may stand between a glued key name and its value on the same line. The
+# value must end at a blank or at the end of the text: leaving a `;` or `|`
+# glued to the new marker would let a second run cut it as a value.
+_AFTER_KEY_RE = re.compile(r"[ \t\r]+([^\s;|]+)(?=\s|$)")
+
 # CLI passwords: program -> (its name, its flag up to the value and the value). A quoted value
 # may hold blanks. The limit of 200 keeps a stray quote from taking the rest of a long line.
 # The marks of _CLI_MARKS do not count.
@@ -397,6 +410,238 @@ def _replace_secret_assignment(m: re.Match) -> str:
     return m.group(0)
 
 
+def _is_secret_like(key: str, tok: str) -> bool:
+    """True if the assignment layer would cut `key= tok` (card #2222).
+
+    Only the assignment gates are reused, never the DSN ones: behind an
+    unglued key the DSN layer cuts any word (even a database name), but here
+    the key is already gone, so a plain word must stay. A `user:secret` token
+    is judged by its secret part, for `curl --user bob:<secret>`.
+    """
+    cands = {tok}
+    if ":" in tok:
+        cands.add(tok.rsplit(":", 1)[-1])
+    cands.discard("")
+    for cand in cands:
+        m = _SECRET_ASSIGN_RE.match(f"{key}= {cand}")
+        if m is not None and _replace_secret_assignment(m) != m.group(0):
+            return True
+    return False
+
+
+def _needs_cli_rescue(key: str, tok: str) -> bool:
+    """True if `tok` behind a glued key name needs the command line to cut it.
+
+    The value is rescued only when nothing later recognises it without the
+    name: when a standalone or urlsafe pass would cut it on its own, that pass
+    keeps doing so, so classes and idempotence do not change there.
+    """
+    cands = {tok}
+    if ":" in tok:
+        cands.add(tok.rsplit(":", 1)[-1])
+    cands.discard("")
+    if any(_is_standalone_secret(cand) or _holds_urlsafe_token(cand) for cand in cands):
+        return False
+    return _is_secret_like(key, tok)
+
+
+def _extend_over_glued_key(text: str, start: int, end: int) -> int:
+    """Lengthen a -p value over the secret behind a glued key name, if any.
+
+    In `mysql -pPASSWORD= <secret>` the -p value is only `PASSWORD=`; the
+    secret behind it is cut here when it looks like a secret and would
+    otherwise stay. Tokens starting with `[` (a marker the earlier layers cut
+    or shield) or `-` (a flag the walker still needs) are left alone, as is a
+    quoted key name. A second run changes nothing: the value is one marker.
+    """
+    value = text[start:end]
+    if not value.endswith("="):
+        return end
+    name = value[:-1]
+    # Shorter than any keyword, or longer than any plausible key name: the
+    # length bound only skips what the old code kept anyway.
+    if len(name) < 3 or len(name) > 64:
+        return end
+    if not all(c in _BARE_KEY_CHARS for c in name):
+        return end
+    if not any(word in name.lower() for word in _BARE_KEY_WORDS):
+        return end
+    m = _AFTER_KEY_RE.match(text, end)
+    if m is None:
+        return end
+    tok = m.group(1)
+    if tok[0] in "[-":
+        return end
+    if not _needs_cli_rescue(name, tok):
+        return end
+    return m.end(1)
+
+
+# Exact flag tokens the key=value layer must not eat (card #2222): behind
+# them may stand the value the command-line layer would cut, as in
+# `mysql --password=PASSWORD= --password <secret>`. Short flags are only
+# spared where a blank behind them takes a value: `mysql -p` prompts instead,
+# so only docker and sshpass count for `-p`; `-u` needs its `user:` form.
+_DSN_KEPT_FLAGS = {
+    "--password": ("mysql", "docker"),
+    "--user": ("curl",),
+    "-p": ("docker", "sshpass"),
+    "-u": ("curl",),
+}
+_PROGRAM_TAIL_RE = re.compile(r"[\n;|]")
+_PROGRAM_NAME_RE = re.compile(r"mysql(?:dump|admin)?|docker\s+login|sshpass|curl")
+
+
+def _dsn_flag_is_live(text: str, m: re.Match) -> bool:
+    """True if a key=value match ate a live command-line flag (card #2222)."""
+    value = m.group(5)
+    programs = _DSN_KEPT_FLAGS.get(value)
+    if programs is None:
+        return False
+    tail = _PROGRAM_TAIL_RE.split(text[: m.start()])[-1]
+    found = _PROGRAM_NAME_RE.findall(tail)
+    if not found:
+        return False
+    prog = found[-1]
+    program = "mysql" if prog.startswith("mysql") else ("docker" if prog.startswith("docker") else prog)
+    if program not in programs:
+        return False
+    tail_blanks = _AFTER_KEY_RE.match(text, m.end())
+    if tail_blanks is None:
+        return False
+    tok = tail_blanks.group(1)
+    if value == "-u" and ":" not in tok:
+        return False
+    return _needs_cli_rescue(m.group(1), tok)
+
+
+def _replace_dsn_key_value(text: str) -> str:
+    """Cut key=value pairs, but spare a live command-line flag (card #2222).
+
+    The key=value layer runs before the command-line layer, so in
+    `KEY= --password <secret>` it eats the second flag and the secret behind
+    it stays. A bare flag is spared only when a program before it can use it
+    and a secret-looking value stands behind it; otherwise the old behaviour
+    (eating the flag) is kept, so no new text stays that an old one cut.
+    """
+    if "-p" not in text and "-u" not in text:
+        return _DSN_KEY_VALUE_RE.sub(rf"\1\2\4{_MARKERS['DSN_CREDENTIAL']}", text)
+
+    def _one(match: re.Match) -> str:
+        if _dsn_flag_is_live(text, match):
+            return match.group(0)
+        return match.expand(rf"\1\2\4{_MARKERS['DSN_CREDENTIAL']}")
+
+    return _DSN_KEY_VALUE_RE.sub(_one, text)
+
+
+_SCHEMELESS_HOST = (
+    r"@(?:localhost|(?:[A-Za-z0-9\-]+\.)+[A-Za-z]{2,}|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?"
+)
+_SCHEMELESS_USER = rf"[A-Za-z0-9._\-]+:{_BEFORE_VALUE}"
+
+
+def _make_pair_pattern(u2: str, h2: str) -> "re.Pattern[str]":
+    # Two schemeless addresses glued together, without a separator (card
+    # #2222). The single pass cannot cut both: a greedy host swallows the
+    # second user (`@db.examplebob`), or the second user swallows the first
+    # host (`localhostbob:`), and the lookbehind blocks the neighbour in the
+    # same run. A backreference pins the intended split: with the second user
+    # (or host) fixed to the first, the greedy host must shrink to it.
+    return re.compile(
+        # The second address is consumed, not looked at: sub() replaces only
+        # what the match spans, so a lookahead would leave the original
+        # second address behind the new markers.
+        rf"(?<![A-Za-z0-9/._\-:])(?!(?<=\[){_AFTER_BRACKET})"
+        rf"(?P<u1>{_SCHEMELESS_USER})(?P<p1>[^@\s:/]{{2,}})(?P<h1>{_SCHEMELESS_HOST})"
+        rf"(?P<u2>{u2})(?P<p2>[^@\s:/]{{2,}})(?P<h2>{h2})\b"
+    )
+
+
+_GLUED_SCHEMELESS_PAIR_RES = (
+    # Same user twice, then same host twice, then any glued pair at all.
+    _make_pair_pattern(r"(?P=u1)", _SCHEMELESS_HOST),
+    _make_pair_pattern(_SCHEMELESS_USER, r"(?P=h1)"),
+    _make_pair_pattern(_SCHEMELESS_USER, _SCHEMELESS_HOST),
+)
+# A glued pair needs `@host` directly followed by the next user and colon.
+# One cheap scan rejects the common texts before the three patterns run.
+_PAIR_HINT_RE = re.compile(r"@[^@\s:]+:")
+
+
+def _replace_schemeless_pair(text: str) -> str:
+    def _one(m: re.Match) -> str:
+        return (
+            f"{m['u1']}{_MARKERS['URI_CREDENTIAL']}{m['h1']}"
+            f"{m['u2']}{_MARKERS['URI_CREDENTIAL']}{m['h2']}"
+        )
+
+    for pattern in _GLUED_SCHEMELESS_PAIR_RES:
+        text = pattern.sub(_one, text)
+    return text
+
+
+def _replace_schemeless(text: str) -> str:
+    """Cut schemeless address passwords, pairs of glued ones included.
+
+    Three or more glued addresses are out of scope: after the first pair the
+    third user starts inside a word character, which no pass distinguishes
+    from a single longer user, so it waits for a second run like before.
+    """
+    if text.count("@") >= 2 and _PAIR_HINT_RE.search(text) is not None:
+        text = _replace_schemeless_pair(text)
+    return _URI_SCHEMELESS_RE.sub(rf"\1{_MARKERS['URI_CREDENTIAL']}\3", text)
+
+
+# Two AWS keys glued together, without a separator (card #2222). A single key
+# needs word boundaries on both sides, so of `AKIA....AKIA....` the first
+# misses its end and the second misses its start. When the second half starts
+# with AKIA or ASIA and ends at a boundary, cutting both as keys is as safe as
+# cutting one: a lone key glued to other capitals still stays, as before.
+_GLUED_AWS_PAIR_RE = re.compile(
+    r"\b((?:AKIA|ASIA)[0-9A-Z]{16}(?:(?:AKIA|ASIA)[0-9A-Z]{16})+)\b"
+)
+
+
+# Urlsafe-run characters for the pair preemption check below.
+_RUN_URLSAFE_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+)
+
+
+def _pair_in_urlsafe_run(text: str, start: int, end: int) -> bool:
+    """True if a glued pair sits in a run the urlsafe pass cuts (card #2222)."""
+    s, e = start, end
+    while s > 0 and text[s - 1] in _RUN_URLSAFE_CHARS:
+        s -= 1
+    while e < len(text) and text[e] in _RUN_URLSAFE_CHARS:
+        e += 1
+    return 43 <= e - s <= 63 and _holds_urlsafe_token(text[s:e])
+
+
+def _replace_glued_keys(text: str) -> str:
+    """Cut glued provider keys, then glued AWS pairs (card #2222).
+
+    The pair pass runs right after the provider pass, so a pair an earlier
+    layer already cut (a key=value slot, a command-line flag, a standalone
+    run) is gone before this sees it. Only a pair inside a longer run the
+    urlsafe pass cuts is left to it: relabeling there would preempt its
+    HIGH_ENTROPY cut, so that cut stays exactly as before. The single-key
+    pass runs again last: behind a cut neighbour a leftover key gains the
+    boundary it missed, so glued triples finish in one run as well.
+    """
+    text = _replace_glued_provider_keys(text)
+    if "AKIA" in text or "ASIA" in text:
+        def _one(m: re.Match) -> str:
+            if _pair_in_urlsafe_run(text, m.start(1), m.end(1)):
+                return m.group(1)
+            return _MARKERS["AWS_KEY"] * (len(m.group(1)) // 20)
+
+        text = _GLUED_AWS_PAIR_RE.sub(_one, text)
+        text = _AWS_KEY_RE.sub(_MARKERS["AWS_KEY"], text)
+    return text
+
+
 def _replace_private_keys(text: str) -> str:
     """Look only up to the last END: behind it every BEGIN would search the whole rest."""
     last = 0
@@ -484,8 +729,10 @@ def _replace_cli_passwords(text: str) -> str:
                     continue
                 m = flag_re.match(text, pos)
                 if m is not None:
-                    cuts.append(m.span(m.lastindex))
-                    cut_until = max(cut_until, m.end())
+                    start, end = m.span(m.lastindex)
+                    end = _extend_over_glued_key(text, start, end)
+                    cuts.append((start, end))
+                    cut_until = max(cut_until, end)
     parts: list[str] = []
     copied_until = 0
     for start, end in sorted(cuts):
@@ -712,8 +959,8 @@ _LAYERS = (
     ("jwt", _replace_jwts),
     ("bearer", _known_secrets(_BEARER_RE, rf"\1{_MARKERS['BEARER_TOKEN']}")),
     ("address", _replace_scheme_credentials),
-    ("address without scheme", _known_secrets(_URI_SCHEMELESS_RE, rf"\1{_MARKERS['URI_CREDENTIAL']}\3")),
-    ("key=value", _known_secrets(_DSN_KEY_VALUE_RE, rf"\1\2\4{_MARKERS['DSN_CREDENTIAL']}")),
+    ("address without scheme", _replace_schemeless),
+    ("key=value", _replace_dsn_key_value),
     ("command line", _replace_cli_passwords),
     ("assignment", _known_secrets(_SECRET_ASSIGN_RE, _replace_secret_assignment)),
     ("rest of a jwt", _known_secrets(_JWT_REST_RE, lambda m: _marker_for(m.group(1), _MARKERS["JWT"]))),
@@ -721,7 +968,7 @@ _LAYERS = (
     ("gcp at an edge", _known_secrets(_GCP_FINAL_RE, _MARKERS["GCP_API_KEY"])),
     # From here on only what stands between the markers of the layers above is replaced. That
     # cannot preempt, overlap or relabel an earlier replacement.
-    ("glued key", _replace_glued_provider_keys),
+    ("glued key", _replace_glued_keys),
 )
 # Card #1690. A new pattern goes here, not into one of those above, so that nothing they cut is
 # kept and no class is lost. Callers may decide by the class, not only by the text: secret_guard
@@ -778,6 +1025,14 @@ def redact_text(
     A JWT stays when a letter or digit stands directly before it; a written-out
     ``\\n``, ``\\r`` or ``\\t`` before it is fine. A known key can stay, whole or in part,
     when a letter outside ASCII, such as "é", stands directly behind it.
+
+    Glued text (card #2222): two glued schemeless addresses and two glued AWS
+    keys are both cut in one run; three or more glued addresses still need a
+    second run. A key name glued to a command-line password (`-pPASSWORD=
+    <secret>`) is cut together with the secret behind it, unless the key name
+    is quoted, the next token starts with a dash, or a `;` or `|` stands right
+    behind the secret. `mysql -p` followed by a blank prompts for the password
+    instead of taking one, so nothing behind it is cut.
 
     Returns the redacted string, or None if text is None.
     If opt_out is True or SWARPH_REDACT_OPTOUT is set, records an audit event and returns text unchanged.
