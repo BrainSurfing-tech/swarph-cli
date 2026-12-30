@@ -965,8 +965,7 @@ def _print_status(info: dict, pending: int) -> None:
     elif derived:
         print(f"  supervised by: systemd:{derived} (derived from cgroup)")
     else:
-        print("  supervised by: NOTHING ON RECORD — hand-started or predates "
-              "#644 (ORPHAN)")
+        print("  supervised by: none (started manually)")
     print(f"  state: {info['state_dir']}")
     print(f"  observation cursor: last_msg_id={info['observation_cursor']}")
     hb_line = _drain_heartbeat_line(info)

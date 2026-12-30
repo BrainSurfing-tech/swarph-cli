@@ -228,8 +228,7 @@ def test_status_marks_an_unclaimed_pid(monkeypatch, tmp_path, capsys):
     _write_pidfile(tmp_path, _own_record())
     assert _run(["status"], tmp_path) in (0, 1)
     out = capsys.readouterr().out
-    assert ("supervised by: NOTHING ON RECORD — hand-started or predates "
-            "#644 (ORPHAN)") in out
+    assert "supervised by: none (started manually)" in out
 
 
 def test_status_derives_the_unit_from_cgroup_when_nothing_claims(
@@ -277,8 +276,7 @@ def test_status_unclaimed_when_cgroup_names_no_service(
         lambda pid: "0::/user.slice/user-1000.slice/session-3.scope\n")
     assert _run(["status"], tmp_path) in (0, 1)
     out = capsys.readouterr().out
-    assert ("supervised by: NOTHING ON RECORD — hand-started or predates "
-            "#644 (ORPHAN)") in out
+    assert "supervised by: none (started manually)" in out
 
 
 def test_a_user_manager_leaf_is_not_a_supervisor(monkeypatch, tmp_path, capsys):
@@ -296,8 +294,7 @@ def test_a_user_manager_leaf_is_not_a_supervisor(monkeypatch, tmp_path, capsys):
         lambda pid: "0::/user.slice/user-1000.slice/user@1000.service\n")
     assert _run(["status"], tmp_path) in (0, 1)
     out = capsys.readouterr().out
-    assert ("supervised by: NOTHING ON RECORD — hand-started or predates "
-            "#644 (ORPHAN)") in out
+    assert "supervised by: none (started manually)" in out
     assert "user@1000" not in out
 
 

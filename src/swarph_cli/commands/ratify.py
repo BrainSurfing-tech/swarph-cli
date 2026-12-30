@@ -25,7 +25,7 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
-from swarph_cli.gateway_default import env_gateway, require_gateway
+from swarph_cli.gateway_default import GatewayNotConfigured, env_gateway, require_gateway
 from swarph_cli.redact import encode_outbound_json
 
 
@@ -162,7 +162,11 @@ def run_ratify(argv: list[str]) -> int:
         )
         return 1
 
-    token = _resolve_token(args.token_file)
+    try:
+        token = _resolve_token(args.token_file)
+    except RuntimeError as exc:
+        print(f"swarph ratify: {exc}", file=sys.stderr)
+        return 2
     if not token:
         print("swarph ratify: empty token", file=sys.stderr)
         return 1
@@ -170,7 +174,11 @@ def run_ratify(argv: list[str]) -> int:
     # ── Step 2: caller-side gate (witness must itself be ratified) ───
     # #578: the gateway is needed only for the REQUEST. Arg validation above runs
     # first, so a bad name reports the bad name, not a missing env var.
-    args.gateway = require_gateway(getattr(args, "gateway", ""))
+    try:
+        args.gateway = require_gateway(getattr(args, "gateway", ""))
+    except GatewayNotConfigured as exc:
+        print(f"swarph ratify: {exc}", file=sys.stderr)
+        return 2
     print(f"[2/6] verify witness {witness!r} is ratified")
     status, witness_body = _http_json(
         f"{args.gateway}/peers/{witness}", token=token

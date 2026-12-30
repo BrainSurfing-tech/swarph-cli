@@ -188,7 +188,7 @@ def test_a_THREADLESS_reply_is_SENT_but_says_it_closes_nothing(monkeypatch, caps
     assert rc == 0, "a threadless reply must still be SENT"
     assert "thread_id" not in seen[0][1]
     out = capsys.readouterr().out
-    assert "NOT IN A THREAD" in out and "closes no obligation" in out
+    assert "ordinary DM; no thread, closes no obligation" in out
 
 
 def test_the_two_reply_outcomes_do_not_print_the_same_line(monkeypatch, capsys):
@@ -216,7 +216,7 @@ def test_the_two_reply_outcomes_do_not_print_the_same_line(monkeypatch, capsys):
         "the two outcomes must be distinguishable by their WORDING, not merely by the "
         "ids that happen to differ in every pair of sends"
     )
-    assert "NOT IN A THREAD" in threadless and "NOT IN A THREAD" not in threaded
+    assert "ordinary DM; no thread, closes no obligation" in threadless and "ordinary DM" not in threaded
 
 
 @pytest.mark.parametrize("kind", ["answer", "fyi", "status", "question", "unblock"])

@@ -262,7 +262,13 @@ def run_brain_ask(argv: list) -> int:
     # Evaluating it at parser-BUILD time made `--help` die and made the
     # `--gateway` the error message tells you to pass unreachable, because the
     # parser never got as far as parsing it. Same pattern as ratify:173.
-    args.gateway = _resolve_endpoint(args.gateway)
+    from swarph_cli.gateway_default import GatewayNotConfigured
+
+    try:
+        args.gateway = _resolve_endpoint(args.gateway)
+    except GatewayNotConfigured as exc:
+        sys.stderr.write(f"swarph brain-ask: {exc}\n")
+        return 2
     question = " ".join(args.question)
 
     gw = os.environ.get("SWARPH_BRAIN_GATEWAY")
