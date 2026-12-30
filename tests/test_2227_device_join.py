@@ -220,6 +220,13 @@ def test_name_ownership(g):
         error(poll(g, d), 400, "name_unavailable")
 
 
+def test_removed_peer_does_not_revive_a_losing_approval(g):
+    loser, winner = approved(g), approved(g)
+    assert poll(g, winner).status_code == 200
+    assert g.http.delete("/peers/new-peer", headers=auth(g.root)).status_code == 200
+    error(poll(g, loser), 400, "name_unavailable")
+
+
 def test_operator_and_witness(g):
     d = create(g)
     payload = dict(user_code=d["user_code"], decision="approve", witness="witness")
