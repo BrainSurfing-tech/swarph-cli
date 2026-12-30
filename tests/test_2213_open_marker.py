@@ -107,6 +107,20 @@ def test_known_limits():
         assert cut(text) == text
 
 
+def test_an_unknown_class_in_capitals_is_cut():
+    """Card #2222, point 4. HUNTER is invented and unknown: no CUSTOM: prefix,
+    no entry in CLASS_NAMES, so [REDACTED:HUNTER] is an open marker and shields
+    nothing. A fault that treats every [REDACTED:[A-Z]+] as finished (for
+    example by folding the class check to upper case) keeps the marker and
+    goes red here."""
+    for text in ("password=[REDACTED:HUNTER]", 'password="[REDACTED:HUNTER]"',
+                 "sshpass -p [REDACTED:HUNTER] x", "mysql -p[REDACTED:HUNTER] x"):
+        out = cut(text)
+        assert "[REDACTED:HUNTER]" not in out, text
+        assert cut(out) == out
+    assert cut("password=[REDACTED:HUNTER]") == "password=[REDACTED:DSN_CREDENTIAL]"
+
+
 def test_the_finished_marker_before_the_rest_is_kept():
     word = "Hunter" + secrets.token_hex(2)
     assert cut(f"password=[REDACTED:JWT]{word} x") == "password=[REDACTED:JWT][REDACTED:DSN_CREDENTIAL] x"
