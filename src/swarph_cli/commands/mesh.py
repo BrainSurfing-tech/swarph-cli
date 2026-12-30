@@ -2692,6 +2692,9 @@ _GROK_LEADER_SEND_TIMEOUT_S = 60.0
 #: waits for the turn. No admission in the window is UNCERTAIN, not success
 #: (plan-review #9467 F1).
 _GROK_LEADER_ADMIT_S = 15.0
+#: The client can close its stdout a moment before its exit code is there. Wait
+#: up to this long for the code, so that the reason names it (card #2221).
+_GROK_LEADER_EXIT_WAIT_S = 2.0
 
 
 def _proc_start_ticks(pid: int) -> "int | None":
@@ -3041,6 +3044,15 @@ def _grok_leader_send(grok_home: str, text: str, *,
                 bad = _bad_response(msg)
                 return ("bad", bad) if bad else msg
 
+    def _exit_code() -> "int | None":
+        """The client's exit code after the end of its output, None if it has not
+        ended within `_GROK_LEADER_EXIT_WAIT_S` (nor past `deadline`)."""
+        left = max(0.0, deadline - time.monotonic())
+        try:
+            return proc.wait(timeout=min(_GROK_LEADER_EXIT_WAIT_S, left))
+        except subprocess.TimeoutExpired:
+            return None
+
     def _bad_response(msg) -> str:
         """"" for a well-formed JSON-RPC 2.0 response, else why not
         (plan-review #9476 F3: check version and shape before classifying)."""
@@ -3068,7 +3080,7 @@ def _grok_leader_send(grok_home: str, text: str, *,
         if msg is None:
             return f"{what} timed out after {_timeout:.0f}s"
         if msg == "eof":
-            return f"{what}: leader client exited (rc={proc.poll()})"
+            return f"{what}: leader client exited (rc={_exit_code()})"
         if isinstance(msg, tuple):
             return f"{what}: protocol error: {msg[1]}"
         if "error" in msg:
@@ -3141,7 +3153,7 @@ def _grok_leader_send(grok_home: str, text: str, *,
                     ok, reason = None, f"uncertain: protocol error after prompt: {msg[1]}"
                 elif msg == "eof":
                     ok, reason = None, (f"uncertain: leader client exited "
-                                        f"(rc={proc.poll()}) before admitting the prompt")
+                                        f"(rc={_exit_code()}) before admitting the prompt")
                 else:
                     ok, reason = None, (f"uncertain: no admission of the prompt "
                                         f"within {_admit:.0f}s")
@@ -6891,8 +6903,19 @@ def _run_wait(args: argparse.Namespace) -> int:
                 encoding="utf-8",
             )
     deadline = time.monotonic() + float(args.max_wait_s)
+    last_stat = None
     while True:
-        pending = _wait_pending(inbox.read_text(encoding="utf-8", errors="replace"), cell, last_id)
+        try:
+            st = inbox.stat()
+            cur_stat = (st.st_ino, st.st_size, st.st_mtime_ns)
+        except OSError:
+            cur_stat = None
+        if cur_stat is not None and last_stat == cur_stat:
+            pending = []
+        else:
+            if cur_stat is not None:
+                last_stat = cur_stat
+            pending = _wait_pending(inbox.read_text(encoding="utf-8", errors="replace"), cell, last_id)
         if pending:
             delivered = _emit_wait(cell, pending)
             if delivered is not None:
