@@ -830,7 +830,7 @@ swarph add swarph://skill/swarph-builtin/swarph-intro     # install a builtin sk
 
 Use `swarph onboard` with the operator token instead:
 
-**Step 1 (Operator)** starts the server in the operator's home (it stays running in that terminal) and saves the printed operator token (`mode 600`) in a second terminal:
+**Step 1 (Operator)** starts the server in the operator's home (it stays running in that terminal) and saves the printed operator token (`mode 600`) inside a new private folder (`mode 700`) in a second terminal:
 
 ```bash
 # Run in the operator's home (stays running in this terminal):
@@ -839,20 +839,20 @@ swarph gateway serve --host 127.0.0.1 --port 18788
 
 ```bash
 # Run in a second terminal in the operator's home (paste the printed token, press Enter, then Ctrl-D):
-(set -C; umask 077; cat > ~/operator.token)
+(umask 077; mkdir ~/swarph-operator && cat > ~/swarph-operator/token)
 ```
 
-The server generates a new operator token on each start unless you pass one, so after a restart remove the old `~/operator.token` first.
+The server generates a new operator token on each start unless you pass one, so after a restart remove the old folder first with `rm -r ~/swarph-operator`.
 
 **Step 2 (Operator)** creates the operator's and newcomer's tokens in the operator's home:
 
 ```bash
 # Run in the operator's home:
-swarph onboard alice --gateway http://127.0.0.1:18788 --token-file ~/operator.token
-swarph onboard bob --gateway http://127.0.0.1:18788 --token-file ~/operator.token
+swarph onboard alice --gateway http://127.0.0.1:18788 --token-file ~/swarph-operator/token
+swarph onboard bob --gateway http://127.0.0.1:18788 --token-file ~/swarph-operator/token
 ```
 
-On a fresh `swarph gateway serve` (before any peer is ratified), `swarph onboard bob` writes the once-only token file `~/.config/swarph/bob.peer_token` (mode `600`) in the operator's home directory. Transfer `bob.peer_token` to the newcomer out of band. *(On an established server that already has a ratified peer and `/whoami`, `swarph onboard` defers token minting and `swarph mesh mint <name> --gateway <url> --token-file ~/operator.token --out ./<name>.peer_token` creates the handoff file instead.)*
+On a fresh `swarph gateway serve` (before any peer is ratified), `swarph onboard bob` writes the once-only token file `~/.config/swarph/bob.peer_token` (mode `600`) in the operator's home directory. Transfer `bob.peer_token` to the newcomer out of band. *(On an established server that already has a ratified peer and `/whoami`, `swarph onboard` defers token minting and `swarph mesh mint <name> --gateway <url> --token-file ~/swarph-operator/token --out ./<name>.peer_token` creates the handoff file instead.)*
 
 **Step 3 (Newcomer)** saves the file in the newcomer's home as `~/.config/swarph/bob.peer_token` (mode `600`) and sends a message to `alice`:
 
