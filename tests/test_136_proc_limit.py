@@ -786,6 +786,64 @@ def test_a_hanging_pull_aborts_then_raises(tmp_path, monkeypatch):
     assert "pull" in caught.value.cmd
 
 
+def test_a_hanging_add_undoes_then_raises(tmp_path, monkeypatch):
+    import swarph_cli.commands.highlight as highlight
+
+    undone = []
+
+    def fake_git(repo_arg, *args, check=False):
+        if args[:1] == ("add",):
+            raise subprocess.TimeoutExpired(["git", "add"], 60)
+        if args[:1] == ("commit",):
+            raise subprocess.TimeoutExpired(["git", "commit"], 60)
+        stdout = ""
+        if args[:1] == ("rev-parse",) and "--is-inside-work-tree" in args:
+            stdout = "true\n"
+        elif "--abbrev-ref" in args:
+            stdout = "main\n"
+        elif args[:1] == ("remote",):
+            stdout = "https://example.invalid/timeline.git\n"
+        elif args[:2] == ("pull", "--rebase"):
+            return subprocess.CompletedProcess(["git", *args], 0, "", "")
+        return subprocess.CompletedProcess(["git", *args], 0, stdout, "")
+
+    monkeypatch.setattr(highlight, "_git", fake_git)
+    monkeypatch.setattr(highlight, "_revert_append", lambda repo, line: undone.append(line))
+    with pytest.raises(subprocess.TimeoutExpired):
+        highlight.run_highlight(
+            ["--local", "--no-push", "--cell", "t", "--timeline-dir", str(tmp_path / "timeline"), "a note"])
+    assert undone
+
+
+def test_a_limit_on_the_reset_still_returns(tmp_path, monkeypatch):
+    import swarph_cli.commands.highlight as highlight
+
+    if shutil.which("git") is None:
+        pytest.skip("git is not on PATH")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "config", "commit.gpgsign", "false")
+    (repo / "TIMELINE.md").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "TIMELINE.md")
+    _git(repo, "commit", "-m", "base")
+    line = "2026-12-31T00:00Z · t · extra\n"
+    with (repo / "TIMELINE.md").open("a", encoding="utf-8") as fh:
+        fh.write(line)
+    real = highlight._git
+
+    def wrapped(repo_arg, *args, check=False):
+        if args and args[0] == "reset":
+            raise subprocess.TimeoutExpired(["git", *args], 60)
+        return real(repo_arg, *args, check=check)
+
+    monkeypatch.setattr(highlight, "_git", wrapped)
+    highlight._revert_append(repo, line)
+    assert line not in (repo / "TIMELINE.md").read_text(encoding="utf-8")
+
+
 def test_a_hanging_pull_in_the_push_retry_aborts_once(tmp_path, monkeypatch):
     import swarph_cli.commands.highlight as highlight
 
@@ -895,10 +953,12 @@ def test_unit_exists_loadstate_limit_is_not_absent(monkeypatch):
 def test_partition_limit_is_unknown(monkeypatch):
     import swarph_cli.commands.monitor as monitor
 
-    def boom(argv, **kwargs):
-        raise subprocess.TimeoutExpired(argv, 30)
+    def run(argv, **kwargs):
+        if "list-units" in argv:
+            raise subprocess.TimeoutExpired(argv, 30)
+        return subprocess.CompletedProcess(argv, 3, stdout="inactive\n", stderr="")
 
-    monkeypatch.setattr(monitor.subprocess, "run", boom)
+    monkeypatch.setattr(monitor.subprocess, "run", run)
     cause = monitor._classify_drain_failure("cell", "absent", hb={"pid": 1})
     assert cause == "unknown"
 
@@ -910,10 +970,38 @@ def test_unit_identity_limit_is_unknown(monkeypatch):
         if "list-units" in argv:
             return subprocess.CompletedProcess(
                 argv, 0, stdout="other.service loaded active running\n", stderr="")
+        if "is-active" in argv:
+            return subprocess.CompletedProcess(argv, 3, stdout="inactive\n", stderr="")
         raise subprocess.TimeoutExpired(argv, 30)
 
     monkeypatch.setattr(monitor.subprocess, "run", run)
     cause = monitor._classify_drain_failure("cell", "absent", hb=None)
+    assert cause == "unknown"
+
+
+def test_unattributable_is_active_limit_is_unknown(monkeypatch):
+    import swarph_cli.commands.monitor as monitor
+
+    def boom(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, 30)
+
+    monkeypatch.setattr(monitor.subprocess, "run", boom)
+    monkeypatch.setattr(monitor, "_partition_units", lambda name: ([], ["other.service"]))
+    cause = monitor._classify_drain_failure("cell", "absent", hb={"pid": 1})
+    assert cause == "unknown"
+
+
+def test_journal_limit_is_unknown(monkeypatch):
+    import swarph_cli.commands.monitor as monitor
+
+    def run(argv, **kwargs):
+        if "is-active" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout="active\n", stderr="")
+        raise subprocess.TimeoutExpired(argv, 30)
+
+    monkeypatch.setattr(monitor.subprocess, "run", run)
+    monkeypatch.setattr(monitor, "_partition_units", lambda name: (["u.service"], []))
+    cause = monitor._classify_drain_failure("cell", "absent", hb={"pid": 1})
     assert cause == "unknown"
 
 
