@@ -316,10 +316,10 @@ def _accept(cell: str, pids: list[int]) -> str:
 def _open_url(req, timeout):
     host = urllib.parse.urlparse(req.full_url).hostname
     if host in {"127.0.0.1", "localhost", "::1"}:
-        from swarph_cli.http_redirect import SameOriginCredentialRedirectHandler
+        from swarph_cli.http_redirect import SameOriginRedirect
         return urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
-            SameOriginCredentialRedirectHandler()).open(req, timeout=timeout)
+            SameOriginRedirect()).open(req, timeout=timeout)
     return urllib.request.urlopen(req, timeout=timeout)
 
 
