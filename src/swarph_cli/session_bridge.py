@@ -20,6 +20,7 @@ _BUSY_MARKERS = (
     "esc to interrupt", "thinking…", "compacting", "(esc)",
     "(y/n)", "❯ 1.", "do you want", "approve", "│ >",
 )
+import swarph_cli.proc_limit as proc_limit
 # Positive idle sentinel — the Claude REPL footer hint. Presence (with NO busy
 # marker) POSITIVELY confirms an idle input prompt.
 _IDLE_SENTINEL = "? for shortcuts"
@@ -44,10 +45,10 @@ def _capture(pane_id: str) -> Optional[str]:
     if mux is None:
         return None
     try:
-        r = subprocess.run(
+        r = proc_limit.call(subprocess.run, 
             [mux, "capture-pane", "-p", "-t", pane_id],
             capture_output=True, timeout=5, text=True, encoding="utf-8", errors="replace",
-        )
+         role="command", site="session_bridge.47")
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError, ValueError):
         return None
     if r.returncode != 0:
@@ -82,10 +83,10 @@ def _send_key(pane_id: str, key: str) -> bool:
     if mux is None:
         return False
     try:
-        r = subprocess.run(
+        r = proc_limit.call(subprocess.run, 
             [mux, "send-keys", "-t", pane_id, key],
             capture_output=True, timeout=5, text=True, encoding="utf-8", errors="replace",
-        )
+         role="command", site="session_bridge.85")
         return r.returncode == 0
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError, ValueError):
         return False
@@ -126,16 +127,16 @@ def inject(pane_id: str, text: str) -> bool:
     if body.startswith("/"):
         body = " " + body
     try:
-        r1 = subprocess.run(
+        r1 = proc_limit.call(subprocess.run, 
             [mux, "send-keys", "-t", pane_id, "-l", body],
             capture_output=True, timeout=5, text=True, encoding="utf-8", errors="replace",
-        )
+         role="command", site="session_bridge.129")
         if r1.returncode != 0:
             return False
-        r2 = subprocess.run(
+        r2 = proc_limit.call(subprocess.run, 
             [mux, "send-keys", "-t", pane_id, "Enter"],
             capture_output=True, timeout=5, text=True, encoding="utf-8", errors="replace",
-        )
+         role="command", site="session_bridge.135")
         return r2.returncode == 0
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError, ValueError):
         return False
@@ -154,11 +155,11 @@ def resolve_session_pane(self_name: str) -> Optional[str]:
     if mux is None:
         return None
     try:
-        r = subprocess.run(
+        r = proc_limit.call(subprocess.run, 
             [mux, "list-panes", "-t", self_name, "-F",
              "#{window_index} #{pane_index} #{pane_current_command}"],
             capture_output=True, timeout=5, text=True, encoding="utf-8", errors="replace",
-        )
+         role="command", site="session_bridge.157")
         if r.returncode != 0:
             return None
         for line in r.stdout.splitlines():

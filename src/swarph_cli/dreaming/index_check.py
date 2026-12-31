@@ -148,11 +148,12 @@ def deployment_population() -> int:
         return -1
     written = datetime.datetime.fromtimestamp(st.stat().st_mtime)
     try:
-        out = subprocess.run(
+        import swarph_cli.proc_limit as proc_limit
+        out = proc_limit.call(subprocess.run, 
             ["ps", "-eo", "pid,lstart,args", "--no-headers"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=10,
-        ).stdout
+         role="command", site="index_check.151").stdout
     except Exception:
         return -1
     live = cov = 0

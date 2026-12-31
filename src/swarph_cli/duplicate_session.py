@@ -51,6 +51,7 @@ from swarph_cli import escalation
 from swarph_cli.redact import encode_outbound_json
 
 from swarph_cli.console_safe import print_safe
+import swarph_cli.proc_limit as proc_limit
 
 # Card #513 — the card that names the gap. The alarm row lands on it.
 CARD = 513
@@ -278,9 +279,9 @@ def ps_entries(proc_root: "str | os.PathLike | None" = _USE_DEFAULT_PROC) -> lis
     if from_proc is not None:
         return from_proc
     try:
-        proc = subprocess.run(
+        proc = proc_limit.call(subprocess.run, 
             ["ps", "-eo", "pid,args"], capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=10)
+            encoding="utf-8", errors="replace", timeout=10, role="command", site="duplicate_session.281")
     except (OSError, subprocess.SubprocessError):
         return []
     entries = []
@@ -316,8 +317,10 @@ def _accept(cell: str, pids: list[int]) -> str:
 def _open_url(req, timeout):
     host = urllib.parse.urlparse(req.full_url).hostname
     if host in {"127.0.0.1", "localhost", "::1"}:
+        from swarph_cli.http_redirect import SameOriginRedirect
         return urllib.request.build_opener(
-            urllib.request.ProxyHandler({})).open(req, timeout=timeout)
+            urllib.request.ProxyHandler({}),
+            SameOriginRedirect()).open(req, timeout=timeout)
     return urllib.request.urlopen(req, timeout=timeout)
 
 

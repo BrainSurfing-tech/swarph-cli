@@ -171,16 +171,17 @@ def test_run_onboard_happy_path(monkeypatch, tmp_path, capsys):
     if sys.platform != "win32":  # POSIX file-mode bits not representable on Windows
         assert oct(daemon.stat().st_mode & 0o777) == "0o755"
 
-    # Handshake template
-    handshake = Path(tempfile.gettempdir()) / "test-peer-handshake.md"
+    # Handshake template (written inside the 0700 state dir at mode 0600)
+    handshake = peer_dir / "test-peer-handshake.md"
     assert handshake.exists()
+    if sys.platform != "win32":
+        assert oct(handshake.stat().st_mode & 0o777) == "0o600"
     body = handshake.read_text()
     assert "DM SEMANTICS" in body
     assert "Framing-contagion" in body
     assert "Transparency-by-default" in body
     assert "Mesh-secrets out-of-band" in body
     assert "test-peer" in body
-    handshake.unlink()  # cleanup
 
     out = capsys.readouterr().out
     assert "[1/6]" in out
@@ -422,6 +423,9 @@ def test_fresh_mesh_operator_onboard_MINTS_and_CAPTURES(
     out = capsys.readouterr().out
     assert "once-only token captured" in out
     assert "first-peer mint on a fresh mesh" in out
+    assert "saved in THIS home at" in out
+    assert "out of band" in out
+    assert "~/.config/swarph/first-cell.peer_token" in out
     (Path(tempfile.gettempdir()) / "first-cell-handshake.md").unlink(missing_ok=True)
 
 
@@ -609,6 +613,14 @@ def test_run_onboard_gateway_error_returns_2(monkeypatch, tmp_path, capsys):
 def test_run_onboard_subscription_check_failure_is_warning_not_fatal(
     monkeypatch, tmp_path, capsys
 ):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    creds_dir = tmp_path / ".claude"
+    creds_dir.mkdir()
+    creds = creds_dir / ".credentials.json"
+    creds.write_text("{}", encoding="utf-8")
+    if sys.platform != "win32":
+        creds.chmod(0o600)
     monkeypatch.setenv("MESH_GATEWAY_URL", "http://gw.test:8788")  # #578: no host default
     """§15.6 #10 deferred non-Claude runtimes — subscription check
     failure shouldn't block onboard."""

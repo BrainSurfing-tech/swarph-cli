@@ -22,6 +22,7 @@ import time
 import uuid
 from queue import Empty, Queue
 from pathlib import Path
+import swarph_cli.proc_limit as proc_limit
 
 
 _OUTBOX_SEND_TIMEOUT_S = 60
@@ -215,7 +216,7 @@ def _drain_outbox_locked(
             # The body is RELAYED peer-authored text: it routinely carries
             # backticks (markdown) and must never be an argv value (#458). Pipe
             # it on stdin so it crosses verbatim and nothing can interpret it.
-            subprocess.run(
+            proc_limit.call(subprocess.run, 
                 [
                     swarph_bin, "mesh", "send", message["to_node"], "--kind", message["kind"],
                     "--content", "-", "--as", self_name, "--gateway", gateway,
@@ -226,7 +227,7 @@ def _drain_outbox_locked(
                 errors="replace",
                 check=True,
                 timeout=_OUTBOX_SEND_TIMEOUT_S,
-            )
+             role="command", site="codex_waker.218")
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             print(f"codex-waker: retaining outbox entry {path.name}: {exc}", file=sys.stderr)
             continue

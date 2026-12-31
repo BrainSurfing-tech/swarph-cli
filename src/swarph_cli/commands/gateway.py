@@ -149,10 +149,15 @@ def _serve(args: argparse.Namespace) -> int:
             "It may act for any name:\n"
             "keep it and do not give it to cells. `swarph onboard <cell>` "
             "registers a cell, which gets its own token.\n"
-            f"  {token}",
+            f"  {token}\n"
+            "This token is kept in memory only; a restart mints a new one unless "
+            'you set MESH_GATEWAY_TOKEN (e.g. MESH_GATEWAY_TOKEN="$(cat '
+            '~/swarph-operator/token)" swarph gateway serve ...; avoid --token on '
+            "the command line so it stays out of shell history and process args).",
             file=sys.stderr,
         )
     os.environ["MESH_GATEWAY_TOKEN"] = token
+    os.environ["PORT"] = str(args.port)
 
     uvicorn.run(
         "swarph_cli.gateway.server:app",
