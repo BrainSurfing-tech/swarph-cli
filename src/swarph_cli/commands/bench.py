@@ -376,12 +376,22 @@ def _cmd_add(args) -> int:
 
 
 def _cmd_prices(args) -> int:
+    from swarph_cli.bench import refresh_prices
+    from swarph_cli.operator.api import asked_clause
+    prices_mod._reach_problem = None
     if args.refresh:
-        from swarph_cli.bench import refresh_prices
         rc = refresh_prices.main()
         if rc != 0:
             return rc
     rows = prices_mod.all_cached(force=args.refresh)
+    problem = prices_mod._reach_problem
+    if problem is not None and not rows:
+        reason = problem.reason if isinstance(problem.reason, str) else str(problem.reason or "")
+        print(
+            "swarph bench prices: " + asked_clause(refresh_prices.price_source_url(), reason),
+            file=sys.stderr,
+        )
+        return 1
     if args.grep:
         needle = args.grep.lower()
         rows = {m: v for m, v in rows.items() if needle in m.lower()}

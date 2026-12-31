@@ -37,6 +37,7 @@ from swarph_cli import identity
 from swarph_cli import tokens
 from swarph_cli.console_safe import print_safe
 from swarph_cli.gateway_default import env_gateway, require_gateway
+from swarph_cli.operator.api import asked_clause
 from swarph_cli.redact import encode_outbound_json
 
 
@@ -890,12 +891,20 @@ def run_onboard(argv: list[str]) -> int:
     rstatus, rpayload = _get_json(f"{args.gateway}/peers", token)
     bootstrap_window = _registry_is_bootstrap_window(rstatus, rpayload)
     defer_mint = (not cell_context) and (not bootstrap_window)
-    status, body = _post_json(
-        f"{args.gateway}/peers/register",
-        {"name": canonical, "url": peer_url, "capabilities": capabilities,
-         "defer_token_mint": defer_mint},
-        token,
-    )
+    try:
+        status, body = _post_json(
+            f"{args.gateway}/peers/register",
+            {"name": canonical, "url": peer_url, "capabilities": capabilities,
+             "defer_token_mint": defer_mint},
+            token,
+        )
+    except urllib.error.URLError as exc:
+        reason = exc.reason if isinstance(exc.reason, str) else str(exc.reason or "")
+        print_safe(
+            "swarph onboard: " + asked_clause(args.gateway, reason, token),
+            file=sys.stderr,
+        )
+        return 2
     if status != 200:
         # >>> #467b RUNG 3 — RE-RENDER THE BINDING 403 AT THE CALL SITE. <<<
         # The resolver's refusal (above) catches the common shape, but it CANNOT

@@ -30,6 +30,7 @@ import json
 import os
 import sys
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -114,6 +115,17 @@ def guard(fresh: dict, prior: dict) -> tuple[dict, list]:
 def main() -> int:
     try:
         fresh = fetch()
+    except urllib.error.HTTPError as e:
+        print(f"refresh_prices: FETCH FAILED ({e}) — cache unchanged", file=sys.stderr)
+        return 1
+    except urllib.error.URLError as e:
+        from swarph_cli.operator.api import asked_clause
+        reason = e.reason if isinstance(e.reason, str) else str(e.reason or "")
+        print(
+            "swarph bench prices: " + asked_clause(price_source_url(), reason),
+            file=sys.stderr,
+        )
+        return 1
     except Exception as e:
         print(f"refresh_prices: FETCH FAILED ({e}) — cache unchanged", file=sys.stderr)
         return 1

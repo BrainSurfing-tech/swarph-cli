@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import tempfile
+import urllib.error
 
 log = logging.getLogger("swarph.bench.prices")
 
@@ -48,6 +49,9 @@ def _default_cache_path() -> str:
 
 _CACHE_PATH = _default_cache_path()
 _MAP: dict | None = None
+# Set when a fetch had to be made and the source could not be reached or a
+# redirect was refused. An HTTP answer is not this: the source spoke.
+_reach_problem: urllib.error.URLError | None = None
 # lookup() warns once per model per process when a loaded table has no row.
 _FALLBACK_WARNED: set[str] = set()
 
@@ -137,9 +141,16 @@ def _fetch_into_cache() -> dict:
     This is the empty-cache path. A stale cache goes through
     ``refresh_prices.guard`` in ``load()`` before it is written.
     """
+    global _reach_problem
     try:
         from .refresh_prices import fetch
         fresh = fetch(timeout=LOAD_FETCH_TIMEOUT_S)
+    except urllib.error.HTTPError as e:
+        log.warning("llm price fetch failed (%s)", e)
+        return {}
+    except urllib.error.URLError as e:
+        _reach_problem = e
+        return {}
     except Exception as e:
         log.warning("llm price fetch failed (%s)", e)
         return {}
@@ -184,7 +195,7 @@ def load(force: bool = False) -> dict:
         table = _refresh_stale(prior, generated)
     else:
         table = _fetch_into_cache()
-    if not table:
+    if not table and _reach_problem is None:
         log.warning(
             "llm price table unavailable — pricing from the built-in "
             "fallbacks (pro/lite/flash). No cache at %s and the price "

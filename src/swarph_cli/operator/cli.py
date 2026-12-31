@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from .api import request_json
+from .api import asked_clause, request_json
 from .config import (
     CONFIG_PATH,
     OperatorConfig,
@@ -128,7 +128,16 @@ def _api(
     path: str,
     body: dict | None = None,
 ):
-    return request_json(method, f"{gateway}{path}", token, body)
+    result = request_json(method, f"{gateway}{path}", token, body)
+    if isinstance(result, dict) and result.get("_http_status") == 0:
+        detail = result.get("detail")
+        print(
+            "swarph-me: " + asked_clause(
+                gateway, detail if isinstance(detail, str) else "", token),
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    return result
 
 
 def cmd_config(args: argparse.Namespace) -> int:
