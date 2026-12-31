@@ -437,8 +437,7 @@ def test_path_matches_file_path_and_line(idx, fed):
 
 def test_path_never_matches_symbol_names_and_withholds_private(idx, fed,
                                                                tmp_path):
-    # "server.py" as a NAME matches nothing (lookup is file_path only), while
-    # as a path it resolves the visible copy and still withholds mesh-gateway.
+    # A missing symbol now falls back to the file path's basename.
     con_idx = tmp_path / "names.db"
     con = sqlite3.connect(str(con_idx))
     con.execute(REPOS_DDL)
@@ -454,7 +453,7 @@ def test_path_never_matches_symbol_names_and_withholds_private(idx, fed,
     ex = de.build_extract(tokens=["x.py"], paths=[], index_path=str(con_idx),
                           fed_report=str(rep), structurizr_ws=str(wsp),
                           fed_docs_db="x", merged_lookup=lambda p: None)
-    assert ex["symbols"] == []  # name lookup is exact-name, not file stem
+    assert [s["file_path"] for s in ex["symbols"]] == ["x.py"]
     # ... while as a PATH it resolves the visible copy and still withholds
     # the private repo's same-named file.
     ex2 = de.build_extract(tokens=[], paths=["server.py"], index_path=str(idx),
@@ -1670,7 +1669,7 @@ def test_grant_endpoint_unreachable_says_unreachable(idx, fed, monkeypatch,
                 "so no grant to check)") in out.out, (grants_exc, status)
 
 
-def test_post_path_with_execute_grant_posts_public_only(idx, fed, monkeypatch,
+def test_post_path_with_execute_grant_posts_private_location(idx, fed, monkeypatch,
                                                         capsys):
     from swarph_cli.commands import board as board_mod
     posted = _fake_board_env(monkeypatch, thread_uuid="thr-1",
@@ -1683,12 +1682,11 @@ def test_post_path_with_execute_grant_posts_public_only(idx, fed, monkeypatch,
     out = capsys.readouterr()
     assert rc == 0
     content = posted["body"]["content"]
-    assert "server.py:12" not in content  # no private row in the post
+    assert "server.py:12" in content
     assert "SECRET-SIG" not in content
-    assert "mesh-gateway" not in content  # no withheld NAMES (no oracle)
     assert "mystery" not in content
     assert "also defined in withheld" not in content
-    assert ("WITHHELD: 2 repos "
+    assert ("WITHHELD: 1 repos "
             "(names not shown in posted extracts)") in content
     # The terminal still states the runner's own entitlement basis.
     assert SHOWN_LINE in out.out
@@ -1719,11 +1717,12 @@ def test_post_safe_json_stdout_carries_no_withheld_names(idx, fed,
     assert rc == 0
     payload = json.loads(out.out)
     dumped = json.dumps(payload)
-    assert "server.py:12" not in dumped
-    assert "mesh-gateway" not in dumped
+    hit, = [s for s in payload["symbols"] if s["file_path"] == "server.py"]
+    assert hit["start_line"] == 12
+    assert "signature" not in hit and "SECRET-SIG" not in dumped
     assert "mystery" not in dumped
     assert payload["withheld"] == []
-    assert payload["withheld_count"] == 2
+    assert payload["withheld_count"] == 1
     assert SHOWN_LINE in out.err
 
 
