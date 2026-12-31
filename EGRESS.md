@@ -24,6 +24,7 @@ the probe's own code. Measured on the lab host at this change: 152s.
 | src/swarph_cli/commands/_gateway_client.py | urllib.request.urlopen | mesh gateway HTTP API (configured base URL; loopback default) | board/mesh API requests as JSON with the caller's bearer token | default (all board/mesh commands) |
 | src/swarph_cli/commands/board.py | urllib.request.urlopen | mesh gateway HTTP API (via _gateway_client) | board card/obligation requests as JSON with bearer token | default |
 | src/swarph_cli/commands/mesh.py | urllib.request.urlopen | mesh gateway HTTP API (via _gateway_client) | mesh DM/peer requests as JSON with bearer token | default |
+| src/swarph_cli/commands/join.py | http.client | configured mesh gateway base URL (HTTPS, tailnet *.ts.net, verified loopback, or explicit --allow-unsafe-http) | device-join requests (/join/requests, /join/token, /whoami, /messages, preview/decision) as JSON; no redirects or env proxy | opt-in (command run) |
 | src/swarph_cli/commands/roster.py | urllib.request.urlopen | mesh gateway HTTP API | roster/peer queries with bearer token | default |
 | src/swarph_cli/commands/ratify.py | urllib.request.urlopen | mesh gateway HTTP API | ratification votes as JSON with bearer token | opt-in (command run) |
 | src/swarph_cli/commands/onboard.py | urllib.request.urlopen | mesh gateway HTTP API and peer /peers endpoints | onboarding proposals and peer probes with bearer token | opt-in (command run) |
