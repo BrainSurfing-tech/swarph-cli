@@ -75,7 +75,7 @@ def _pairs() -> list[tuple[int, int]]:
         return pairs
     if os.name == "nt":
         return []
-    listed = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True,
+    listed = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, check=True,
                             encoding="utf-8", errors="replace", timeout=GROUP_GRACE_S).stdout
     return [(int(pid), int(parent)) for pid, parent in map(str.split, listed.splitlines())]
 
@@ -88,7 +88,8 @@ def _descendants(pid: int) -> list[int]:
     children: dict[int, list[int]] = {}
     try:
         for child, parent in _pairs():
-            children.setdefault(parent, []).append(child)
+            if child > 1 and child != os.getpid():  # 0 and below are whole groups to os.kill
+                children.setdefault(parent, []).append(child)
     except (OSError, ValueError, subprocess.SubprocessError):
         return []
     found: list[int] = []

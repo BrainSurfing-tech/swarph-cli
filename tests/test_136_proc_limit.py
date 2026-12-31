@@ -367,16 +367,25 @@ def _git(repo: Path, *args: str, check: bool = True):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="no ps there")
-@pytest.mark.parametrize("fault", [OSError("no ps"), subprocess.TimeoutExpired(["ps"], 5), "x y z\n"])
-def test_descendants_without_proc_never_raise(monkeypatch, fault):
-    def listed(*a, **k):
-        if isinstance(fault, Exception):
-            raise fault
-        return subprocess.CompletedProcess(a, 0, fault, "")
+@pytest.mark.parametrize("listed, code, expected", [
+    ("4242 4200\n4243 4242\n77 1\n", 0, [4242, 4243]),
+    ("4242 4200\n42", 0, []), ("4242 4200\n", 1, []), ("usage: ps\n", 0, []), ("", 0, []), ("1 2 3\n", 0, []),
+    ("-1 4200\n0 4200\n1 4200\n-4242 4200\nME 4200\n", 0, []),
+    (OSError("no ps"), 0, []), (subprocess.TimeoutExpired(["ps"], 5), 0, []),
+])
+def test_only_real_descendants_come_from_ps(monkeypatch, listed, code, expected):
+    """A pid of 0 or below is a whole group to os.kill, and half a list may name a wrong parent."""
+    def ps(argv, *, check=False, **k):
+        if isinstance(listed, Exception):
+            raise listed
+        done = subprocess.CompletedProcess(argv, code, listed.replace("ME", str(os.getpid())), "")
+        if check:
+            done.check_returncode()
+        return done
 
     monkeypatch.setattr(proc_limit, "_proc_tree", lambda: False)
-    monkeypatch.setattr(proc_limit.subprocess, "run", listed)
-    assert proc_limit._descendants(1) == []
+    monkeypatch.setattr(proc_limit.subprocess, "run", ps)
+    assert proc_limit._descendants(4200) == expected
 
 
 @pytest.mark.parametrize("without_proc", [False, True])
