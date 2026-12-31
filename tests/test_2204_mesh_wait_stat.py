@@ -176,7 +176,7 @@ def test_same_size_replacement_with_new_dm_is_delivered(tmp_path, monkeypatch, c
     elif diff < 0:
         old_text = _row(100, "other-cell", body="a" * 64 + "p" * (-diff)) + "\n"
     assert len(new_text.encode()) == len(old_text.encode())
-    inbox.write_text(old_text, encoding="utf-8")
+    inbox.write_bytes(old_text.encode())
 
     real = mesh_mod._wait_pending
     calls = []
@@ -191,7 +191,7 @@ def test_same_size_replacement_with_new_dm_is_delivered(tmp_path, monkeypatch, c
     time.sleep(0.5)
     assert len(calls) == 1, f"expected 1 read before replace, got {len(calls)}"
     assert len(new_text.encode()) == inbox.stat().st_size
-    inbox.write_text(new_text, encoding="utf-8")
+    inbox.write_bytes(new_text.encode())
     t.join(timeout=5)
     assert not t.is_alive()
     assert out.get("rc") == 0

@@ -44,7 +44,7 @@ The board page renders from the JSON in `<script type="application/json" id="boa
 | Field | Meaning |
 |---|---|
 | `title` | For example "Your call", "Other people", "Claude builds", "Later". |
-| `items` | `{ "text", "starter"? }`. `text` may hold `<b>` and `<code>` and is trusted HTML, so write it yourself. |
+| `items` | `{ "text", "starter"? }`. `text` may hold `<b>` and `<code>`; everything else is shown as plain text. |
 
 `starter` is `{ "title": "PRJ5 Short name", "prompt": "<context>…</context>\n\n<instructions>…</instructions>\n\n<output>…</output>" }`. The page shows the title above an editable prompt. Copy puts the title, a blank line, then the prompt.
 
