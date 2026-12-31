@@ -1337,3 +1337,215 @@ def test_index_check_runs_by_path_without_the_package(tmp_path):
     assert proc.returncode in (0, 1)
     assert "ModuleNotFoundError" not in (proc.stderr or "")
     assert "swarph_cli" not in (proc.stderr or "")
+
+
+def test_a_tick_gives_up_when_the_session_is_unknown(tmp_path, monkeypatch, capsys):
+    """watchdog.py:1648. None is not a missing session, so this tick does not spawn."""
+    import argparse
+
+    import swarph_cli.commands.watchdog as watchdog
+
+    cursor = tmp_path / "cursor.json"
+    cursor.write_text("{}", encoding="utf-8")
+    old = time.time() - 3600
+    os.utime(cursor, (old, old))
+    spawned = []
+    monkeypatch.setattr(watchdog, "_process_alive", lambda *a, **k: True)
+    monkeypatch.setattr(watchdog, "_gateway_unread_count", lambda *a, **k: 2)
+    monkeypatch.setattr(watchdog, "_tmux_session_exists", lambda name: None)
+    monkeypatch.setattr(
+        watchdog, "_spawn_via_swarph",
+        lambda role, sess: spawned.append((role, sess)) or True,
+    )
+    args = argparse.Namespace(
+        cell="t136",
+        cursor=str(cursor),
+        tmux_session="sess",
+        log=str(tmp_path / "watchdog.log"),
+        threshold=60,
+        pane_activity_threshold=30,
+        peer=None,
+        gateway="http://127.0.0.1:9",
+        verbose=False,
+        activity_marker=str(tmp_path / "absent-marker"),
+        peer_health_poll=False,
+        liveness_cmd=None,
+        process_name="claude",
+        no_respawn=False,
+    )
+    assert watchdog._run_local_check(args) == 7
+    assert spawned == []
+    assert "this tick given up" in capsys.readouterr().err
+
+
+def test_tmux_kill_limit_is_not_a_finished_kill(monkeypatch):
+    import swarph_cli.commands.watchdog as watchdog
+
+    def boom(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, 5)
+
+    monkeypatch.setattr(watchdog.subprocess, "run", boom)
+    assert watchdog._tmux_kill_session("sess") is None
+
+
+def test_tmux_new_at_its_limit_is_a_failed_spawn(monkeypatch):
+    """The real spawn, with no session, and tmux new at its limit."""
+    import swarph_cli.commands.watchdog as watchdog
+
+    seen = []
+
+    def run(argv, **kwargs):
+        seen.append(argv)
+        if isinstance(argv, (list, tuple)) and list(argv[:2]) == ["tmux", "has-session"]:
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        if isinstance(argv, str) and argv.startswith("tmux new"):
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 15))
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(watchdog.subprocess, "run", run)
+    assert watchdog._spawn_via_swarph("role", "sess") is False
+    assert any(isinstance(argv, str) and argv.startswith("tmux new") for argv in seen)
+    assert not any(
+        isinstance(argv, (list, tuple)) and len(argv) > 1 and argv[1] == "kill-session"
+        for argv in seen
+    )
+
+
+def test_an_unreadable_timeline_resets_and_returns(tmp_path, monkeypatch):
+    import swarph_cli.commands.highlight as highlight
+
+    if shutil.which("git") is None:
+        pytest.skip("git is not on PATH")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "config", "commit.gpgsign", "false")
+    tl = repo / "TIMELINE.md"
+    tl.write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "TIMELINE.md")
+    _git(repo, "commit", "-m", "base")
+    line = "2026-12-31T00:00Z · t · extra\n"
+    with tl.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+    tl.chmod(0)
+    try:
+        try:
+            tl.read_text(encoding="utf-8")
+        except OSError:
+            pass
+        else:
+            tl.chmod(0o644)
+            tl.unlink()
+            tl.mkdir()
+        real = highlight._git
+        resets = []
+
+        def wrapped(repo_arg, *args, check=False):
+            if args and args[0] == "reset":
+                resets.append(args)
+                raise subprocess.TimeoutExpired(["git", *args], 60)
+            return real(repo_arg, *args, check=check)
+
+        monkeypatch.setattr(highlight, "_git", wrapped)
+        highlight._revert_append(repo, line)
+        assert resets == [("reset", "-q", "--", "TIMELINE.md")]
+    finally:
+        if tl.is_file():
+            tl.chmod(0o644)
+
+
+def test_a_limit_on_show_still_strips_the_line(tmp_path, monkeypatch):
+    import swarph_cli.commands.highlight as highlight
+
+    if shutil.which("git") is None:
+        pytest.skip("git is not on PATH")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "config", "commit.gpgsign", "false")
+    tl = repo / "TIMELINE.md"
+    tl.write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "TIMELINE.md")
+    _git(repo, "commit", "-m", "base")
+    line = "2026-12-31T00:00Z · t · extra\n"
+    with tl.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+    real = highlight._git
+    shows = []
+
+    def wrapped(repo_arg, *args, check=False):
+        if args and args[0] == "show":
+            shows.append(args)
+            raise subprocess.TimeoutExpired(["git", *args], 60)
+        return real(repo_arg, *args, check=check)
+
+    monkeypatch.setattr(highlight, "_git", wrapped)
+    highlight._revert_append(repo, line)
+    assert shows
+    assert line not in tl.read_text(encoding="utf-8")
+
+
+def test_a_hanging_commit_undoes_then_raises(tmp_path, monkeypatch):
+    import swarph_cli.commands.highlight as highlight
+
+    undone = []
+
+    def fake_git(repo_arg, *args, check=False):
+        if args[:1] == ("commit",):
+            raise subprocess.TimeoutExpired(["git", "commit"], 60)
+        stdout = ""
+        if args[:1] == ("rev-parse",) and "--is-inside-work-tree" in args:
+            stdout = "true\n"
+        elif "--abbrev-ref" in args:
+            stdout = "main\n"
+        return subprocess.CompletedProcess(["git", *args], 0, stdout, "")
+
+    monkeypatch.setattr(highlight, "_git", fake_git)
+    monkeypatch.setattr(highlight, "_revert_append", lambda repo, line: undone.append(line))
+    with pytest.raises(subprocess.TimeoutExpired) as caught:
+        highlight.run_highlight(
+            ["--local", "--no-push", "--cell", "t",
+             "--timeline-dir", str(tmp_path / "timeline"), "a note"])
+    assert undone
+    assert "commit" in caught.value.cmd
+    assert "add" not in caught.value.cmd
+
+
+def test_a_push_at_its_limit_says_the_push_is_still_open(tmp_path, monkeypatch, capsys):
+    import swarph_cli.commands.memory_sync as memory_sync
+
+    cell = type("Cell", (), {})()
+    cell.provider = "claude"
+    cell.role = "t"
+    cell.cwd = tmp_path
+    cell.assisted_memory = {"enabled": True, "repo": "https://example.invalid/m.git"}
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".gitignore").write_text("secrets/\n", encoding="utf-8")
+    monkeypatch.setattr(memory_sync, "load_cell", lambda path: cell)
+    monkeypatch.setattr(
+        memory_sync, "get_checkpoints_config",
+        lambda _cell: type("Cfg", (), {"enabled": False})(),
+    )
+    monkeypatch.setattr(memory_sync, "_clone_if_missing", lambda url, dest: True)
+    monkeypatch.setattr(memory_sync, "_get_files_to_sync", lambda _cell: [])
+    monkeypatch.setattr(memory_sync, "get_memory_repo_path", lambda _cell: repo)
+    monkeypatch.setattr(memory_sync, "MEMBRANES", {})
+
+    def limited(runner, argv, **kwargs):
+        if "push" in argv:
+            raise subprocess.TimeoutExpired(argv, 180)
+        if "rev-list" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout="1\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(memory_sync.proc_limit, "call", limited)
+    with pytest.raises(subprocess.TimeoutExpired):
+        memory_sync.run_memory_sync([str(tmp_path / "cell.yaml")])
+    err = capsys.readouterr().err
+    assert "swarph memory-sync: push is still open" in err
+    assert "push is still open:" not in err
