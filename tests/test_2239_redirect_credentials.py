@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import pytest
 
 import swarph_cli  # noqa: F401 — installs SameOriginRedirect
-from swarph_cli import duplicate_session, stall_alert
+from swarph_cli import duplicate_session, http_redirect, stall_alert
 from swarph_cli.bench import backends as bench_backends
 from swarph_cli.commands import mesh, onboard, ratify
 from swarph_cli.operator import api as operator_api
@@ -737,3 +737,54 @@ def test_rework2_proxy_set_after_import_used_and_guard_active():
         assert "other.invalid" not in proc2.stdout
     finally:
         chain_proxy.close()
+
+
+# ── Card #2256: the system cuts a port to 16 bits ───────────────────────────
+
+
+@pytest.mark.parametrize("beyond", [65536, 2 * 65536])
+@pytest.mark.parametrize("way", ["address", "colon as %3A", "ftp", "proxy", "proxy to https", "address behind a good proxy", "%3A behind a good proxy",
+                                 "ftp behind a good proxy", "https behind a good proxy",
+                                 "slash in the name", "slash in the name behind a good proxy"])
+def test_a_port_above_65535_never_reaches_another_program(server_pair, monkeypatch, beyond, way):
+    """urllib hands the number on as text; 65536 more is the same port to the system."""
+    s1, _, _ = server_pair
+    wrong = f"http://127.0.0.1:{urllib.parse.urlsplit(s1.origin).port + beyond}"
+    url = {"address": wrong, "colon as %3A": wrong.replace("1:", "1%3A"), "ftp": wrong.replace("http", "ftp"),
+           "proxy": "http://gw.invalid", "proxy to https": "https://gw.invalid",
+           "address behind a good proxy": f"http://gw.invalid:{9 + beyond}",
+           "%3A behind a good proxy": f"http://gw.invalid%3A{9 + beyond}",
+           "ftp behind a good proxy": f"ftp://gw.invalid%3A{9 + beyond}",
+           "https behind a good proxy": f"https://gw.invalid%3A{9 + beyond}",
+           "slash in the name": wrong.replace("http://", "ftp://u%2F@"),
+           "slash in the name behind a good proxy": f"http://u%2F@gw.invalid:{9 + beyond}"}[way] + "/x"
+    for name in ("http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ftp_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    if "proxy" in way:
+        for name in ("http_proxy", "https_proxy", "ftp_proxy"):
+            monkeypatch.setenv(name, s1.origin if "good" in way else wrong)
+    monkeypatch.setattr(urllib.request, "_opener", None)
+    http_redirect.install()
+    openers = {
+        "global": lambda req: urllib.request.urlopen(req, timeout=5),
+        "stall_alert": lambda req: stall_alert._open_url(req, 5),
+        "duplicate_session": lambda req: duplicate_session._open_url(req, 5),
+        # built at import, so it does not see this test's proxy: the same handlers once more
+        "bench provider": lambda req: urllib.request.build_opener(
+            *(type(h)() for h in bench_backends._AUTH_HTTP_OPENER.handlers
+              if type(h).__module__.startswith("swarph_cli"))).open(req, timeout=5),
+    }
+    for name, call in openers.items():
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {INVENTED_KEY}"})
+        with pytest.raises(urllib.error.URLError) as said:
+            call(req)
+        assert "between 0 and 65535" in str(said.value), name
+        assert INVENTED_KEY not in str(said.value) and s1.seen == [], name
+
+
+def test_the_port_is_read_as_the_connection_reads_it():
+    good = ("h", "h:", "h:0", "h:80", "h:00080", "h:65535", "[::1]", "[::1]:80", "u:p@h", "u:p@h:80", "a@b@[::1]:80")
+    bad = ("h:65536", "h:99999", "h:-1", "h:+80", "h: 80", "h:8_0", "h:80\t", "h:\u0668\u0660", "h:no", "h:" + "9" * 5000,
+           "[::1]:99999", "u:p@h:99999", "u/@h:99999", "u?@h:99999", "u#@h:99999")
+    assert [p for p in good if not http_redirect._port_is_real(p)] == []
+    assert [p[:20] for p in bad if http_redirect._port_is_real(p)] == []
