@@ -23,6 +23,9 @@ from .config import (
 )
 from .fmt import format_response
 
+# Same object the session-header list reads. Verbs call it on the module.
+request_json = operator_api.request_json
+
 
 HELP = """swarph-me — operator mesh handle (human identity; refuses cell-env inheritance)
 
