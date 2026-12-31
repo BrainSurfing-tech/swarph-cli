@@ -360,6 +360,29 @@ def test_the_rest_of_a_post_does_not_vary_with_a_hidden_name(graph, monkeypatch)
     assert any("garden: fresh (" in line for line in seen[0][1])
 
 
+def test_the_gateway_note_does_not_vary_with_a_hidden_name(graph):
+    with closing(sqlite3.connect(graph.db)) as con, con:
+        con.execute("INSERT INTO repos VALUES('swarph-cli','fixture/s','','public','stamp','full')")
+    add_symbol(graph, "swarph-cli", "serve", "src/swarph_cli/gateway/server.py")
+    seen = []
+    for name in ("mesh-gateway", "rye-kit"):
+        with closing(sqlite3.connect(graph.db)) as con, con:
+            con.execute("UPDATE repos SET name=? WHERE name IN ('loaf-kit','mesh-gateway')", (name,))
+        seen.append(without_clock(graph.run("serve")))
+        assert ("deployed gateway is a withheld repo" in graph.run("serve", screen=True)) == (name == "mesh-gateway")
+    assert seen[0] == seen[1] and any("a deployed gateway may differ" in line for line in seen[0])
+
+
+def test_a_post_is_rendered_without_the_hidden_names(graph, monkeypatch):
+    """Structural: the renderer cannot compare with what it does not get."""
+    rendered = []
+    real = de._posted_extract
+    monkeypatch.setattr(de, "_posted_extract", lambda ex: rendered.append(real(ex)) or rendered[-1])
+    graph.run("gather")
+    assert rendered and all("loaf-kit" not in json.dumps(ex, default=str) for ex in rendered)
+    assert len(rendered[0]["withheld"]) == 1
+
+
 def test_path_and_route_details(graph):
     result = graph.run("GET /fruit", path="tree.py:19", machine=True)
     assert result["paths"] == ["tree.py:19"]

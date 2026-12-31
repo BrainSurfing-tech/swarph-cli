@@ -917,7 +917,9 @@ def _posted_extract(ex):
     # repo of that name exists would name it. What could name one is left out
     # for everybody: paths of the box, the labels of deploy groups and what a
     # checkout says about its origin.
-    out = dict(ex, withheld_count=len(hidden), withheld_hits={}, missing_repos=[])
+    # The names stay here; whatever renders a post gets their number.
+    out = dict(ex, withheld=["hidden"] * len(hidden), withheld_count=len(hidden),
+               withheld_hits={}, missing_repos=[])
     out["visible"] = [r for r in ex.get("visible", []) if r in public]
     out["registry"] = {r: {k: v for k, v in meta.items() if k != "path"}
                        for r, meta in registry.items() if r in public}
@@ -1235,13 +1237,16 @@ def render(ex: dict, max_lines: int = DEFAULT_MAX_LINES,
             head.append(f"- {s['name']} [{s['kind']}] {s['repo']} {loc} — {callers}")
             if s.get("signature"):
                 head.append(f"  sig: {s['signature'][:120]}")
-            # Gateway-copy note (#1404/#1410): only for this path shape and
-            # only while mesh-gateway is withheld (else the warning is false).
+            # Gateway-copy note (#1404/#1410): only for this path shape. On
+            # screen only while mesh-gateway is withheld (else the warning is
+            # false); in a post always, and it says no more than is always true.
             if (s.get("repo") == "swarph-cli"
-                    and "swarph_cli/gateway/" in (s.get("file_path") or "")
-                    and "mesh-gateway" in (ex.get("withheld") or [])):
-                head.append("  swarph-cli gateway copy; "
-                             "the deployed gateway is a withheld repo")
+                    and "swarph_cli/gateway/" in (s.get("file_path") or "")):
+                if post_safe:
+                    head.append("  swarph-cli gateway copy; a deployed gateway may differ")
+                elif "mesh-gateway" in (ex.get("withheld") or []):
+                    head.append("  swarph-cli gateway copy; "
+                                "the deployed gateway is a withheld repo")
         if not ex.get("symbols"):
             head.append("no symbol resolved" + (" (floor: 0 index matches)" if citations else ""))
         if len(symbols) > len(shown_symbols):
