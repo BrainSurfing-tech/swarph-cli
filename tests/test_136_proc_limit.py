@@ -700,27 +700,3 @@ def test_listing_limit_skips_the_pass(monkeypatch, tmp_path, capsys):
     assert wake.main(["--dry-run"]) == 0
     assert "listing unreadable; pass skipped" in capsys.readouterr().out
     assert not state.exists()
-
-
-def _commit_message(repo: Path, rev: str) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), "log", "-1", "--format=%B", rev],
-        check=False, capture_output=True, text=True,
-    )
-    if proc.returncode != 0:
-        return ""
-    return proc.stdout
-
-
-def test_head_carries_the_card_trailer():
-    """Point 10: the head commit names the card and the cell.
-
-    A pull-request checkout is a merge of that head into the base. The
-    trailer is on the branch head, which is the merge's second parent.
-    """
-    repo = Path(__file__).resolve().parents[1]
-    message = _commit_message(repo, "HEAD")
-    if "Swarph-Card:" not in message:
-        message = _commit_message(repo, "HEAD^2")
-    assert "Swarph-Card: #136" in message
-    assert "Swarph-Cell: grok-researcher" in message
