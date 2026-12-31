@@ -1286,7 +1286,8 @@ def _classify_drain_failure(self_name: str, pidfile_status: str,
     # Secondary discriminator, kept for the case where the pidfile is stale or
     # foreign so no declaration is readable: a heartbeat carrying a DIFFERENT
     # pid than the live writer, which has had time to write one and has not.
-    hb_pid = hb.get("pid")
+    # No heartbeat at all is not a missing key. The command names that below.
+    hb_pid = None if hb is None else hb.get("pid")
     if (pidfile_status == "live_ours" and live_pid and hb_pid != live_pid
             and (writer_uptime_s or 0) > 2 * interval_s):
         return "writer_lacks_heartbeat"
@@ -1343,7 +1344,10 @@ def _classify_drain_failure(self_name: str, pidfile_status: str,
     # exactly workstation-lc's own death: a clean exit with nothing configured
     # to restart it. NOTE this is the NORMAL case on a box where most monitors
     # are started by hand (ensure_monitor.sh), not an anomaly: 7 of 10 on
-    # lab-ovh have no unit at all.
+    # lab-ovh have no unit at all. A cell with no heartbeat file and no unit
+    # has no monitor; a stale heartbeat still means the supervisor is absent.
+    if hb is None:
+        return "no_monitor"
     return "supervisor_absent"
 
 
