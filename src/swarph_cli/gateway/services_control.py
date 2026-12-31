@@ -5,6 +5,8 @@ from __future__ import annotations
 import concurrent.futures, json, logging, os, subprocess, sys, tempfile, time, urllib.request
 from typing import Optional
 
+from . import private_files
+
 _log = logging.getLogger("mesh-gateway")
 
 class FleetError(Exception):
@@ -134,7 +136,7 @@ def _audit(actor, lane, action, model, result):
     # An audit-write hiccup must never turn an already-succeeded privileged action
     # into a 500. Log the failure; keep the action result truthful.
     try:
-        os.makedirs(os.path.dirname(AUDIT_PATH), exist_ok=True)
+        private_files.make_folder(os.path.dirname(AUDIT_PATH))
         with open(AUDIT_PATH, "a") as f:
             f.write(json.dumps({"ts": time.time(), "actor": actor, "lane": lane,
                                 "action": action, "model": model, "result": result}) + "\n")

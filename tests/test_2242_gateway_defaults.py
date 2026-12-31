@@ -8,7 +8,9 @@ import os
 import secrets
 import sqlite3
 import stat
+import subprocess
 import sys
+import time
 from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -314,6 +316,78 @@ def test_private_restart(start, tmp_path):
         assert modes(path) == [0o600] * 3
         assert stat.S_IMODE(parent.stat().st_mode) == 0o750
         assert db.execute("SELECT COUNT(*) FROM old_data").fetchone()[0] == 0
+
+
+def rights(folder):
+    return {str(p.relative_to(folder)): oct(stat.S_IMODE(p.stat().st_mode))
+            for p in [folder, *sorted(folder.rglob("*"))]}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix file modes")
+@pytest.mark.parametrize("old", [False, True])
+def test_the_real_program_leaves_nothing_open(tmp_path, old):
+    """`swarph gateway serve`: its imports make ~/.swarph before the server looks."""
+    home = tmp_path / "home"
+    own = home / ".swarph"
+    if old:  # as 0.89.26 left it
+        (own / "gateway").mkdir(parents=True)
+        for name in ("mesh.db", "gateway/lanes.db"):
+            sqlite3.connect(own / name).close()
+            (own / name).touch()
+            (own / name).chmod(0o644)
+        own.chmod(0o755)
+    home.mkdir(exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("MESH_", "SWARPH_", "LANE", "META_EDGE_"))}
+    env.update(HOME=str(home), MESH_GATEWAY_TOKEN=secrets.token_urlsafe(24))
+    log = tmp_path / "log"
+    with log.open("wb") as out:
+        server = subprocess.Popen(
+            [sys.executable, "-c", "import os,sys; os.umask(0o002); from swarph_cli.main import main; "
+             "sys.exit(main(['gateway', 'serve', '--port', '0']))"],
+            env=env, cwd=tmp_path, stdout=out, stderr=subprocess.STDOUT)
+    try:
+        end = time.monotonic() + 40
+        while b"Uvicorn running" not in log.read_bytes() and server.poll() is None and time.monotonic() < end:
+            time.sleep(.05)
+        assert b"Uvicorn running" in log.read_bytes(), log.read_bytes()[-600:]
+        found = rights(own)
+    finally:
+        server.terminate()
+        server.wait(20)
+    assert {"mesh.db", "gateway/lanes.db"} <= set(found)
+    if old:  # folders that were there keep their rights, the files do not
+        assert found["."] == "0o755"
+        found = {name: mode for name, mode in found.items() if name not in (".", "gateway")}
+    assert all(mode in ("0o600", "0o700") for mode in found.values()), found
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix file modes")
+def test_folders_of_the_lanes_are_private(env, tmp_path, monkeypatch):
+    lanes = env.s._lc
+    mask = os.umask(0o002)
+    try:
+        monkeypatch.setattr(lanes, "LANE_CONTEXT_ROOT", str(tmp_path / "ctx" / "root"))
+        monkeypatch.setattr(lanes, "AUDIT_PATH", str(tmp_path / "logs" / "lane.jsonl"))
+        lanes.create_lane("one", sorted(lanes.PROVIDERS)[0], "m", 1)
+        lanes._audit("me", "one", "scale", "u", "ok")
+    finally:
+        os.umask(mask)
+    for folder in ("ctx", "ctx/root", "ctx/root/one", "logs"):
+        assert stat.S_IMODE((tmp_path / folder).stat().st_mode) == 0o700, folder
+
+
+@pytest.mark.skipif(os.name != "posix", reason="links and owners")
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "folder"])
+def test_an_unusable_database_is_named_in_one_line(tmp_path, kind):
+    from swarph_cli.gateway import private_files
+
+    real, path = tmp_path / "real.db", tmp_path / "state.db"
+    real.touch()
+    {"symlink": lambda: path.symlink_to(real), "hardlink": lambda: os.link(real, path),
+     "folder": path.mkdir}[kind]()
+    with pytest.raises(SystemExit) as stop:
+        private_files.prepare_database(path)
+    assert str(path) in str(stop.value) and "regular file with one name" in str(stop.value)
 
 
 def revoke(env):

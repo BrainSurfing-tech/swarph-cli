@@ -38,7 +38,6 @@ import os
 import re
 import secrets
 import sqlite3
-import stat
 import sys
 import time
 import unicodedata
@@ -61,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.routing import Match
 
-from . import commander_queue, device_join
+from . import commander_queue, device_join, private_files
 from .feature_registry import aggregate_features, apply_allowlist, apply_caps
 
 # =====================================================================
@@ -247,40 +246,6 @@ app.add_middleware(_CockpitAllowlist)
 
 def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def _prepare_database(path: Path) -> None:
-    """Set private modes once, before the first SQLite connection.
-
-    SQLite copies the database permissions to new WAL and SHM files on Unix.
-    Upgrade surviving sidecars too. Opening/closing extra file descriptors
-    while SQLite holds POSIX locks could release them, so do this at startup.
-    """
-    for parent in reversed(path.parents):
-        if not parent.exists():
-            parent.mkdir(mode=0o700, exist_ok=True)
-    if os.name != "posix":
-        if not path.exists():
-            path.touch(exist_ok=True)
-        return
-    for suffix in ("", "-wal", "-shm"):
-        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
-        if not suffix:
-            flags |= os.O_CREAT
-        try:
-            fd = os.open(str(path) + suffix, flags, 0o600)
-        except FileNotFoundError:
-            if suffix:
-                continue
-            raise
-        try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ValueError("gateway database files must be regular files with one link")
-            if stat.S_IMODE(info.st_mode) != 0o600:
-                os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
 
 
 @contextmanager
@@ -3405,7 +3370,7 @@ async def service_action_endpoint(lane: str, req: ServiceActionReq,
 # allowlists in lanes_control are the fail-closed security boundary (unknown
 # provider/name/n → 4xx BEFORE any DB write or fleetctl call). LaneError → HTTP.
 # Do this before the lanes module can create the common parent.
-_prepare_database(Path(DB_PATH))
+private_files.prepare_database(DB_PATH)
 from . import lanes_control as _lc  # noqa: E402
 
 

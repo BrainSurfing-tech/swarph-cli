@@ -67,11 +67,12 @@ Replace affected credentials before relying on them. Only an explicit
 `MESH_REVOCATION_ENFORCE=0` keeps the old warning-only behavior. That setting
 allows revoked keys to authenticate. Remove it and restart to enforce revocation.
 
-On Unix, the server creates private database directories (0700) and tightens
-the database, WAL and SHM files (0600) before opening SQLite. Use a regular
-database file owned by the service account in a directory you control. Check
-the permissions on existing directories yourself. Stop other users of the
-database before upgrading.
+On Unix, the server makes its folders private (0700) and tightens its two
+databases, mesh.db and the lanes' own, with their WAL and SHM files (0600)
+before opening SQLite. A database has to be a regular file with one name that
+the service account owns; a link is refused with a message. Folders that exist
+already keep their rights, `~/.swarph` of an older installation too: check
+them yourself. Stop other users of the database before upgrading.
 
 Public `/health` returns only status and version. Set `MESH_GATEWAY_DOCS=1`
 to publish the API schema and documentation. To let a browser read responses
