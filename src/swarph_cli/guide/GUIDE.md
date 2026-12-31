@@ -444,6 +444,35 @@ For "what does the mesh know about X", use `swarph brain-ask` instead.
 
 ---
 
+## Environment membrane
+
+The environment membrane is the throwaway GitHub machine `swarph env` runs one
+command on: Windows, Linux or macOS, on demand, against a public repository.
+`swarph env list` shows the three systems, the workflow behind each
+(windows.yml, posix.yml, macos.yml -- and membrane.yml, which serves all three
+itself), and the last run on main per workflow with its result and age.
+The `env run` form dispatches membrane.yml, finds our own run, waits for it, and
+returns the command's own exit code; the `env show` form reads one run back
+by id or URL. Every call goes through `gh`, each with a time limit.
+
+One example per system (OWNER/NAME names a PUBLIC repository; the command,
+its log and its artifacts are public):
+
+```
+swarph env run --os windows --repo OWNER/NAME -- pytest -q
+swarph env run --os linux --repo OWNER/NAME -- pytest -q
+swarph env run --os macos --repo OWNER/NAME -- pytest -q
+```
+
+What it is not: not a door into a private repository (a private or missing one
+is refused before anything starts), not a place for a secret (nothing secret
+may enter the command, the artifact names, or the log), not a login to the
+machine (there is no shell into it -- one command runs and comes back), not a
+long-lived box (one job of at most 60 minutes), and not a private log (the log
+is public, so run nothing sensitive).
+
+---
+
 ## Check your own setup
 
 Run these. The expected answer is on the right. This is the part no remote service can
@@ -578,6 +607,7 @@ answers `--help`; hook-plumbing verbs are the callbacks hooks invoke, not comman
 - `swarph daemon` -- foreground drain loop for a cell's inbox (PLAN.md section 16).
 - `swarph doctor` -- report local Claude DM channel health and the reason for DEAF, WARN, unconfirmed, or unverifiable; no gateway calls.
 - `swarph dreaming` -- verify/organize/enrich a CLONE of your memory corpus between sessions; never writes the live store (`run --corpus DIR --out DIR`).
+- `swarph env` -- the environment membrane: run one command on a throwaway GitHub machine (see [Environment membrane](#environment-membrane)).
 - `swarph event` -- emit an event to a mesh channel (event chaining).
 - `swarph gateway` -- run the bundled mesh-gateway server (`serve`; needs the `swarph-cli[gateway]` extra).
 - `swarph gh-route` -- the #397 GitHub identity router: resolve a cell's gh identity, or refuse.
