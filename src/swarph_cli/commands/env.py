@@ -16,16 +16,15 @@ Three subcommands:
     sentence saying what is missing and exits non-zero.
 
   ``swarph env run --os windows|linux|macos --repo OWNER/NAME [--ref R]
-  [--artifact P]... [--no-wait] -- COMMAND...``
-    Dispatch membrane.yml on BrainSurfing-tech/swarph-cli, find OUR OWN run
-    (never somebody else's), wait for it, and return the COMMAND's own exit
-    code. ``--no-wait`` prints the run link only and exits 0 once the own run
-    is identified.
+  [--artifact P]... [--timeout-minutes 60] [--no-wait] -- COMMAND...``
+    Dispatch membrane.yml on BrainSurfing-tech/swarph-cli, take OUR run id
+    from the dispatch answer (never somebody else's), wait for it, and return
+    the COMMAND's own exit code. ``--no-wait`` prints the run link only and
+    exits 0 once the run id is known.
 
   ``swarph env show RUN``
     RUN is a run id or a URL to one. Prints the result, the exit code
-    (membrane.rc when downloadable, else the run conclusion), and the
-    artifact names.
+    (membrane.rc when downloadable), and the artifact names.
 
 SAFETY, READ THIS BEFORE DISPATCHING (and the command prints it again before
 anything starts): the command, its log and its artifacts are PUBLIC. Nothing
@@ -42,26 +41,40 @@ HOW THE PIECES MOVE (no new workflow, no new permission, no new dependency —
     API as a public repository (``private=false``). A malformed name or a
     private (or missing) repository is refused BEFORE any dispatch call, and
     the refusal names the repository.
-  * Dispatch is ``gh workflow run membrane.yml`` with ``-f`` values, built as
-    an argv list and run with ``shell=False`` — NO shell anywhere here. The
-    user's COMMAND words become ONE ``-f command=`` value: they are joined
-    with ``shlex.join`` into a single shell line the RUNNER interprets
-    (``bash -c`` on the runner), never through a local shell. Words with
-    spaces stay one word on the runner because of that quoting.
-  * Our own run is found by snapshotting the membrane.yml run ids BEFORE
-    dispatch, then polling for a NEW id created at/after the dispatch moment.
-    When several new ids appear (somebody else dispatched too), the one whose
-    title matches our dispatch (``membrane <os> <repo>``) wins. A bounded wait
-    that never sees our run ends as ``limit reached`` with a non-zero exit.
-  * Waiting polls ``gh run view``; Ctrl-C while waiting prints the run link
-    and exits 130 so the run can be read later with ``swarph env show``.
+  * Dispatch is ONE call: ``gh api -X POST
+    repos/BrainSurfing-tech/swarph-cli/actions/workflows/membrane.yml/dispatches``
+    with ``-f ref=main -F return_run_details=true`` and the workflow inputs as
+    ``-f inputs[...]`` values (os, repo, ref, command, artifacts,
+    timeout_minutes=60 unless --timeout-minutes says 1-60). The answer's
+    ``workflow_run_id`` (plus ``html_url``) IS our run: no list snapshot, no
+    list comparison, so a foreign run started in the same second can never be
+    mistaken for ours. No id in the answer means the start is unclear: the
+    sentence says so with the runs-list link, exit non-zero.
+  * The user's COMMAND words become ONE ``-f inputs[command]=`` value: they
+    are joined with ``shlex.join`` into a single shell line the RUNNER
+    interprets (``bash -c`` on the runner), never through a local shell.
+    Words with spaces stay one word on the runner because of that quoting.
+    Only the FIRST ``--`` is ours (the separator); every later ``--`` belongs
+    to the COMMAND and is passed through untouched.
+  * Waiting polls ``gh run view``; Ctrl-C at ANY moment after the dispatch
+    attempt begins prints the run link (or the runs-list link when no run id
+    is known yet) and exits 130 with no traceback, so the run can be read
+    later with ``swarph env show``.
   * The COMMAND's own exit code comes back as the verb's exit code: from the
-    run's ``membrane.rc`` when it downloads, else from the run conclusion
-    (``success`` maps to 0, anything else to 1).
+    run's ``membrane.rc`` when it downloads, else NO invented code. A run
+    that has not finished reports ``not finished yet`` (``show`` prints it as
+    the exit_code wording, JSON ``null``, and still exits 0 — it answered).
+    An ended run whose membrane.rc cannot be read reports ``the command did
+    not run, or its code cannot be read`` and exits 125 (chosen deliberately:
+    not 0, not 1, not argparse's 2). The printed log tail is the last 60 lines
+    of membrane.log from the downloaded membrane-out artifact — never
+    ``gh run view --log``.
+  * A dispatch call that fails or times out reports ``it is not known whether
+    it was started``, with the runs-list link, exit 1.
 
-Poll bounds default to a 3-minute own-run search and a 55-minute wait (one job
-runs at most 60 minutes); the SWARPH_ENV_* variables below exist so the test
-suite can shrink them without touching the code.
+Poll bounds default to a 55-minute wait (one job runs at most 60 minutes);
+the SWARPH_ENV_* variables below exist so the test suite can shrink them
+without touching the code.
 """
 
 from __future__ import annotations
@@ -79,6 +92,19 @@ import tempfile
 
 OWNER_REPO = "BrainSurfing-tech/swarph-cli"
 WORKFLOW = "membrane.yml"
+
+# Exit code when a run ENDED but its membrane.rc cannot be read (and when the
+# start answer carries no run id, the exit is 1 — see _dispatch_run). 125 is
+# deliberately none of: 0 (it did not succeed), 1 (that would masquerade as
+# the command's own common failure code), 2 (argparse's usage error), 124
+# (proc_limit's time-limit code), 130 (interrupted).
+UNKNOWN_EXIT_CODE = 125
+
+_RUNS_LIST_URL = (
+    f"https://github.com/{OWNER_REPO}/actions/workflows/{WORKFLOW}"
+)
+
+_OS_TO_WORKFLOW_INPUT = {"windows": "windows", "linux": "ubuntu", "macos": "macos"}
 
 # The systems list shows, and the workflow behind each. membrane.yml serves
 # all three itself; the other three files are the CI checks behind each box.
@@ -104,13 +130,6 @@ def _env_float(name: str, default: float) -> float:
 def _gh_timeout() -> float:
     # Every gh call carries a time limit (#136).
     return _env_float("SWARPH_ENV_GH_TIMEOUT", 30.0)
-
-
-def _find_bounds() -> tuple[float, float]:
-    return (
-        _env_float("SWARPH_ENV_FIND_INTERVAL", 5.0),
-        _env_float("SWARPH_ENV_FIND_TIMEOUT", 180.0),
-    )
 
 
 def _wait_bounds() -> tuple[float, float]:
@@ -227,12 +246,16 @@ def _last_on_main(workflow: str) -> dict | None:
     return rows[0]
 
 
-def _conclusion_exit(conclusion: str | None) -> int:
-    return 0 if conclusion == "success" else 1
+def _download_membrane_out(run_id: int | str, lines: int = 60,
+                           ) -> tuple[int | None, str | None]:
+    """membrane.rc code + membrane.log tail from ONE membrane-out download.
 
-
-def _download_rc(run_id: int | str) -> int | None:
-    """The COMMAND's exit code from membrane.rc, or None when not downloadable."""
+    Returns (code, tail): code is None when membrane.rc is missing or
+    unreadable (the caller reports "the command did not run, or its code
+    cannot be read", exit 125); tail is None when membrane.log is missing.
+    Both are read from the SAME tmpdir download — never ``gh run view --log``,
+    whose tail is runner checkout noise, not the command's output.
+    """
     tmpdir = tempfile.mkdtemp(prefix="swarph-env-")
     try:
         try:
@@ -241,18 +264,25 @@ def _download_rc(run_id: int | str) -> int | None:
                 "-n", "membrane-out", "--dir", tmpdir,
             ])
         except (OSError, subprocess.SubprocessError):
-            return None
+            return None, None
         if proc.returncode != 0:
-            return None
+            return None, None
         try:
-            raw = open(os.path.join(tmpdir, "membrane.rc"), encoding="utf-8").read()
+            with open(os.path.join(tmpdir, "membrane.rc"),
+                      encoding="utf-8") as fh:
+                raw_code = fh.read()
+            code: int | None = int(raw_code.strip())
+            if code is not None and not 0 <= code <= 255:
+                code = None
+        except (OSError, ValueError):
+            code = None
+        try:
+            with open(os.path.join(tmpdir, "membrane.log"),
+                      encoding="utf-8") as fh:
+                tail: str | None = "\n".join(fh.read().splitlines()[-lines:])
         except OSError:
-            return None
-        try:
-            code = int(raw.strip())
-        except ValueError:
-            return None
-        return code if 0 <= code <= 255 else None
+            tail = None
+        return code, tail
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -270,27 +300,22 @@ def _artifact_names(run_id: int | str) -> list[str] | None:
     return [line for line in (proc.stdout or "").splitlines() if line.strip()]
 
 
-def _log_tail(run_id: int | str, lines: int = 60) -> str | None:
-    try:
-        proc = _gh(["run", "view", str(run_id), "-R", OWNER_REPO, "--log"])
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    tail = (proc.stdout or "").splitlines()[-lines:]
-    return "\n".join(tail)
-
-
-def cmd_list(argv: list[str]) -> int:
-    p = argparse.ArgumentParser(
-        prog="swarph env list",
-        description="The three systems, the workflow behind each, and the last "
-                    "main run per workflow with its result and age.",
-    )
+def _add_list_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true",
                    help="Emit the table as JSON instead of human text.")
-    args = p.parse_args(argv)
+    return p
 
+
+def _build_list_parser(
+        prog: str = "swarph env list") -> argparse.ArgumentParser:
+    return _add_list_args(argparse.ArgumentParser(
+        prog=prog,
+        description="The three systems, the workflow behind each, and the last "
+                    "main run per workflow with its result and age.",
+    ))
+
+
+def _cmd_list_impl(args: argparse.Namespace) -> int:
     if not _gh_available():
         print("swarph env list: gh is not installed, so the runs cannot be read.",
               file=sys.stderr)
@@ -309,7 +334,8 @@ def cmd_list(argv: list[str]) -> int:
                          "age": "age unknown", "url": None})
         else:
             result = last.get("conclusion") or last.get("status") or "unknown"
-            rows.append({"workflow": workflow, "run": last.get("databaseId"),
+            rows.append({"workflow": workflow,
+                         "run": last.get("databaseId"),
                          "result": result, "age": _age(last.get("createdAt") or ""),
                          "url": last.get("url")})
 
@@ -332,6 +358,10 @@ def cmd_list(argv: list[str]) -> int:
     return 0
 
 
+def cmd_list(argv: list[str]) -> int:
+    return _cmd_list_impl(_build_list_parser().parse_args(argv))
+
+
 def _parse_show_target(raw: str) -> int | None:
     raw = raw.strip()
     if raw.isdigit():
@@ -342,17 +372,25 @@ def _parse_show_target(raw: str) -> int | None:
     return None
 
 
-def cmd_show(argv: list[str]) -> int:
-    p = argparse.ArgumentParser(
-        prog="swarph env show",
-        description="Show one membrane run: result, exit code (membrane.rc when "
-                    "downloadable, else the run conclusion), and artifact names. "
-                    "RUN is a run id or a URL to one.",
-    )
-    p.add_argument("run", help="Run id or https://github.com/.../actions/runs/<id> URL.")
-    p.add_argument("--json", action="store_true")
-    args = p.parse_args(argv)
+def _add_show_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    p.add_argument("run", metavar="RUN",
+                   help="Run id or https://github.com/.../actions/runs/<id> URL.")
+    p.add_argument("--json", action="store_true",
+                   help="Emit the run as JSON instead of human text.")
+    return p
 
+
+def _build_show_parser(
+        prog: str = "swarph env show") -> argparse.ArgumentParser:
+    return _add_show_args(argparse.ArgumentParser(
+        prog=prog,
+        description="Show one membrane run: result, exit code (membrane.rc when "
+                    "downloadable), and artifact names. "
+                    "RUN is a run id or a URL to one.",
+    ))
+
+
+def _cmd_show_impl(args: argparse.Namespace) -> int:
     if not _gh_available():
         print("swarph env show: gh is not installed, so the run cannot be read.",
               file=sys.stderr)
@@ -372,25 +410,61 @@ def cmd_show(argv: list[str]) -> int:
     if info is None:
         print(f"swarph env show: run {run_id} could not be read.", file=sys.stderr)
         return 1
-    conclusion = info.get("conclusion") or info.get("status") or "unknown"
-    code = _download_rc(run_id)
-    if code is None:
-        code = _conclusion_exit(info.get("conclusion"))
+    url = info.get("url") or _run_link(run_id)
+
+    if info.get("status") != "completed":
+        # Still running (or queued): NO invented exit code. show answers with
+        # what it knows and exits 0.
+        result = info.get("conclusion") or info.get("status") or "unknown"
+        if args.json:
+            print(json.dumps({"run": run_id, "url": url, "result": result,
+                              "exit_code": None,
+                              "note": "not finished yet"}, indent=2))
+        else:
+            print(f"run: {run_id}")
+            print(f"url: {url}")
+            print(f"result: {result}")
+            print("exit_code: not finished yet")
+        return 0
+
+    conclusion = info.get("conclusion") or "unknown"
+    code, _tail = _download_membrane_out(run_id)
     names = _artifact_names(run_id)
     if names is None:
         names = []
+    if code is None:
+        # Ended, but the command's own code is unreadable: no conclusion->1
+        # mapping. 125, documented in the module docstring and GUIDE.md.
+        if args.json:
+            print(json.dumps({"run": run_id, "url": url, "result": conclusion,
+                              "exit_code": None, "artifacts": names,
+                              "note": "the command did not run, or its code "
+                                      "cannot be read"}, indent=2))
+            print("swarph env show: the command did not run, or its code "
+                  "cannot be read.", file=sys.stderr)
+        else:
+            print(f"run: {run_id}")
+            print(f"url: {url}")
+            print(f"result: {conclusion}")
+            print("exit_code: the command did not run, or its code cannot be read")
+            print("artifacts: " + (", ".join(names) if names else "(none)"))
+        return UNKNOWN_EXIT_CODE
 
     if args.json:
-        print(json.dumps({"run": run_id, "url": info.get("url") or _run_link(run_id),
+        print(json.dumps({"run": run_id, "url": url,
                           "result": conclusion, "exit_code": code,
                           "artifacts": names}, indent=2))
         return 0
     print(f"run: {run_id}")
-    print(f"url: {info.get('url') or _run_link(run_id)}")
+    print(f"url: {url}")
     print(f"result: {conclusion}")
     print(f"exit_code: {code}")
     print("artifacts: " + (", ".join(names) if names else "(none)"))
     return 0
+
+
+def cmd_show(argv: list[str]) -> int:
+    return _cmd_show_impl(_build_show_parser().parse_args(argv))
 
 
 def _repo_is_public(repo: str) -> bool | None:
@@ -408,60 +482,77 @@ def _repo_is_public(repo: str) -> bool | None:
         return False
 
 
-def _snapshot_ids() -> set[int] | None:
-    rows = _list_runs(WORKFLOW, 50)
-    if rows is None:
-        return None
-    ids: set[int] = set()
-    for row in rows:
+def _dispatch_run(os_input: str, repo: str, ref: str, command_value: str,
+                  artifacts_value: str, timeout_minutes: int,
+                  ) -> tuple[int | None, str | None]:
+    """Dispatch membrane.yml and return OUR (run_id, url).
+
+    ONE ``gh api`` call posts the workflow dispatch with
+    ``-F return_run_details=true``; the answer's ``workflow_run_id`` (+
+    ``html_url``) IS our run — no list snapshot, no list comparison, so a
+    foreign run started in the same second is never mistaken for ours.
+    Prints the failure and returns (None, None) when dispatch fails or when
+    the answer carries no run id (the start is unclear); the caller exits 1.
+    KeyboardInterrupt is NOT caught here — the caller maps it to 130.
+    """
+    argv = ["api", "-X", "POST",
+            f"repos/{OWNER_REPO}/actions/workflows/{WORKFLOW}/dispatches",
+            "-f", "ref=main",
+            "-F", "return_run_details=true",
+            "-f", f"inputs[os]={os_input}",
+            "-f", f"inputs[repo]={repo}",
+            "-f", f"inputs[ref]={ref}",
+            "-f", f"inputs[command]={command_value}"]
+    if artifacts_value:
+        argv += ["-f", f"inputs[artifacts]={artifacts_value}"]
+    argv += ["-f", f"inputs[timeout_minutes]={timeout_minutes}"]
+    try:
+        proc = _gh(argv)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"swarph env run: dispatch call failed ({exc}); it is not known "
+              f"whether it was started; see {_RUNS_LIST_URL}.", file=sys.stderr)
+        return None, None
+    if proc.returncode != 0:
+        print(f"swarph env run: dispatch failed; it is not known whether it "
+              f"was started; see {_RUNS_LIST_URL}. "
+              f"{(proc.stderr or '').strip()}".rstrip(), file=sys.stderr)
+        return None, None
+    try:
+        answer = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError:
+        answer = {}
+    run_id: int | None = None
+    url: str | None = None
+    if isinstance(answer, dict):
         try:
-            ids.add(int(row["databaseId"]))
-        except (KeyError, TypeError, ValueError):
-            continue
-    return ids
+            run_id = int(answer.get("workflow_run_id"))
+        except (TypeError, ValueError):
+            run_id = None
+        html_url = answer.get("html_url")
+        if isinstance(html_url, str) and html_url.startswith("http"):
+            url = html_url
+    if run_id is None:
+        print("swarph env run: the start is unclear (the dispatch answer "
+              f"carries no run id); see {_RUNS_LIST_URL}.", file=sys.stderr)
+        return None, None
+    return run_id, url or _run_link(run_id)
 
 
-def _find_own_run(before: set[int], os_input: str, repo: str,
-                  dispatch_time: dt.datetime) -> tuple[int | None, str | None]:
-    """Poll for OUR run: a membrane.yml id absent from the pre-dispatch
-    snapshot and created at/after dispatch. A title match
-    (``membrane <os> <repo>``) beats any other new id, so a foreign run that
-    appears in the same window is never mistaken for ours. Bounded: returns
-    (None, None) past the limit — the caller reports ``limit reached``."""
-    import time
+class _Interrupted(Exception):
+    """Ctrl-C after the run id is known: link already printed, exit 130."""
 
-    interval, limit = _find_bounds()
-    skew = dt.timedelta(seconds=10)
-    want_title = f"membrane {os_input} {repo}"
-    deadline = dispatch_time + dt.timedelta(seconds=limit)
-    while True:
-        rows = _list_runs(WORKFLOW, 50)
-        fresh: list[dict] = []
-        if rows:
-            for row in rows:
-                try:
-                    rid = int(row["databaseId"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if rid in before:
-                    continue
-                created = _parse_ts(row.get("createdAt") or "")
-                if created is None or created < dispatch_time - skew:
-                    continue
-                fresh.append(row)
-        titled = [r for r in fresh if (r.get("displayTitle") or "") == want_title]
-        pool = titled or ([] if any(r.get("displayTitle") for r in fresh) else fresh)
-        if pool:
-            pool.sort(key=lambda r: r.get("createdAt") or "")
-            best = pool[0]
-            return int(best["databaseId"]), best.get("url") or _run_link(best["databaseId"])
-        if dt.datetime.now(dt.timezone.utc) >= deadline:
-            return None, None
-        time.sleep(max(0.1, interval))
+    def __init__(self, run_id: int | str) -> None:
+        super().__init__(run_id)
+        self.run_id = run_id
 
 
 def _wait_for_completion(run_id: int) -> dict | None:
-    """Poll until the run completes. Ctrl-C prints the link and exits 130."""
+    """Poll until the run completes. Ctrl-C prints the link, exit via raise.
+
+    Returns the completed run info, or None past the wait limit (the caller
+    reports the limit with the ``swarph env show`` follow-up). Raises
+    _Interrupted on Ctrl-C after printing the run link and the sentence.
+    """
     import time
 
     interval, limit = _wait_bounds()
@@ -480,20 +571,20 @@ def _wait_for_completion(run_id: int) -> dict | None:
         print(f"\n{_run_link(run_id)}", file=sys.stdout)
         print("swarph env run: interrupted while waiting; "
               "the run keeps going without us.", file=sys.stderr)
-        raise SystemExit(130)
+        raise _Interrupted(run_id)
 
 
-def cmd_run(argv: list[str]) -> int:
-    p = argparse.ArgumentParser(
-        prog="swarph env run",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Run one COMMAND on a throwaway GitHub machine via membrane.yml, "
-                    "wait for it, and return the COMMAND's own exit code.\n\n"
-                    "The COMMAND words become ONE -f command= value (joined with "
-                    "shlex.join for the RUNNER's bash -c), never through a local "
-                    "shell; no local paths, tokens, or private names may enter "
-                    "the command, artifact names, or printed text beyond what was typed.",
-    )
+_RUN_DESCRIPTION = (
+    "Run one COMMAND on a throwaway GitHub machine via membrane.yml, "
+    "wait for it, and return the COMMAND's own exit code.\n\n"
+    "The COMMAND words become ONE -f inputs[command]= value (joined with "
+    "shlex.join for the RUNNER's bash -c), never through a local shell; "
+    "no local paths, tokens, or private names may enter the command, "
+    "artifact names, or printed text beyond what was typed."
+)
+
+
+def _add_run_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
     p.add_argument("--os", required=True, choices=("windows", "linux", "macos"),
                    help="Target family; linux is dispatched as the ubuntu workflow input.")
     p.add_argument("--repo", required=True, help="PUBLIC repository as OWNER/NAME.")
@@ -501,17 +592,39 @@ def cmd_run(argv: list[str]) -> int:
     p.add_argument("--artifact", action="append", default=[],
                    help="A path to return, relative to the checkout; repeatable, "
                         "one per line to the workflow.")
+    p.add_argument("--timeout-minutes", type=int, default=60,
+                   help="Job time limit in minutes, 1-60 (default: 60); sent as "
+                        "inputs[timeout_minutes].")
     p.add_argument("--no-wait", action="store_true",
                    help="Print the run link only and exit 0 once our run is found.")
     p.add_argument("--json", action="store_true",
                    help="Emit the final result as JSON (after the public notice).")
     p.add_argument("command", nargs=argparse.REMAINDER,
                    help="The command to run on the machine, after -- .")
-    args = p.parse_args(argv)
+    return p
 
-    command_words = [w for w in (args.command or []) if w != "--"]
+
+def _build_run_parser(
+        prog: str = "swarph env run") -> argparse.ArgumentParser:
+    return _add_run_args(argparse.ArgumentParser(
+        prog=prog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=_RUN_DESCRIPTION,
+    ))
+
+
+def _cmd_run_impl(args: argparse.Namespace) -> int:
+    # Only the FIRST -- is ours (the separator); every later one belongs to
+    # the COMMAND (``git checkout -- file``, ``npm test -- --json``).
+    command_words = list(args.command or [])
+    if "--" in command_words:
+        command_words.remove("--")
     if not command_words:
         print("swarph env run: no COMMAND given; put it after -- .", file=sys.stderr)
+        return 2
+    if not 1 <= args.timeout_minutes <= 60:
+        print(f"swarph env run: --timeout-minutes must be 1-60, "
+              f"got {args.timeout_minutes}.", file=sys.stderr)
         return 2
 
     # BEFORE anything starts: command, log and artifacts are public. Stderr,
@@ -541,67 +654,76 @@ def cmd_run(argv: list[str]) -> int:
               f"nothing was started.", file=sys.stderr)
         return 1
 
-    os_input = {"windows": "windows", "linux": "ubuntu", "macos": "macos"}[args.os]
+    os_input = _OS_TO_WORKFLOW_INPUT[args.os]
     command_value = shlex.join(command_words)
+    artifacts_value = "\n".join(args.artifact)
 
-    before = _snapshot_ids()
-    if before is None:
-        print("swarph env run: the run list could not be read; nothing was started.",
-              file=sys.stderr)
-        return 1
-    dispatch_time = dt.datetime.now(dt.timezone.utc)
-
-    dispatch = ["workflow", "run", WORKFLOW, "-R", OWNER_REPO,
-                "-f", f"os={os_input}", "-f", f"repo={repo}",
-                "-f", f"ref={args.ref}", "-f", f"command={command_value}"]
-    if args.artifact:
-        dispatch += ["-f", "artifacts=" + "\n".join(args.artifact)]
+    run_id: int | None = None
     try:
-        proc = _gh(dispatch)
-    except (OSError, subprocess.SubprocessError) as exc:
-        print(f"swarph env run: dispatch failed ({exc}); nothing was started.",
-              file=sys.stderr)
-        return 1
-    if proc.returncode != 0:
-        print(f"swarph env run: dispatch failed; nothing was started. "
-              f"{(proc.stderr or '').strip()}", file=sys.stderr)
-        return 1
+        run_id, url = _dispatch_run(os_input, repo, args.ref, command_value,
+                                    artifacts_value, args.timeout_minutes)
+        if run_id is None:
+            return 1
+        link = url or _run_link(run_id)
 
-    run_id, url = _find_own_run(before, os_input, repo, dispatch_time)
-    if run_id is None:
-        print("swarph env run: limit reached before our own run appeared; "
-              "nothing of ours could be identified.", file=sys.stderr)
-        return 1
-    link = url or _run_link(run_id)
+        if args.no_wait:
+            print(link)
+            return 0
 
-    if args.no_wait:
+        info = _wait_for_completion(run_id)
+        if info is None:
+            return 1
+        conclusion = info.get("conclusion") or info.get("status") or "unknown"
+        code, tail = _download_membrane_out(run_id)
+        if code is None:
+            # Ended, but the command's own code is unreadable: no
+            # conclusion->1 mapping. 125, documented above and in GUIDE.md.
+            if args.json:
+                print(json.dumps({"run": run_id, "url": link,
+                                  "result": conclusion, "exit_code": None,
+                                  "note": "the command did not run, or its "
+                                          "code cannot be read"}, indent=2))
+                print("swarph env run: the command did not run, or its code "
+                      "cannot be read.", file=sys.stderr)
+            else:
+                print(link)
+                print(f"result: {conclusion}  exit_code: the command did not "
+                      f"run, or its code cannot be read")
+            return UNKNOWN_EXIT_CODE
+
+        if args.json:
+            print(json.dumps({"run": run_id, "url": link, "result": conclusion,
+                              "exit_code": code}, indent=2))
+            return code
         print(link)
-        return 0
-
-    info = _wait_for_completion(run_id)
-    if info is None:
-        return 1
-    conclusion = info.get("conclusion") or info.get("status") or "unknown"
-    code = _download_rc(run_id)
-    if code is None:
-        code = _conclusion_exit(info.get("conclusion"))
-
-    if args.json:
-        print(json.dumps({"run": run_id, "url": link, "result": conclusion,
-                          "exit_code": code}, indent=2))
+        print(f"result: {conclusion}  exit_code: {code}")
+        if tail is None:
+            print("(log unavailable)", file=sys.stderr)
+        else:
+            print("--- log tail ---")
+            print(tail)
         return code
-    print(link)
-    print(f"result: {conclusion}  exit_code: {code}")
-    tail = _log_tail(run_id)
-    if tail is None:
-        print("(log unavailable)", file=sys.stderr)
-    else:
-        print("--- log tail ---")
-        print(tail)
-    return code
+    except _Interrupted:
+        return 130
+    except KeyboardInterrupt:
+        # Ctrl-C at ANY moment after the dispatch attempt begins: the link if
+        # the run id is known, else the runs-list link; 130, no traceback.
+        link = _run_link(run_id) if run_id is not None else _RUNS_LIST_URL
+        print(link)
+        print("swarph env run: interrupted; the run keeps going without us. "
+              f"Read it later with swarph env show{'' if run_id is None else f' {run_id}'}.",
+              file=sys.stderr)
+        return 130
+
+
+def cmd_run(argv: list[str]) -> int:
+    return _cmd_run_impl(_build_run_parser().parse_args(argv))
 
 
 def run_env(argv: list[str]) -> int:
+    # Every subparser carries its FULL options (shared _add_*_args helpers),
+    # so ``swarph env run --help`` prints the run parser's own help — naming
+    # --os, --repo, ... — instead of the outer parser's bare stub.
     p = argparse.ArgumentParser(
         prog="swarph env",
         description="The environment membrane: run one command on a throwaway "
@@ -609,18 +731,24 @@ def run_env(argv: list[str]) -> int:
     )
     p.add_argument("--json", action="store_true",
                    help="JSON output where the subcommand supports it.")
-    sub = p.add_subparsers(dest="subcommand")
-    sub.add_parser("list", help="Systems, workflows, and the last main run each.")
-    sub.add_parser("run", help="Dispatch membrane.yml and read back the exit code.")
-    sub.add_parser("show", help="Show one run by id or URL.")
-    args, rest = p.parse_known_args(argv)
-    if args.json and "--json" not in rest:
-        rest = ["--json", *rest]
+    sub = p.add_subparsers(dest="subcommand", metavar="subcommand")
+    _add_list_args(sub.add_parser("list",
+                                  help="Systems, workflows, and the last main run each."))
+    _add_run_args(sub.add_parser("run",
+                                 help="Dispatch membrane.yml and read back the exit code.",
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 description=_RUN_DESCRIPTION))
+    _add_show_args(sub.add_parser("show",
+                                  help="Show one run by id or URL."))
+    args = p.parse_args(argv)
+    if args.subcommand is None:
+        p.print_help()
+        return 0
     if args.subcommand == "list":
-        return cmd_list(rest)
+        return _cmd_list_impl(args)
     if args.subcommand == "run":
-        return cmd_run(rest)
+        return _cmd_run_impl(args)
     if args.subcommand == "show":
-        return cmd_show(rest)
+        return _cmd_show_impl(args)
     p.print_help()
     return 0

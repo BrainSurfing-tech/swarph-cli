@@ -451,18 +451,31 @@ command on: Windows, Linux or macOS, on demand, against a public repository.
 `swarph env list` shows the three systems, the workflow behind each
 (windows.yml, posix.yml, macos.yml -- and membrane.yml, which serves all three
 itself), and the last run on main per workflow with its result and age.
-The `env run` form dispatches membrane.yml, finds our own run, waits for it, and
-returns the command's own exit code; the `env show` form reads one run back
-by id or URL. Every call goes through `gh`, each with a time limit.
+The `env run` form dispatches membrane.yml, takes our run id from the dispatch
+answer (never somebody else's run), waits for it, and returns the command's
+own exit code; the `env show` form reads one run back by id or URL. Every call
+goes through `gh`, each with a time limit. `env run` sends
+`timeout_minutes=60` (the job's time limit, in minutes, 1-60) unless
+`--timeout-minutes N` says otherwise.
 
 One example per system (OWNER/NAME names a PUBLIC repository; the command,
 its log and its artifacts are public):
 
 ```
-swarph env run --os windows --repo OWNER/NAME -- pytest -q
-swarph env run --os linux --repo OWNER/NAME -- pytest -q
-swarph env run --os macos --repo OWNER/NAME -- pytest -q
+swarph env run --os windows --repo OWNER/NAME -- python --version
+swarph env run --os linux --repo OWNER/NAME -- echo hello-from-membrane
+swarph env run --os macos --repo OWNER/NAME -- git --version
 ```
+
+Exit codes: the command's own exit code comes back when its `membrane.rc`
+downloads. A run that has not finished reports `not finished yet` (`env show`
+still exits 0 -- it answered); a finished run whose `membrane.rc` cannot be
+read reports `the command did not run, or its code cannot be read` and exits
+125. Ctrl-C after the start prints the run link (or the runs-list link when no
+run id is known yet) and exits 130 with no traceback; a dispatch that fails
+to start reports `it is not known whether it was started` with the runs-list
+link and exits 1; a start whose answer carries no run id reports `the start
+is unclear` with the runs-list link and exits 1.
 
 What it is not: not a door into a private repository (a private or missing one
 is refused before anything starts), not a place for a secret (nothing secret
