@@ -607,7 +607,8 @@ def test_run_onboard_gateway_error_returns_2(monkeypatch, tmp_path, capsys):
     )
     assert rc == 2
     err = capsys.readouterr().err
-    assert "register failed" in err
+    assert "500" in err
+    assert "internal" not in err
 
 
 def test_run_onboard_subscription_check_failure_is_warning_not_fatal(

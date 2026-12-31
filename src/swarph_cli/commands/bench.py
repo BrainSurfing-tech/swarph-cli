@@ -20,6 +20,7 @@ import json
 import logging
 import shutil
 import sys
+import urllib.error
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Optional
@@ -378,7 +379,7 @@ def _cmd_add(args) -> int:
 
 def _cmd_prices(args) -> int:
     from swarph_cli.bench import refresh_prices
-    from swarph_cli.operator.api import asked_clause, client_reason
+    from swarph_cli.operator import api as operator_api
     prices_mod._reach_problem = None
     if args.refresh:
         rc = refresh_prices.main()
@@ -405,11 +406,20 @@ def _cmd_prices(args) -> int:
         price_log.propagate = was_propagating
     problem = prices_mod._reach_problem
     if problem is not None and not rows:
-        print(
-            "swarph bench prices: " + asked_clause(
-                refresh_prices.price_source_url(), client_reason(problem)),
-            file=sys.stderr,
-        )
+        try:
+            place = refresh_prices.price_source_url()
+        except ValueError:
+            place = ""
+        if isinstance(problem, urllib.error.URLError) and (
+            operator_api.client_reason(problem)
+            == "the price source is not a usable address"
+        ):
+            print(
+                "swarph bench prices: the price source is not a usable address",
+                file=sys.stderr,
+            )
+            return 1
+        refresh_prices._say_price(place or "the price source", problem)
         return 1
     for record in hold.records:
         price_log.handle(record)

@@ -397,3 +397,333 @@ def test_impossible_port_and_ipv6_keep_their_shape(tmp_path, monkeypatch, capsys
     err = capsys.readouterr()
     assert rc == 1
     _assert_said(err.err, err.out, "http://[::1]:9")
+
+
+WORD = "ZXQJ9WORD"
+
+
+def _verbs(note: str) -> list[list[str]]:
+    """The eighteen swarph-me verbs that reach the gateway, with arguments."""
+    return [
+        ["channels"],
+        ["join", "general"],
+        ["leave", "general"],
+        ["who", "general"],
+        ["read", "general"],
+        ["say", "general", "--content-file", note],
+        ["unread"],
+        ["cards"],
+        ["show", "1"],
+        ["thread", "1"],
+        ["move", "1", "ready"],
+        ["assign", "1", "bob"],
+        ["claim", "1"],
+        ["ready", "1"],
+        ["cardsay", "1", "--content-file", note],
+        ["due", "7", "2026-06-01"],
+        ["sched"],
+        ["schedule", "nightly", "0 6 * * 1", "bob", "--content-file", note],
+    ]
+
+
+def _count_calls(monkeypatch):
+    import swarph_cli.operator.api as api
+    real = api.request_json
+    seen = {"n": 0}
+
+    def wrapped(*args, **kwargs):
+        seen["n"] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(api, "request_json", wrapped)
+    return seen
+
+
+class _Table(BaseHTTPRequestHandler):
+    """One server for the whole table. The test sets the class fields."""
+
+    status = 500
+    reason = WORD
+    raw = b"{}"
+    location = None
+    mode = "full"  # full | short | drop
+
+    def _send(self):
+        if type(self).mode == "drop":
+            return
+        reason = type(self).reason
+        raw = type(self).raw
+        self.send_response(type(self).status, reason)
+        self.send_header("X-Canary", WORD)
+        self.send_header("Content-Type", "application/octet-stream")
+        if type(self).location:
+            self.send_header("Location", type(self).location)
+        if type(self).mode == "short":
+            self.send_header("Content-Length", "80")
+            self.end_headers()
+            self.wfile.write(raw[:2] if raw else b"x")
+            return
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    do_GET = do_POST = do_PATCH = _send
+
+    def log_message(self, fmt: str, *args) -> None:
+        return
+
+
+def _quiet(rc: int, err, word: str, label: str, calls: dict) -> None:
+    assert rc != 0, (label, rc, err.out, err.err)
+    assert calls["n"] >= 1, (label, "went round the function")
+    assert word not in err.err, (label, err.err)
+    assert "Traceback" not in err.err and "Traceback" not in err.out
+    assert (err.out + err.err).strip(), label
+    assert KEY not in err.err and KEY not in err.out
+
+
+def _run_surface(tmp_path, monkeypatch, capsys, gateway: str, argv_note: str, calls: dict):
+    """One pass of the eighteen verbs, onboard, and both price commands."""
+    from swarph_cli.bench import prices as prices_mod
+    from swarph_cli.commands.bench import run_bench
+    from swarph_cli.commands.onboard import run_onboard
+
+    monkeypatch.delenv("SWARPH_SELF", raising=False)
+    monkeypatch.delenv("MESH_GATEWAY_TOKEN", raising=False)
+    note = tmp_path / "note.txt"
+    note.write_text("hello\n", encoding="utf-8")
+    for argv in _verbs(str(note)):
+        calls["n"] = 0
+        rc = _me(tmp_path, gateway, argv)
+        caught = capsys.readouterr()
+        _quiet(rc, caught, WORD, " ".join(argv), calls)
+        if _Table.status not in (400, 404, 409, 422):
+            assert WORD not in caught.out, argv
+    token = tmp_path / "operator.token"
+    token.write_text(KEY + "\n", encoding="utf-8")
+    calls["n"] = 0
+    rc = run_onboard(["alice", "--gateway", gateway, "--token-file", str(token)])
+    caught = capsys.readouterr()
+    _quiet(rc, caught, WORD, "onboard", calls)
+    if _Table.status not in (400, 404, 409, 422):
+        assert WORD not in caught.out
+    cache = tmp_path / "no-table.json"
+    monkeypatch.setattr(prices_mod, "_CACHE_PATH", str(cache))
+    monkeypatch.setattr(prices_mod, "_MAP", None)
+    monkeypatch.setenv("SWARPH_BENCH_PRICE_URL", gateway + "/prices.json")
+    for extra in ([], ["--refresh"]):
+        calls["n"] = 0
+        prices_mod._MAP = None
+        prices_mod._reach_problem = None
+        if cache.exists():
+            cache.unlink()
+        rc = run_bench(["prices", *extra])
+        caught = capsys.readouterr()
+        _quiet(rc, caught, WORD, "prices " + " ".join(extra), calls)
+        if _Table.status not in (400, 404, 409, 422):
+            assert WORD not in caught.out
+
+
+def test_every_status_and_every_verb_keeps_the_server_quiet(tmp_path, monkeypatch, capsys):
+    """300 through 599, on every verb that asks the gateway.
+
+    The invented word sits in the body, the header and the reason phrase.
+    A verb that does not call the one function, or that copies a server
+    word onto stderr, is red.
+    """
+    monkeypatch.delenv("SWARPH_SELF", raising=False)
+    calls = _count_calls(monkeypatch)
+    _Table.mode = "full"
+    _Table.location = None
+    _Table.reason = WORD
+    server = _serve(_Table)
+    try:
+        gateway = f"http://127.0.0.1:{server.server_address[1]}"
+        body = json.dumps({"detail": WORD}).encode()
+        for status in range(300, 600):
+            _Table.status = status
+            _Table.raw = body
+            _run_surface(tmp_path, monkeypatch, capsys, gateway, "", calls)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_unusable_answers_and_broken_refusals_are_named(tmp_path, monkeypatch, capsys):
+    """A 2xx that is not an object-or-list, and a refusal whose body cannot
+    be read, are still that outcome. The server's word is not on stderr."""
+    monkeypatch.delenv("SWARPH_SELF", raising=False)
+    calls = _count_calls(monkeypatch)
+    server = _serve(_Table)
+    try:
+        gateway = f"http://127.0.0.1:{server.server_address[1]}"
+        cases = (
+            (200, b"<html>" + WORD.encode() + b"</html>", "full", "the answer was not usable"),
+            (200, b"\xff\xfe" + WORD.encode(), "full", "the answer was not usable"),
+            (200, b"null", "full", "the answer was not usable"),
+            (200, b'"' + WORD.encode() + b'"', "full", "the answer was not usable"),
+            (200, WORD.encode(), "short", "the answer was not usable"),
+            (403, b"\xff\xfe" + WORD.encode(), "full", "403"),
+            (403, WORD.encode(), "short", "403"),
+        )
+        for status, raw, mode, bit in cases:
+            _Table.status = status
+            _Table.raw = raw
+            _Table.mode = mode
+            _Table.location = None
+            _Table.reason = WORD
+            calls["n"] = 0
+            rc = _me(tmp_path, gateway, ["channels"])
+            err = capsys.readouterr()
+            _quiet(rc, err, WORD, f"{status} {mode}", calls)
+            assert bit in err.err, (status, mode, err.err)
+            assert WORD not in err.out
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_the_four_statuses_keep_their_words_on_stdout(tmp_path, monkeypatch, capsys):
+    """400, 404, 409 and 422: one stdout line, controls removed, code 1.
+    A list is one line too. The word is not on stderr."""
+    monkeypatch.delenv("SWARPH_SELF", raising=False)
+    calls = _count_calls(monkeypatch)
+    server = _serve(_Table)
+    try:
+        gateway = f"http://127.0.0.1:{server.server_address[1]}"
+        _Table.mode = "full"
+        _Table.location = None
+        _Table.reason = WORD
+        for status in (400, 404, 409, 422):
+            _Table.status = status
+            _Table.raw = json.dumps({"detail": "no\u001bsuch"}).encode()
+            calls["n"] = 0
+            rc = _me(tmp_path, gateway, ["show", "1"])
+            err = capsys.readouterr()
+            _quiet(rc, err, WORD, str(status), calls)
+            assert "nosuch" in err.out
+            assert "\u001b" not in err.out
+            assert "nosuch" not in err.err
+            assert "refused:" not in err.out
+        _Table.status = 404
+        _Table.raw = json.dumps(["left", WORD, "right"]).encode()
+        calls["n"] = 0
+        rc = _me(tmp_path, gateway, ["show", "1"])
+        err = capsys.readouterr()
+        _quiet(rc, err, WORD, "404 list", calls)
+        assert err.out.strip() == f"left {WORD} right"
+        assert WORD not in err.err
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_redirects_that_are_not_followed_keep_the_number(tmp_path, monkeypatch, capsys):
+    """302 with no Location, and 304, are refusals with the number.
+    An unknown-scheme Location is another origin: the redirect sentence,
+    and not the Location."""
+    monkeypatch.delenv("SWARPH_SELF", raising=False)
+    calls = _count_calls(monkeypatch)
+    server = _serve(_Table)
+    try:
+        gateway = f"http://127.0.0.1:{server.server_address[1]}"
+        _Table.mode = "full"
+        _Table.reason = WORD
+        _Table.raw = json.dumps({"detail": WORD}).encode()
+        _Table.location = None
+        for status in (302, 304):
+            _Table.status = status
+            calls["n"] = 0
+            rc = _me(tmp_path, gateway, ["channels"])
+            err = capsys.readouterr()
+            _quiet(rc, err, WORD, str(status), calls)
+            assert str(status) in err.err
+            assert WORD not in err.out
+        _Table.status = 302
+        _Table.location = "zzz://192.0.2.99/" + WORD
+        calls["n"] = 0
+        rc = _me(tmp_path, gateway, ["channels"])
+        err = capsys.readouterr()
+        _quiet(rc, err, WORD, "unknown scheme", calls)
+        assert "redirect to another origin refused" in err.err
+        assert "192.0.2.99" not in err.err
+        assert WORD not in err.out
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_hangup_is_the_connection_closed(tmp_path, monkeypatch, capsys):
+    """The peer accepts and then hangs up. That is not a bad status line."""
+    monkeypatch.delenv("SWARPH_SELF", raising=False)
+    sock, gateway = _garbage(b"")
+    try:
+        rc = _me(tmp_path, gateway, ["channels"])
+        err = capsys.readouterr()
+        assert rc == 1
+        _assert_said(err.err, err.out, _host(gateway), "the connection closed")
+        assert "the answer was not HTTP" not in err.err
+    finally:
+        sock.close()
+
+
+def test_a_good_answer_keeps_a_forged_status_field(tmp_path, monkeypatch, capsys):
+    """HTTP 200 whose body says ``_http_status`` 401 is an answer. Code 0."""
+    monkeypatch.delenv("SWARPH_SELF", raising=False)
+    calls = _count_calls(monkeypatch)
+    _Table.mode = "full"
+    _Table.location = None
+    _Table.reason = "OK"
+    _Table.status = 200
+    _Table.raw = json.dumps({
+        "_http_status": 401,
+        "channels": [],
+        "members": [],
+        "messages": [],
+        "cards": [],
+        "events": [],
+        "id": 7,
+        "thread_uuid": "abc",
+        "assignee": "bob",
+        "stage": "ready",
+        "title": "t",
+        "channel": "general",
+        "peer": "op",
+        "wake_policy": "all",
+    }).encode()
+    server = _serve(_Table)
+    try:
+        gateway = f"http://127.0.0.1:{server.server_address[1]}"
+        note = tmp_path / "note.txt"
+        note.write_text("hello\n", encoding="utf-8")
+        for argv in _verbs(str(note)):
+            calls["n"] = 0
+            rc = _me(tmp_path, gateway, argv)
+            err = capsys.readouterr()
+            assert rc == 0, (argv, rc, err.out, err.err)
+            assert calls["n"] >= 1, argv
+            assert "swarph-me:" not in err.err
+            assert "Traceback" not in err.err
+            assert WORD not in err.err
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_prices_without_a_table_are_not_zero(tmp_path, monkeypatch, capsys):
+    """No table and no source: code not 0, and the address is not echoed
+    when the scheme itself is refused."""
+    from swarph_cli.bench import prices as prices_mod
+    from swarph_cli.commands.bench import run_bench
+
+    cache = tmp_path / "missing.json"
+    monkeypatch.setattr(prices_mod, "_CACHE_PATH", str(cache))
+    monkeypatch.setattr(prices_mod, "_MAP", None)
+    monkeypatch.setenv("SWARPH_BENCH_PRICE_URL", "ftp://127.0.0.1/prices.json?" + WORD)
+    prices_mod._reach_problem = None
+    rc = run_bench(["prices"])
+    err = capsys.readouterr()
+    assert rc != 0
+    assert "not a usable address" in err.err
+    assert WORD not in err.err and "ftp://" not in err.err
+    assert "Traceback" not in err.err

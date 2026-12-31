@@ -39,8 +39,7 @@ from swarph_cli import identity
 from swarph_cli import tokens
 from swarph_cli.console_safe import print_safe
 from swarph_cli.gateway_default import GatewayNotConfigured, env_gateway, require_gateway
-from swarph_cli.operator.api import asked_clause, client_reason
-from swarph_cli.redact import encode_outbound_json
+from swarph_cli.operator import api as operator_api
 
 
 _HANDSHAKE_TEMPLATE = """\
@@ -501,53 +500,53 @@ def _resolve_token(token_file_arg: Optional[str], *,
     )
 
 
+class _ShownRefusal(Exception):
+    """The register call reached the gateway and did not return an answer."""
+
+    def __init__(self, refusal: operator_api._Refusal):
+        self.refusal = refusal
+
+
+def _as_pair(result: object) -> tuple[int, dict]:
+    """Best-effort reads keep a status and a dict, never a server body."""
+    if isinstance(result, operator_api._Unreachable):
+        raise urllib.error.URLError(result.get("detail") or "cannot be reached")
+    if isinstance(result, operator_api._Refusal):
+        return result.status, {}
+    if isinstance(result, dict):
+        return 200, result
+    return 200, {}
+
+
 def _post_json(
     url: str, body: dict, token: str, *, method: str = "POST"
 ) -> tuple[int, dict]:
-    """Tiny stdlib HTTP client. Avoids httpx dep at the CLI layer.
+    """Register through the one gateway function.
 
-    Returns (status, parsed_body). On non-2xx, parsed_body is the error
-    JSON payload (best-effort) so callers can surface gateway error text."""
-    data = encode_outbound_json(body, caller="onboard._post_json")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method=method,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            payload = json.loads(resp.read().decode("utf-8") or "{}")
-            return resp.status, payload
-    except urllib.error.HTTPError as exc:
-        try:
-            err_body = json.loads(exc.read().decode("utf-8") or "{}")
-        except Exception:
-            err_body = {"detail": str(exc)}
-        return exc.code, err_body
+    A missing connection is still raised as URLError so a redirect refusal
+    keeps the sentence the caller already matches. A refusal is raised with
+    the outcome attached, so the command can show it without the body.
+    """
+    result = operator_api.request_json(method, url, token, body, timeout=10)
+    if isinstance(result, operator_api._Refusal):
+        raise _ShownRefusal(result)
+    return _as_pair(result)
 
 
 def _get_json(url: str, token: str) -> tuple[int, dict]:
-    """GET counterpart to _post_json, same stdlib-only constraint. Best-effort:
-    any transport failure returns (0, {}) so a read in service of a write
-    never BLOCKS the write."""
-    req = urllib.request.Request(
-        url, method="GET",
-        headers={"Authorization": f"Bearer {token}"})
+    """GET counterpart. A read in service of a write never blocks the write:
+    no connection and any refusal become (0, {}) or (status, {})."""
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8") or "{}")
-    except urllib.error.HTTPError as exc:
-        try:
-            err_body = json.loads(exc.read().decode("utf-8") or "{}")
-        except Exception:
-            err_body = {"detail": str(exc)}
-        return exc.code, err_body
+        result = operator_api.request_json("GET", url, token, timeout=10)
     except Exception:
         return 0, {}
+    if isinstance(result, operator_api._Unreachable):
+        return 0, {}
+    if isinstance(result, operator_api._Refusal):
+        return result.status, {}
+    if isinstance(result, dict):
+        return 200, result
+    return 200, {}
 
 
 def _registry_is_bootstrap_window(status: int, payload: dict) -> bool:
@@ -955,53 +954,34 @@ def run_onboard(argv: list[str]) -> int:
              "defer_token_mint": defer_mint},
             token,
         )
+    except _ShownRefusal as exc:
+        shown = operator_api.present(exc.refusal, args.gateway, token)
+        if shown is None:
+            print_safe(
+                "swarph onboard: " + operator_api.asked_place(args.gateway),
+                file=sys.stderr,
+            )
+            return 2
+        stream, line = shown
+        if stream == "stderr":
+            print_safe("swarph onboard: " + line, file=sys.stderr)
+        else:
+            print_safe(line)
+        return 2
     except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
         print_safe(
-            "swarph onboard: " + asked_clause(args.gateway, client_reason(exc), token),
+            "swarph onboard: " + operator_api.asked_clause(
+                args.gateway, operator_api.client_reason(exc), token),
             file=sys.stderr,
         )
         return 2
     if status != 200:
-        # >>> #467b RUNG 3 — RE-RENDER THE BINDING 403 AT THE CALL SITE. <<<
-        # The resolver's refusal (above) catches the common shape, but it CANNOT
-        # catch every one: a raw token string does not self-identify as per-peer,
-        # so when $MESH_GATEWAY_TOKEN holds a PER-PEER value — cards #332/#333's
-        # exact misconfiguration, described sixty lines above the resolver — the
-        # target check has nothing to test and the caller sails past it.
-        #
-        # drop-on-meta-edge's point (#24311): a target check cannot fix that, but
-        # catching the 403 HERE covers every bypass path at once (--token-file,
-        # env, secrets.toml), needs no knowledge of the token's regime, and makes
-        # the friendly message UNCONDITIONAL rather than resolver-path-dependent.
-        #
-        # The bare gateway text names a binding rule and nothing else — not the
-        # verb, not which credential to use, not that the CLIENT is what needs
-        # changing. #468's house rule, applied client-side: a refusal must carry
-        # its escape.
-        if status == 403 and "caller-binding" in str(body):
-            print_safe(
-                f"swarph onboard: the gateway refused this credential for "
-                f"{canonical!r}.\n\n"
-                f"  {body}\n\n"
-                f"  The gateway binds POST /peers/register's `name` to the "
-                f"AUTHENTICATED caller,\n"
-                f"  so the token presented can register only the peer it "
-                f"authenticates as.\n"
-                f"  Onboarding another cell is an OPERATOR action.\n\n"
-                f"  Use an operator credential:\n"
-                f"      swarph onboard {canonical} --token-file <operator-token>\n\n"
-                f"  If $MESH_GATEWAY_TOKEN is set, CHECK ITS VALUE — a per-peer "
-                f"token stored\n"
-                f"  under that name authenticates as ONE cell and is the usual "
-                f"cause here\n"
-                f"  (cards #332/#333). To see which peer a token actually is:\n"
-                f"      curl -sH \"Authorization: Bearer <token>\" "
-                f"{args.gateway}/whoami\n",
-                file=sys.stderr,
-            )
-            return 2
+        # A stand-in for _post_json did not go through the function. The
+        # number and the address only: the body is the server's words.
         print_safe(
-            f"swarph onboard: gateway register failed: {status} {body}",
+            "swarph onboard: "
+            + operator_api.asked_place(args.gateway)
+            + f" {status}",
             file=sys.stderr,
         )
         return 2
