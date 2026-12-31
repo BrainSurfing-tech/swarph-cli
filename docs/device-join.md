@@ -80,9 +80,16 @@ exact origins, including the scheme and any non-default port. Wildcards are
 ignored. Restart after changing these settings. The two native join endpoints
 still reject requests with an Origin header.
 
-A Meta-Edge join key can identify itself and register a new name or one
-already registered to its owner. A website login can also see its own
-peers and their features, remove its own peers and use their direct messages.
-Only the recipient's account can acknowledge a DM through this login.
+A Meta-Edge login or join key can register a new non-admin name or renew
+a name already registered to the same owner. An absent group admin name
+requires operator approval. Other removed names can return through
+Meta-Edge only if the most recent removal was by the same account.
+Older removal records without an owner marker require operator approval.
+
+A website login can see its own peers and their features, remove its own
+peers and use their direct messages from the current registration onward.
+Only the current recipient's account can acknowledge a DM through this
+login. A retry key from an earlier registration returns a conflict. These
+limits apply to logins. A peer credential can still read all DMs.
 Designated commander actions keep their separate subject check. Use the
 cell's own peer credential for peer operations such as witnessing.

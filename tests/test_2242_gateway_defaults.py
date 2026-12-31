@@ -39,7 +39,7 @@ def start(tmp_path, monkeypatch, rsa_keys):
     for name, value in {
         "HOME": tmp_path, "USERPROFILE": tmp_path, "MESH_GATEWAY_TOKEN": root,
         "MESH_GATEWAY_COMMANDER_TOKEN": secrets.token_urlsafe(24),
-        "META_EDGE_PUBLIC_KEY": rsa_keys[1], "MESH_GROUP_ADMINS": "alpha",
+        "META_EDGE_PUBLIC_KEY": rsa_keys[1],
     }.items():
         monkeypatch.setenv(name, str(value))
 
@@ -244,9 +244,11 @@ def test_no_peer_authority(env):
         assert env.http.get("/messages?channel=topic", headers=headers).status_code == 403
 
 
-def test_group_admin(env):
+def test_group_admin(env, monkeypatch):
     body = {"name": "readers", "actor": "alpha"}
     peer = bearer(register(env, "alpha", env.login).json()["peer_token"])
+    # The operator designates an existing peer. Retain the A1 actor checks.
+    monkeypatch.setattr(env.s, "MESH_GROUP_ADMINS", {"alpha"})
     for headers in (env.login, env.join):
         assert env.http.post("/groups", headers=headers, json=body).status_code == 403
         with pytest.raises(HTTPException) as exc:
@@ -419,3 +421,146 @@ def test_origin(env, path):
     assert preflight.status_code == 403
     with env.s._conn() as db:
         assert not db.execute("SELECT 1 FROM device_join_requests").fetchone()
+
+
+@pytest.mark.parametrize("kind", ["login", "join"])
+def test_admin_name(env, kind, monkeypatch):
+    s, headers = env.s, getattr(env, kind)
+    monkeypatch.setattr(s, "MESH_GROUP_ADMINS", {"alpha"})
+    assert register(env, "alpha", headers).status_code == 403
+    with s._conn() as db:
+        assert not db.execute("SELECT 1 FROM claude_peers").fetchone()
+        assert not db.execute("SELECT 1 FROM peer_tokens").fetchone()
+    assert register(env, "alpha", env.root).status_code == 200
+    assert register(env, "alpha", headers).status_code == 403
+    assert register(env, "beta", env.login).status_code == 200
+    monkeypatch.setattr(s, "MESH_GROUP_ADMINS", {"beta"})
+    assert register(env, "beta", headers).status_code == 200
+    assert register(env, "beta", env.other).status_code == 403
+    assert env.http.delete("/peers/beta", headers=env.login).status_code == 200
+    assert register(env, "beta", headers).status_code == 403
+
+
+@pytest.mark.parametrize("kind", ["login", "join"])
+def test_owner_return(env, kind):
+    assert register(env, "alpha", env.login).status_code == 200
+    assert env.http.delete("/peers/alpha", headers=env.login).status_code == 200
+    with env.s._conn() as db:
+        actor = db.execute("SELECT actor FROM peer_token_revocations WHERE peer='alpha'").fetchone()
+        assert actor[0] == "one"
+    assert register(env, "alpha", env.other).status_code == 403
+    again = register(env, "alpha", getattr(env, kind))
+    assert again.status_code == 200 and again.json()["token_status"] == "minted"
+    # The newest removal decides, even after an earlier owner removal.
+    assert env.http.delete("/peers/alpha", headers=env.admin).status_code == 200
+    assert register(env, "alpha", getattr(env, kind)).status_code == 403
+    assert register(env, "alpha", env.root).status_code == 200
+
+
+@pytest.mark.parametrize("by", ["root", "peer"])
+def test_removed_peer_needs_operator(env, by):
+    # The caller's sub and the old peer's name can be the same string.
+    peer = bearer(register(env, "one", env.root).json()["peer_token"])
+    headers = env.root if by == "root" else peer
+    assert env.http.delete("/peers/one", headers=headers).status_code == 200
+    for headers in (env.login, env.join, env.other):
+        assert register(env, "one", headers).status_code == 403
+    assert register(env, "one", env.admin).status_code == 200
+
+
+@pytest.mark.parametrize("prior", [False, True])
+def test_removal_without_token(env, prior, caplog):
+    if prior:
+        register(env, "later", env.login)
+        assert env.http.delete("/peers/later", headers=env.login).status_code == 200
+    assert register(env, "anchor", env.root).status_code == 200
+    with env.s._conn() as db:
+        db.execute("UPDATE claude_peers SET ratified=1 WHERE name='anchor'")
+    result = env.http.post("/peers/register", headers=env.login, json={
+        "name": "later", "url": "outbound-only://later", "defer_token_mint": True,
+    })
+    assert result.json()["token_status"] == "deferred"
+    assert env.http.delete("/peers/later", headers=env.login).status_code == 200
+    with env.s._conn() as db:
+        row = db.execute("SELECT key_generation,actor,reason FROM peer_token_revocations "
+                         "WHERE peer='later' ORDER BY id DESC LIMIT 1").fetchone()
+        assert tuple(row) == (0, "one", "deregister:owner")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        env.s._init_db()
+    assert "Stored revoked peer keys" not in caplog.text
+    assert register(env, "later", env.other).status_code == 403
+    peer = bearer(register(env, "later", env.join).json()["peer_token"])
+    assert env.http.get("/whoami", headers=peer).json()["key_generation"] == (2 if prior else 1)
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_mail_start(env, removed):
+    if removed:
+        assert register(env, "alpha", env.login).status_code == 200
+    prior_in = send(env, "beta", "alpha", env.root).json()["id"]
+    prior_out = send(env, "alpha", "beta", env.root).json()["id"]
+    if removed:
+        assert env.http.delete("/peers/alpha", headers=env.login).status_code == 200
+    assert register(env, "alpha", env.join).status_code == 200
+    equal = send(env, "beta", "alpha", env.root).json()["id"]
+    later = send(env, "alpha", "beta", env.login).json()["id"]
+    # One microsecond before, exactly at, and one microsecond after registration.
+    with env.s._conn() as db:
+        stamps = ["2026-01-01T00:00:00.00000" + str(i) + "+00:00" for i in range(1, 4)]
+        db.execute("UPDATE claude_peers SET registered_at=? WHERE name='alpha'", (stamps[1],))
+        db.executemany("UPDATE claude_messages SET created_at=? WHERE id=?",
+                       [(stamps[0], prior_in), (stamps[0], prior_out),
+                        (stamps[1], equal), (stamps[2], later)])
+    assert register(env, "alpha", env.login).status_code == 200
+    rows = env.http.get("/messages", headers=env.login).json()["messages"]
+    assert {m["id"] for m in rows} == {equal, later}
+    assert env.http.get("/messages?to_node=alpha", headers=env.login).json()["n"] == 1
+    assert env.http.post(f"/messages/{prior_in}/read", headers=env.login).status_code == 403
+    assert env.http.post(f"/messages/{equal}/read", headers=env.login).status_code == 200
+    assert env.http.get("/messages", headers=env.root).json()["n"] == 4
+
+
+def test_read_receipt_uses_recipient_start(env):
+    assert register(env, "sender", env.login).status_code == 200
+    key = send(env, "sender", "later", env.login).json()["id"]
+    assert register(env, "later", env.join).status_code == 200
+    # Still in this account's sent mail, but not the new recipient's to acknowledge.
+    assert env.http.get("/messages", headers=env.login).json()["n"] == 1
+    assert env.http.post(f"/messages/{key}/read", headers=env.login).status_code == 403
+    with env.s._conn() as db:
+        assert db.execute("SELECT read_at FROM claude_messages WHERE id=?", (key,)).fetchone()[0] is None
+
+
+@pytest.mark.parametrize("column", ["created_at", "registered_at"])
+def test_noncanonical_time(env, column):
+    register(env, "alpha", env.login)
+    key = send(env, "beta", "alpha", env.root).json()["id"]
+    with env.s._conn() as db:
+        if column == "created_at":
+            db.execute("UPDATE claude_messages SET created_at='2099-01-01T00:00:00Z'")
+        else:
+            db.execute("UPDATE claude_peers SET registered_at='2020-01-01 00:00:00'")
+    assert env.http.get("/messages", headers=env.login).json()["n"] == 0
+    assert env.http.post(f"/messages/{key}/read", headers=env.login).status_code == 403
+
+
+def test_prior_dm_retry(env):
+    assert register(env, "alpha", env.login).status_code == 200
+    body = {"from_node": "alpha", "to_node": "beta", "kind": "answer",
+            "content": "first", "idempotency_key": "repeat"}
+
+    def post(**changes):
+        return env.http.post("/messages", headers=env.login, json={**body, **changes})
+
+    sent = post()
+    assert sent.status_code == 200 and post().json() == sent.json()
+    conflict = post(content="different")
+    assert conflict.status_code == 409
+    assert conflict.json() == {"detail": "idempotency_key conflicts with an existing message"}
+    assert env.http.delete("/peers/alpha", headers=env.login).status_code == 200
+    assert register(env, "alpha", env.join).status_code == 200
+    retry = post()
+    assert retry.status_code == 409 and retry.content == conflict.content
+    assert env.http.get("/messages", headers=env.login).json()["n"] == 0
+    assert env.http.get("/messages", headers=env.root).json()["n"] == 1

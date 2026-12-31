@@ -1107,6 +1107,21 @@ def _record_caller_binding_event(event_type: str, peer: str, *, field: str,
         log.warning("caller-binding telemetry write failed (%s); continuing", e)
 
 
+def _may_register_new_name(c, name: str, owner: str) -> bool:
+    """Called after proving absence under the registration write lock."""
+    if name in MESH_GROUP_ADMINS:
+        return False
+    # Actor alone is ambiguous: an operator or self removal records the
+    # peer's name, which could also be a user's sub. Trust only a matching
+    # owner removal. Older untyped removals require operator approval.
+    last = c.execute(
+        "SELECT actor, reason FROM peer_token_revocations "
+        "WHERE peer=? AND action='revoke' AND reason IN ('deregister','deregister:owner') "
+        "ORDER BY id DESC LIMIT 1", (name,),
+    ).fetchone()
+    return last is None or (last["reason"] == "deregister:owner" and last["actor"] == owner)
+
+
 def _check_caller_binding(auth: AuthContext, actor_value, *, field: str, site: str,
                           enforce_identity: bool = True, connection=None) -> None:
     """C2 canonical rule: the authenticated caller must match the actor-identity
@@ -1142,7 +1157,9 @@ def _check_caller_binding(auth: AuthContext, actor_value, *, field: str, site: s
             row = connection.execute(
                 "SELECT owner FROM claude_peers WHERE name = ?", (actor_value,)
             ).fetchone()
-            if (row is None and registering) or (row is not None and row["owner"] == owner):
+            if row is not None and row["owner"] == owner:
+                return
+            if row is None and registering and _may_register_new_name(connection, actor_value, owner):
                 return
         _deny_binding(auth, site, field, actor_value, connection=connection)
     if _is_operator(auth):
@@ -1260,7 +1277,6 @@ async def peers_register(req: PeerRegisterRequest,
         owner = ctx.owner
     elif ctx.kind == "user_identity":
         owner = ctx.user
-    now = _utcnow_iso()
     # R1 C1: mint-once per-peer token. Set only when a fresh token is minted
     # on this call; a re-register of a peer whose LIVE token still exists returns
     # peer_token=None + token_status='existing' and NEVER re-mints (re-minting
@@ -1285,6 +1301,9 @@ async def peers_register(req: PeerRegisterRequest,
             _check_caller_binding(ctx, req.name, field="register_mint_target",
                                   site="peers_register_mint", connection=c)
         try:
+            # Stamp a new registration only after acquiring the write lock.
+            # ON CONFLICT deliberately preserves the previous start time.
+            now = _utcnow_iso()
             c.execute(
                 """INSERT INTO claude_peers
                      (name, url, capabilities, registered_at, last_seen, ratified, owner)
@@ -1653,18 +1672,21 @@ async def peer_deregister(name: str, authorization: Optional[str] = Header(None)
             # purge, in the SAME txn. A crash between the revoke-insert and the
             # DELETEs leaves the token revoked (fail-closed); the audit row has
             # NO FK on peer so it survives the claude_peers/peer_tokens delete
-            # (schema rationale). actor=name (caller==name per the C2 ownership
-            # gate above), reason='deregister', no witness (self-action).
+            # (schema rationale). A deferred mint still needs a removal
+            # record. Generation zero is never issued and cannot advance
+            # the generation counter or count as a retained revoked key.
             now = _utcnow_iso()
-            gens = c.execute(
+            actor, reason = ((auth.user, "deregister:owner") if auth.kind == "user_identity"
+                             else (name, "deregister"))
+            gens = [row[0] for row in c.execute(
                 "SELECT key_generation FROM peer_tokens WHERE peer = ?", (name,)
-            ).fetchall()
-            for g in gens:
+            )]
+            for generation in gens or [0]:
                 c.execute(
                     "INSERT INTO peer_token_revocations "
                     "(peer, key_generation, action, actor, reason, witness_dm_id, created_at) "
-                    "VALUES (?, ?, 'revoke', ?, 'deregister', NULL, ?)",
-                    (name, g["key_generation"], name, now),
+                    "VALUES (?, ?, 'revoke', ?, ?, NULL, ?)",
+                    (name, generation, actor, reason, now),
                 )
             c.execute("DELETE FROM peer_tokens WHERE peer = ?", (name,))
             c.execute("DELETE FROM claude_peers WHERE name = ?", (name,))
@@ -2379,7 +2401,28 @@ class MessagePostRequest(BaseModel):
                                      "from content (B2). Accepted for compat.")
 
 
-def _message_post_response(message: sqlite3.Row) -> dict:
+def _during_registration(created_at, registered_at) -> bool:
+    """Compare only canonical _utcnow_iso stamps, including microseconds."""
+    try:
+        sent = datetime.fromisoformat(created_at)
+        start = datetime.fromisoformat(registered_at)
+    except (TypeError, ValueError):
+        return False
+    return (sent.tzinfo == start.tzinfo == timezone.utc
+            and sent.isoformat() == created_at and start.isoformat() == registered_at
+            and sent >= start)
+
+
+def _replay_dm(c, auth, message: sqlite3.Row, digest: str) -> dict:
+    matches = message["idempotency_digest"] == digest
+    if matches and auth.kind == "user_identity":
+        # Reuse the locked sender's current registration. A stale key must
+        # not return an earlier registration's message metadata.
+        row = c.execute("SELECT registered_at FROM claude_peers WHERE name=? AND owner=?",
+                        (message["from_node"], auth.user)).fetchone()
+        matches = row is not None and _during_registration(message["created_at"], row[0])
+    if not matches:
+        raise HTTPException(409, "idempotency_key conflicts with an existing message")
     return {"id": message["id"], "from_node": message["from_node"],
             "to_node": message["to_node"], "kind": message["kind"],
             "thread_id": message["thread_id"], "created_at": message["created_at"]}
@@ -2455,9 +2498,7 @@ async def message_post(req: MessagePostRequest,
         if req.idempotency_key is not None:
             existing = _find_idempotent_message(c, sender, req.idempotency_key)
         if existing is not None:
-            if existing["idempotency_digest"] != digest:
-                raise HTTPException(409, "idempotency_key conflicts with an existing message")
-            return _message_post_response(existing)
+            return _replay_dm(c, auth, existing, digest)
         try:
             cur = c.execute(
                 "INSERT INTO claude_messages (thread_id, from_node, to_node, kind, content, "
@@ -2474,9 +2515,7 @@ async def message_post(req: MessagePostRequest,
             existing = _find_idempotent_message(c, sender, req.idempotency_key)
             if existing is None:
                 raise
-            if existing["idempotency_digest"] != digest:
-                raise HTTPException(409, "idempotency_key conflicts with an existing message")
-            return _message_post_response(existing)
+            return _replay_dm(c, auth, existing, digest)
         # Bump from_node's last_seen — proves the peer was active enough to
         # write a DM at this timestamp. No-op for unknown peers (the UPDATE
         # filter never matches). Pre-existing field on claude_peers was only
@@ -2582,7 +2621,8 @@ async def message_list(request: Request,
         # Intersect every filter (including aliases) with the account's DMs
         # before ORDER BY/LIMIT. A correspondent need not be owned.
         clauses.append("EXISTS (SELECT 1 FROM claude_peers p WHERE p.owner = ? "
-                       "AND p.name IN (claude_messages.from_node, claude_messages.to_node))")
+                       "AND p.name IN (claude_messages.from_node, claude_messages.to_node) "
+                       "AND during_registration(claude_messages.created_at, p.registered_at))")
         params.append(auth.user)
     if channel:
         # CHANNEL READ (subscriber path). GATE: operator (shared token) OR a member
@@ -2618,6 +2658,8 @@ async def message_list(request: Request,
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     params.append(limit)
     with _conn() as c:
+        if auth.kind is not None:
+            c.create_function("during_registration", 2, _during_registration)
         rows = c.execute(
             f"SELECT id, thread_id, from_node, to_node, channel, mentions, kind, "
             f"content, related_task_id, created_at, read_at "
@@ -2643,8 +2685,13 @@ async def message_mark_read(msg_id: int,
     with _conn() as c, c:
         if auth.kind is not None:
             c.execute("BEGIN IMMEDIATE")
-            msg = c.execute("SELECT to_node FROM claude_messages "
-                            "WHERE id = ? AND channel IS NULL", (msg_id,)).fetchone()
+            # Visibility via the sender does not authorize the recipient's receipt.
+            c.create_function("during_registration", 2, _during_registration)
+            msg = c.execute(
+                "SELECT m.to_node FROM claude_messages m JOIN claude_peers p ON p.name=m.to_node "
+                "WHERE m.id=? AND m.channel IS NULL AND during_registration(m.created_at, p.registered_at)",
+                (msg_id,),
+            ).fetchone()
             _check_caller_binding(auth, msg["to_node"] if msg else None,
                                   field="to_node", site="message_mark_read", connection=c)
         cur = c.execute(
