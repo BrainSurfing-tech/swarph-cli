@@ -3022,16 +3022,31 @@ def run_cursor_print(cell: Cell, prompt: str, *, timeout: Optional[float] = None
     env = _cursor_env(cell)
     env.update(_git_identity_env(cell))
     try:
-        completed = proc_limit.call(subprocess.run, 
-            [binary, *argv[1:]],
-            cwd=str(cell.cwd),
-            env=env,
-            timeout=timeout,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-         role="command", site="spawn.3017")
+        if timeout is None:
+            # lasting: a cursor print with no caller limit runs until the agent exits
+            completed = subprocess.run(
+                [binary, *argv[1:]],
+                cwd=str(cell.cwd),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        else:
+            completed = proc_limit.call(
+                subprocess.run,
+                [binary, *argv[1:]],
+                cwd=str(cell.cwd),
+                env=env,
+                timeout=timeout,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                role="command",
+                site="spawn.3017",
+            )
     except subprocess.TimeoutExpired:
         return 124
     except OSError as exc:
