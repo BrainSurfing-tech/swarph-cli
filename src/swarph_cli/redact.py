@@ -297,19 +297,8 @@ _GLUED_PROVIDER_PREFIXES = (
     "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "xai-", "AIza", "xox", "AKIA", "ASIA",
 )
 
-# Two or more AWS keys glued to each other, and nothing else: one character is
-# checked on each side, never a whole run. A single key keeps its old layers.
-_GLUED_AWS_PAIR_RE = re.compile(r"(?<![A-Za-z0-9])(?:(?:AKIA|ASIA)[A-Z0-9]{16}){2,}(?![A-Z0-9])")
-
-
-def _replace_glued_aws_pairs(text: str) -> str:
-    # Card #2222 (point 3): cut every glued run of AWS keys whole, so no
-    # fragment of a key this run covers stays behind. Linear: one pass.
-    return _GLUED_AWS_PAIR_RE.sub(lambda m: _MARKERS["AWS_KEY"] * (len(m.group(0)) // 20), text)
-
 
 def _replace_glued_provider_keys(text: str, pattern=_GLUED_PROVIDER_RE) -> str:
-    text = _replace_glued_aws_pairs(text)
     if not any(prefix in text for prefix in _GLUED_PROVIDER_PREFIXES):
         return text
 
@@ -739,6 +728,7 @@ _LAYERS = (
     ("gcp at an edge", _known_secrets(_GCP_FINAL_RE, _MARKERS["GCP_API_KEY"])),
     # From here on only what stands between the markers of the layers above is replaced. That
     # cannot preempt, overlap or relabel an earlier replacement.
+    # Card #2222 named limit (point 3): two glued AWS keys stand as today - cutting the pair changes the right-context the neighbouring urlsafe layer sees, which can un-mask a value main hides, so no pair cut.
     ("glued key", _replace_glued_provider_keys),
 )
 # Card #1690. A new pattern goes here, not into one of those above, so that nothing they cut is

@@ -1,4 +1,4 @@
-"""Card #2222, round 2. Named limits (points 1-2) and the narrow AWS-pair repair (point 3).
+"""Card #2222, round 3. Three named limits, each pinned to TODAY's behaviour.
 
 Every secret here is invented at run time; no contiguous scanner-shaped literal
 sits in this file (fragments are joined below, so the login/key shapes the
@@ -7,8 +7,11 @@ scanner hunts never appear in a blob).
 Point 1: a value behind a key name glued to a flag stays today, including the
 PR-922 two-flag shape and the value behind two markers with or without a custom
 rule cutting the program name. Point 2: of two glued schemeless addresses the
-password of the SECOND stays after one run (a second run cuts it). Point 3: two
-or more glued AWS keys are cut whole by a one-character-each-side repair.
+password of the SECOND stays after one run (a second run cuts it). Point 3
+(round 3 decision, the repair goes out): two glued AWS keys stand as today -
+no pair cut - because cutting the pair changes the right-context the
+neighbouring urlsafe layer sees, which can un-mask a value main hides. The
+47-character neighbouring-value case below stays hidden in both contexts.
 """
 from __future__ import annotations
 
@@ -76,36 +79,36 @@ def test_a_second_run_cuts_the_uncovered_address():
     assert cut(out2) == out2
 
 
-# ── Point 3: glued AWS keys are cut whole ────────────────────────────────────
+# ── Point 3: glued AWS keys stand (named limit, no repair) ───────────────────
 
 def _key(body: str) -> str:
     assert len(body) == 16
     return K + body
 
 
-def test_two_glued_aws_keys_are_cut_whole():
+def test_two_glued_aws_keys_stand_as_today():
+    """Round 3: the pair stands - re-adding any pair cut turns this red."""
     first, second = _key("B2C3D4E5F6G7H8JK"), _key("K1L2M3N4P5Q6R7ST")
-    out = cut(first + second)
-    assert out == AWS * 2  # no fragment of either key stays
-    assert cut(out) == out
+    assert cut(first + second) == first + second
 
 
-def test_a_digit_edged_glued_pair_is_cut_whole():
-    """A digit before the second key used to cut it alone and strand the first."""
-    first, second = _key("B2C3D4E5F6G7H812"), _key("K1L2M3N4P5Q6R7ST")
-    out = cut(first + second)
-    assert out == AWS * 2
-    assert cut(out) == out
-
-
-def test_three_glued_aws_keys_are_cut_whole():
+def test_three_glued_aws_keys_stand_as_today():
     keys = (_key("B2C3D4E5F6G7H8JK"), _key("L2M3N4P5Q6R7STUV"), _key("V2W3X4Y5Z6A7BCDE"))
-    out = cut("".join(keys))
-    assert out == AWS * 3
-    assert all(key not in out for key in keys)
-    assert cut(out) == out
+    text = "".join(keys)
+    assert cut(text) == text
 
 
 def test_spaced_aws_keys_stay_cut():
     first, second = _key("B2C3D4E5F6G7H8JK"), _key("K1L2M3N4P5Q6R7ST")
     assert cut(first + " " + second) == f"{AWS} {AWS}"
+
+
+@pytest.mark.parametrize("prefix", ["", "user6@example.com:"])
+def test_a_glued_pair_does_not_unmask_a_neighbouring_value(prefix):
+    """Sec-daybreak's 47-character shape stays hidden in both contexts: cutting
+    the pair changes the right-context the neighbouring urlsafe layer sees,
+    which un-masks this value, so there is no pair cut. Invented values only."""
+    value = '6AzsDx5nLHH_' + 'hmb5H_UVCSeyY5jb30fk6OxsM8lacOMf-8T'
+    assert len(value) == 47
+    pair = ('AK' + 'IA' + 'QPHZJQGW9VLOVWVJ') + ('AK' + 'IA' + '01UYA4EOIRFTD25X')
+    assert value not in cut(prefix + value + '=' + pair)
