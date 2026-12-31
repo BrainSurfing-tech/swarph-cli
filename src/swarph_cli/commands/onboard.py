@@ -26,6 +26,7 @@ import argparse
 import json
 import os
 import pathlib
+import shlex
 import sys
 import tempfile
 import urllib.error
@@ -834,7 +835,12 @@ def run_onboard(argv: list[str]) -> int:
     # The PLAN's step 2 is logically subsumed by step 4 (the gateway
     # POST is the only persistent registry write). We surface it as a
     # planning/dry-run line for operator clarity.
-    capabilities = dict(_parse_capability(c) for c in args.capability) if args.capability else {
+    # Card #958. Without --capability the default is still can_claim_tasks true,
+    # which is what a new peer gets. A stored false is not overwritten by that
+    # default. An unreadable registry leaves out only that unasked default;
+    # every setting --capability names is still sent.
+    asked = [c for c in args.capability] if args.capability else []
+    capabilities = dict(_parse_capability(c) for c in asked) if asked else {
         "can_claim_tasks": True
     }
     print_safe(f"[2/6] prepare peer-registry row (caps={capabilities})")
@@ -868,11 +874,16 @@ def run_onboard(argv: list[str]) -> int:
     gstatus, gpayload = _get_json(f"{args.gateway}/peers/{canonical}", token)
     if gstatus == 200 and isinstance(gpayload.get("capabilities"), dict):
         stored_caps = gpayload["capabilities"]
+        if not asked and stored_caps.get("can_claim_tasks") is False:
+            capabilities.pop("can_claim_tasks", None)
         dropped = sorted(set(stored_caps) - set(capabilities))
         if dropped:
             capabilities = {**stored_caps, **capabilities}
             print_safe(f"      merged stored capability keys {dropped} into "
                        "the re-register — a partial payload replaces nothing")
+    elif gstatus != 404:
+        if not asked:
+            capabilities.pop("can_claim_tasks", None)
     # >>> #564-C: WHO IS THIS REGISTER FOR? <<< The same shared token serves
     # the operator and the bootstrapping cell, so the gateway cannot tell the
     # contexts apart from the credential — the CLIENT asserts it. Cell-context
@@ -890,6 +901,9 @@ def run_onboard(argv: list[str]) -> int:
     rstatus, rpayload = _get_json(f"{args.gateway}/peers", token)
     bootstrap_window = _registry_is_bootstrap_window(rstatus, rpayload)
     defer_mint = (not cell_context) and (not bootstrap_window)
+    # Set when the gateway reports capabilities_applied false and the user
+    # had asked for the setting with --capability. Named either way.
+    unapplied_exit = 0
     status, body = _post_json(
         f"{args.gateway}/peers/register",
         {"name": canonical, "url": peer_url, "capabilities": capabilities,
@@ -1040,6 +1054,32 @@ def run_onboard(argv: list[str]) -> int:
                 "      audited):\n"
                 "          swarph gateway bootstrap-ratify <orchestrator-peer>")
 
+    if isinstance(body, dict) and body.get("capabilities_applied") is False:
+        kept = body.get("capabilities") if isinstance(body.get("capabilities"), dict) else {}
+        absent = False
+        for key, value in capabilities.items():
+            sent = json.dumps(value, sort_keys=True)
+            held = json.dumps(kept.get(key), sort_keys=True)
+            if held != sent:
+                print_safe(
+                    f"      not taken: {key}={value!r} "
+                    f"(gateway kept {kept.get(key)!r})"
+                )
+                if asked and key not in kept:
+                    absent = True
+        if absent:
+            parts = ["swarph", "onboard", canonical, "--gateway", args.gateway]
+            for word in asked:
+                parts.extend(["--capability", word])
+            command = " ".join(shlex.quote(part) for part in parts)
+            print_safe(
+                "      nothing is stored yet; run this as that cell, "
+                "with the same --capability words, quoted for the shell:"
+            )
+            print_safe("      " + command)
+        if asked:
+            unapplied_exit = 1
+
     # ── Step 5: subscription auth check ──────────────────────────────
     print_safe("[5/6] verify_subscription_setup()")
     try:
@@ -1135,4 +1175,4 @@ def run_onboard(argv: list[str]) -> int:
         "      swarph guide doctrine\n"
         "  Authority: proven/docs/THE_TEN.md -- approved extract: card #866 post 42503.\n"
     )
-    return 0
+    return unapplied_exit
