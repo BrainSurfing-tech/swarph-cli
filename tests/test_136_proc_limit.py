@@ -366,7 +366,32 @@ def _git(repo: Path, *args: str, check: bool = True):
     )
 
 
-def test_hung_commit_a_clears_the_lock_and_the_child(tmp_path):
+@pytest.mark.skipif(sys.platform == "win32", reason="no ps there")
+@pytest.mark.parametrize("listed, code, expected", [
+    ("4242 4200\n4243 4242\n77 1\n", 0, [4242, 4243]),
+    ("4242 4200\n42", 0, []), ("4242 4200\n", 1, []), ("usage: ps\n", 0, []), ("", 0, []), ("1 2 3\n", 0, []),
+    ("-1 4200\n0 4200\n1 4200\n-4242 4200\nME 4200\n", 0, []),
+    (OSError("no ps"), 0, []), (subprocess.TimeoutExpired(["ps"], 5), 0, []),
+])
+def test_only_real_descendants_come_from_ps(monkeypatch, listed, code, expected):
+    """A pid of 0 or below is a whole group to os.kill, and half a list may name a wrong parent."""
+    def ps(argv, *, check=False, **k):
+        if isinstance(listed, Exception):
+            raise listed
+        done = subprocess.CompletedProcess(argv, code, listed.replace("ME", str(os.getpid())), "")
+        if check:
+            done.check_returncode()
+        return done
+
+    monkeypatch.setattr(proc_limit, "_proc_tree", lambda: False)
+    monkeypatch.setattr(proc_limit.subprocess, "run", ps)
+    assert proc_limit._descendants(4200) == expected
+
+
+@pytest.mark.parametrize("without_proc", [False, True])
+def test_hung_commit_a_clears_the_lock_and_the_child(tmp_path, monkeypatch, without_proc):
+    if without_proc:  # as on a Mac, where the descendants come from ps
+        monkeypatch.setattr(proc_limit, "_proc_tree", lambda: False)
     if sys.platform == "win32":
         pytest.skip(
             "Windows ends the process with a hard kill, so git cannot clear index.lock")
