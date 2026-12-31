@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from .api import asked_clause, request_json
+from .api import _Unreachable, asked_clause, asked_place, request_json
 from .config import (
     CONFIG_PATH,
     OperatorConfig,
@@ -129,7 +129,7 @@ def _api(
     body: dict | None = None,
 ):
     result = request_json(method, f"{gateway}{path}", token, body)
-    if isinstance(result, dict) and result.get("_http_status") == 0:
+    if isinstance(result, _Unreachable):
         detail = result.get("detail")
         print(
             "swarph-me: " + asked_clause(
@@ -137,6 +137,27 @@ def _api(
             file=sys.stderr,
         )
         raise SystemExit(1)
+    if isinstance(result, dict):
+        status = result.get("_http_status")
+        if isinstance(status, int) and status > 0:
+            if status in (401, 403, 429) or status >= 500:
+                if status in (401, 403):
+                    tail = f"{status} check the token and what this name may read"
+                else:
+                    tail = str(status)
+                print(f"swarph-me: {asked_place(gateway)} {tail}", file=sys.stderr)
+                raise SystemExit(1)
+            if status in (404, 409):
+                words = result.get("detail")
+                if isinstance(words, str):
+                    words = " ".join(words.split())
+                    if token:
+                        words = words.replace(token, "")
+                else:
+                    words = ""
+                if words:
+                    print(words)
+                raise SystemExit(1)
     return result
 
 

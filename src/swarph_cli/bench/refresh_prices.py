@@ -26,6 +26,7 @@ Read-only wrt the rest of swarph-cli: only ever writes the price cache.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import sys
@@ -118,11 +119,10 @@ def main() -> int:
     except urllib.error.HTTPError as e:
         print(f"refresh_prices: FETCH FAILED ({e}) — cache unchanged", file=sys.stderr)
         return 1
-    except urllib.error.URLError as e:
-        from swarph_cli.operator.api import asked_clause
-        reason = e.reason if isinstance(e.reason, str) else str(e.reason or "")
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+        from swarph_cli.operator.api import asked_clause, client_reason
         print(
-            "swarph bench prices: " + asked_clause(price_source_url(), reason),
+            "swarph bench prices: " + asked_clause(price_source_url(), client_reason(e)),
             file=sys.stderr,
         )
         return 1

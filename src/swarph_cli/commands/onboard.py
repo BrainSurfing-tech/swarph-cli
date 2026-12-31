@@ -27,6 +27,7 @@ import json
 import os
 import pathlib
 import secrets
+import http.client
 import shlex
 import sys
 import urllib.error
@@ -38,7 +39,7 @@ from swarph_cli import identity
 from swarph_cli import tokens
 from swarph_cli.console_safe import print_safe
 from swarph_cli.gateway_default import GatewayNotConfigured, env_gateway, require_gateway
-from swarph_cli.operator.api import asked_clause
+from swarph_cli.operator.api import asked_clause, client_reason
 from swarph_cli.redact import encode_outbound_json
 
 
@@ -954,10 +955,9 @@ def run_onboard(argv: list[str]) -> int:
              "defer_token_mint": defer_mint},
             token,
         )
-    except urllib.error.URLError as exc:
-        reason = exc.reason if isinstance(exc.reason, str) else str(exc.reason or "")
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
         print_safe(
-            "swarph onboard: " + asked_clause(args.gateway, reason, token),
+            "swarph onboard: " + asked_clause(args.gateway, client_reason(exc), token),
             file=sys.stderr,
         )
         return 2

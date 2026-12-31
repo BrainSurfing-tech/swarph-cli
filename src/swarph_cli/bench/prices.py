@@ -17,6 +17,7 @@ Public API:
 from __future__ import annotations
 
 import datetime
+import http.client
 import json
 import logging
 import os
@@ -148,7 +149,7 @@ def _fetch_into_cache() -> dict:
     except urllib.error.HTTPError as e:
         log.warning("llm price fetch failed (%s)", e)
         return {}
-    except urllib.error.URLError as e:
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
         _reach_problem = e
         return {}
     except Exception as e:

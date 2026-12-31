@@ -378,7 +378,7 @@ def _cmd_add(args) -> int:
 
 def _cmd_prices(args) -> int:
     from swarph_cli.bench import refresh_prices
-    from swarph_cli.operator.api import asked_clause
+    from swarph_cli.operator.api import asked_clause, client_reason
     prices_mod._reach_problem = None
     if args.refresh:
         rc = refresh_prices.main()
@@ -405,9 +405,9 @@ def _cmd_prices(args) -> int:
         price_log.propagate = was_propagating
     problem = prices_mod._reach_problem
     if problem is not None and not rows:
-        reason = problem.reason if isinstance(problem.reason, str) else str(problem.reason or "")
         print(
-            "swarph bench prices: " + asked_clause(refresh_prices.price_source_url(), reason),
+            "swarph bench prices: " + asked_clause(
+                refresh_prices.price_source_url(), client_reason(problem)),
             file=sys.stderr,
         )
         return 1

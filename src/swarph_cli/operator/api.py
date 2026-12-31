@@ -2,12 +2,81 @@
 
 from __future__ import annotations
 
+import http.client
 import importlib
 import json
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
+
+
+class _Unreachable(dict):
+    """A connection that produced no HTTP answer.
+
+    A server's JSON stays a plain dict, even when that JSON contains a
+    ``_http_status`` of 0. Only this subclass means there was no answer.
+    """
+
+
+def asked_place(url: str) -> str:
+    """``scheme://host:port`` with an IPv6 host in brackets.
+
+    No user, path, or query. A port outside 0-65535 is still named, and
+    this function does not raise for it.
+    """
+    try:
+        parts = urllib.parse.urlsplit(url or "")
+    except ValueError:
+        return "the gateway"
+    if parts.scheme == "file":
+        return "file"
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[1]
+    if not (parts.scheme and netloc):
+        return "the gateway"
+    try:
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return f"{parts.scheme}://{netloc}"
+    if not host:
+        return f"{parts.scheme}://{netloc}"
+    if ":" in host:
+        host = f"[{host}]"
+    if port is not None:
+        return f"{parts.scheme}://{host}:{port}"
+    return f"{parts.scheme}://{host}"
+
+
+def client_reason(exc: BaseException) -> str:
+    """Why there was no HTTP answer, in our words.
+
+    A redirect refusal keeps the sentence we already built. The bytes of a
+    status line, and a Location, are not copied.
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        return "cannot be reached"
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, str):
+            return reason
+        if isinstance(reason, TimeoutError):
+            return "timed out"
+        if isinstance(reason, (ConnectionResetError, BrokenPipeError)):
+            return "the connection closed"
+        text = str(reason or "")
+        if "://" in text:
+            return "cannot be reached"
+        return text or "cannot be reached"
+    if isinstance(exc, http.client.BadStatusLine):
+        return "the answer was not HTTP"
+    if isinstance(exc, (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError)):
+        return "the connection closed"
+    if isinstance(exc, TimeoutError):
+        return "timed out"
+    return "cannot be reached"
 
 
 def asked_clause(url: str, detail: str, *secrets: str) -> str:
@@ -18,16 +87,7 @@ def asked_clause(url: str, detail: str, *secrets: str) -> str:
     leaves out the other address. Any other text that contains a URL is
     replaced, so a server's address cannot be repeated.
     """
-    parts = urllib.parse.urlsplit(url or "")
-    if parts.scheme == "file":
-        place = "file"
-    elif parts.scheme and parts.hostname:
-        if parts.port is not None:
-            place = f"{parts.scheme}://{parts.hostname}:{parts.port}"
-        else:
-            place = f"{parts.scheme}://{parts.hostname}"
-    else:
-        place = "the gateway"
+    place = asked_place(url)
     text = " ".join((detail or "").split())
     for secret in secrets:
         if secret:
@@ -76,9 +136,10 @@ def request_json(
         except json.JSONDecodeError:
             parsed = {"detail": raw or str(exc)}
         if isinstance(parsed, dict):
-            parsed.setdefault("_http_status", exc.code)
+            parsed["_http_status"] = exc.code
             return parsed
         return {"detail": parsed, "_http_status": exc.code}
     except urllib.error.URLError as exc:
-        return {"detail": str(exc.reason if hasattr(exc, "reason") else exc),
-                "_http_status": 0}
+        return _Unreachable({"detail": client_reason(exc), "_http_status": 0})
+    except (http.client.HTTPException, OSError) as exc:
+        return _Unreachable({"detail": client_reason(exc), "_http_status": 0})
