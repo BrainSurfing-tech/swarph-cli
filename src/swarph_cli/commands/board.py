@@ -1779,6 +1779,8 @@ def _run_dev_extract(args, gw, token, self_name, aj, *, snapshot=None):
     # way as every other card-artifact project read (card row
     # carries project_id; the slug lives on GET /board/projects,
     # matched by id). Unresolvable -> None -> public only.
+    posting = args.card is not None and not args.print_only
+    post_safe = posting
     proj_slug = None
     if card:
         try:
@@ -1787,13 +1789,14 @@ def _run_dev_extract(args, gw, token, self_name, aj, *, snapshot=None):
             _rows = (_pdata if isinstance(_pdata, list)
                      else (_pdata or {}).get("projects", []))
             if _pst and 200 <= _pst < 300:
-                proj_slug = _de_mod.card_project_slug(card, _rows)
+                resolve = (_de_mod.posted_project_slug if posting else _de_mod.card_project_slug)
+                proj_slug = resolve(card, _rows)
         except Exception:
             proj_slug = None
     # card #1410 rework: entitlement resolves ONCE per run — the
     # runner's OWN direct execute grant on the card's project
     # (GET /peers/{peer}/grants, direct row only), or public only.
-    # Anything POSTED carries public rows only, whoever runs it.
+    # Posting keeps the same entitlement and projects private hits to locations.
     runner_name, runner_source = _resolve_self_with_source(
         args.self_name)
     entitled, _lvl, _via, _state = (False, None, None, "unavailable")
@@ -1804,13 +1807,13 @@ def _run_dev_extract(args, gw, token, self_name, aj, *, snapshot=None):
         card, proj_slug, entitled, _lvl, _via, _state,
         runner=runner_name, source=runner_source,
         gw_unreachable=gw_unreachable)
-    posting = args.card is not None and not args.print_only
-    post_safe = posting
     ex = _de_mod.build_extract(
         tokens=tokens, index_path=args.index,
         fed_report=args.fed_report, structurizr_ws=args.structurizr_ws,
         card=card, paths=paths, project_slug=proj_slug,
-        entitled=(entitled and not post_safe))
+        entitled=entitled, public_metadata_only=post_safe,
+        card_allowlist_path=(_de_mod.DEFAULT_POST_ALLOWLIST if post_safe
+                             else _de_mod.DEFAULT_CARD_ALLOWLIST))
     bibliography = None
     if card is not None:
         from swarph_cli.commands import dev_bibliography as bib

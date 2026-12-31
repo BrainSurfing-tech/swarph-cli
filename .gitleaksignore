@@ -7,3 +7,5 @@
 # in it today is still caught by generic-api-key.
 20d66e0ddc7d8e498413c88257160ebaa2c476ee:tests/test_cell_selfcheck.py:generic-api-key:1112
 20d66e0ddc7d8e498413c88257160ebaa2c476ee:tests/test_cell_selfcheck.py:generic-api-key:1115
+# card #2241: the bare words BEGIN PRIVATE KEY, repeated as a speed test of the filter; no key.
+47d978383a37c64dcd8f685b586492b8b004bf36:tests/test_2216_every_password.py:private-key:107
