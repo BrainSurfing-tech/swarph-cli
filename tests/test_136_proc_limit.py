@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -194,7 +195,7 @@ def waited_popen_without_a_timeout(text: str, rel: str) -> list[str]:
 def test_src_calls_have_a_timeout_or_a_reason():
     problems = []
     for path in sorted(SRC.rglob("*.py")):
-        rel = str(path.relative_to(SRC))
+        rel = path.relative_to(SRC).as_posix()
         text = _text(path)
         problems.extend(untimed_calls(text, rel))
         problems.extend(waited_popen_without_a_timeout(text, rel))
@@ -289,6 +290,12 @@ def test_a_patched_runner_still_sees_the_call():
 
 
 def _alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        proc = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        return str(pid) in (proc.stdout or "")
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -377,9 +384,14 @@ def test_hung_commit_a_clears_the_lock_and_the_child(tmp_path):
             ["git", "-C", str(repo), "commit", "-a", "-m", "x"],
             timeout=3, role="command", grace=1, check=True,
         )
-    assert not (repo / ".git" / "index.lock").exists()
+    deadline = time.monotonic() + 1.0
+    lock = repo / ".git" / "index.lock"
+    pid = int(pidfile.read_text(encoding="utf-8").strip())
+    while time.monotonic() < deadline and (lock.exists() or _alive(pid)):
+        time.sleep(0.05)
+    assert not lock.exists()
     assert pidfile.exists()
-    assert not _alive(int(pidfile.read_text(encoding="utf-8").strip()))
+    assert not _alive(pid)
     (repo / "g").write_text("z\n", encoding="utf-8")
     added = _git(repo, "add", "g")
     assert added.returncode == 0
@@ -442,7 +454,7 @@ def test_cleanup_asks_then_kills_and_does_not_raise(monkeypatch):
     proc_limit._reap(Proc(), 0.01)
     assert [pid for pid, _sig in killed] == [42, 42]
     assert killed[0][1] == proc_limit.signal.SIGTERM
-    assert killed[1][1] == proc_limit.signal.SIGKILL
+    assert killed[1][1] == getattr(proc_limit.signal, "SIGKILL", proc_limit.signal.SIGTERM)
 
     def boom(*_args, **_kwargs):
         raise OSError("no")
@@ -469,6 +481,9 @@ def test_main_prints_one_sentence_and_returns_124(capsys, monkeypatch):
     assert rc == 124
     assert "index.lock" in err
     assert "hard kill" in err
+    rounded = proc_limit.command_sentence(["git", "push"], 59.99997123994399)
+    assert "60s" in rounded
+    assert "59.999" not in rounded
 
 
 def test_helper_prints_nothing_on_a_limit(capsys):
@@ -519,13 +534,13 @@ def test_unknown_session_does_not_start_tmux_new(monkeypatch, capsys):
         watchdog.proc_limit, "call",
         lambda *args, **kwargs: started.append(args),
     )
-    assert watchdog._spawn_via_swarph("role", "sess") is False
+    assert watchdog._spawn_via_swarph("role", "sess") is None
     assert started == []
     assert "this tick given up" in capsys.readouterr().err
 
     monkeypatch.setattr(watchdog, "_tmux_session_exists", lambda name: True)
     monkeypatch.setattr(watchdog, "_tmux_kill_session", lambda name: None)
-    assert watchdog._spawn_via_swarph("role", "sess") is False
+    assert watchdog._spawn_via_swarph("role", "sess") is None
     assert started == []
     assert "tmux kill-session" in capsys.readouterr().err
 
@@ -557,7 +572,7 @@ def test_spawn_pin_limit_is_named_and_continues(monkeypatch, capsys):
     assert "the live pin was not recorded" in capsys.readouterr().err
 
 
-def test_highlight_push_limit_is_not_retried(tmp_path, monkeypatch):
+def test_highlight_push_limit_is_not_retried(tmp_path, monkeypatch, capsys):
     """Point 5: one hung push is not tried again."""
     import swarph_cli.commands.highlight as highlight
 
@@ -583,6 +598,7 @@ def test_highlight_push_limit_is_not_retried(tmp_path, monkeypatch):
         highlight.run_highlight(
             ["--local", "--cell", "t", "--timeline-dir", str(repo), "a note"])
     assert [c for c in calls if c and c[0] == "push"] == [("push", "origin", "main")]
+    assert "committed locally, NOT pushed" in capsys.readouterr().err
 
 
 def test_memory_sync_names_unpushed_commits(tmp_path, monkeypatch, capsys):
@@ -613,6 +629,8 @@ def test_memory_sync_names_unpushed_commits(tmp_path, monkeypatch, capsys):
             pushes.append(argv)
             return subprocess.CompletedProcess(argv, 0)
         if "rev-list" in argv:
+            assert "HEAD" in argv and "--remotes=origin" in argv
+            assert "@{upstream}" not in " ".join(str(part) for part in argv)
             return subprocess.CompletedProcess(argv, 0, stdout="2\n", stderr="")
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
@@ -641,7 +659,7 @@ def test_restart_limit_counts_failed_and_sudo_lasts(monkeypatch):
         raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
 
     monkeypatch.setattr(monitor.subprocess, "run", boom)
-    assert monitor._systemctl_run(["restart", "swarph-monitor@a.service"]) == 1
+    assert monitor._systemctl_run(["restart", "swarph-monitor@a.service"]) is None
     assert proc_limit.SYSTEMCTL_RESTART_S == 120
     spawn = (SRC / "swarph_cli/commands/spawn.py").read_text(encoding="utf-8")
     assert spawn.count(
@@ -662,7 +680,7 @@ def test_systemctl_probe_limit_does_not_crash(monkeypatch):
     monkeypatch.setattr(monitor.subprocess, "run", boom)
     monkeypatch.setattr(monitor, "_partition_units", lambda name: (["u.service"], ["other.service"]))
     cause = monitor._classify_drain_failure("cell", "absent", hb={"pid": 1})
-    assert cause == "supervisor_absent"
+    assert cause == "unknown"
 
 
 def test_dreaming_limit_returns_4(monkeypatch, capsys, tmp_path):
@@ -700,3 +718,462 @@ def test_listing_limit_skips_the_pass(monkeypatch, tmp_path, capsys):
     assert wake.main(["--dry-run"]) == 0
     assert "listing unreadable; pass skipped" in capsys.readouterr().out
     assert not state.exists()
+
+
+def test_proc_status_is_read_as_utf8():
+    source = Path(proc_limit.__file__).read_text(encoding="utf-8")
+    assert 'encoding="utf-8", errors="replace"' in source
+    assert 'encoding="ascii"' not in source
+
+
+def test_an_interrupt_still_reaps(monkeypatch):
+    reaped = []
+
+    def reap(proc, grace):
+        reaped.append(proc.pid)
+
+    class Proc:
+        pid = 7
+
+        def communicate(self, timeout=None, input=None):
+            raise KeyboardInterrupt()
+
+    monkeypatch.setattr(proc_limit, "_reap", reap)
+    monkeypatch.setattr(proc_limit.subprocess, "Popen", lambda *args, **kwargs: Proc())
+    with pytest.raises(KeyboardInterrupt):
+        proc_limit._run_bounded(["echo"], timeout=1, grace=0.1)
+    assert reaped == [7]
+
+
+def _highlight_git(calls, pull="ok", push="ok", abort="ok"):
+    seen = {"pulls": 0}
+
+    def fake_git(repo_arg, *args, check=False):
+        calls.append(args)
+        if args[:1] == ("push",):
+            if push == "limit":
+                raise subprocess.TimeoutExpired(["git", "push"], 180)
+            if push == "miss":
+                return subprocess.CompletedProcess(["git", *args], 1, "", "")
+        if args[:2] == ("pull", "--rebase"):
+            seen["pulls"] += 1
+            if pull == "limit" or (pull == "retry" and seen["pulls"] >= 2):
+                raise subprocess.TimeoutExpired(["git", "pull", "--rebase"], 180)
+        if args[:2] == ("rebase", "--abort") and abort == "limit":
+            raise subprocess.TimeoutExpired(["git", "rebase", "--abort"], 60)
+        stdout = ""
+        if args[:1] == ("rev-parse",) and "--is-inside-work-tree" in args:
+            stdout = "true\n"
+        elif "--abbrev-ref" in args:
+            stdout = "main\n"
+        elif args[:1] == ("remote",):
+            stdout = "https://example.invalid/timeline.git\n"
+        return subprocess.CompletedProcess(["git", *args], 0, stdout, "")
+
+    return fake_git
+
+
+def test_a_hanging_pull_aborts_then_raises(tmp_path, monkeypatch):
+    import swarph_cli.commands.highlight as highlight
+
+    calls = []
+    monkeypatch.setattr(highlight, "_git", _highlight_git(calls, pull="limit", abort="limit"))
+    with pytest.raises(subprocess.TimeoutExpired) as caught:
+        highlight.run_highlight(
+            ["--local", "--cell", "t", "--timeline-dir", str(tmp_path / "timeline"), "a note"])
+    assert ("rebase", "--abort") in calls
+    assert not any(c and c[0] == "add" for c in calls)
+    assert "pull" in caught.value.cmd
+
+
+def test_a_hanging_pull_in_the_push_retry_aborts_once(tmp_path, monkeypatch):
+    import swarph_cli.commands.highlight as highlight
+
+    calls = []
+    monkeypatch.setattr(
+        highlight, "_git", _highlight_git(calls, pull="retry", push="miss", abort="ok"))
+    with pytest.raises(subprocess.TimeoutExpired):
+        highlight.run_highlight(
+            ["--local", "--cell", "t", "--timeline-dir", str(tmp_path / "timeline"), "a note"])
+    assert calls.count(("rebase", "--abort")) == 1
+    assert calls.count(("push", "origin", "main")) == 1
+
+
+def test_a_limit_on_the_diff_still_strips_the_line(tmp_path, monkeypatch):
+    import swarph_cli.commands.highlight as highlight
+
+    if shutil.which("git") is None:
+        pytest.skip("git is not on PATH")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "config", "commit.gpgsign", "false")
+    (repo / "TIMELINE.md").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "TIMELINE.md")
+    _git(repo, "commit", "-m", "base")
+    line = "2026-12-31T00:00Z · t · extra\n"
+    with (repo / "TIMELINE.md").open("a", encoding="utf-8") as fh:
+        fh.write(line)
+    real = highlight._git
+
+    def wrapped(repo_arg, *args, check=False):
+        if args and args[0] == "diff":
+            raise subprocess.TimeoutExpired(["git", *args], 60)
+        return real(repo_arg, *args, check=check)
+
+    monkeypatch.setattr(highlight, "_git", wrapped)
+    highlight._revert_append(repo, line)
+    assert line not in (repo / "TIMELINE.md").read_text(encoding="utf-8")
+
+
+def test_an_unknown_ahead_count_still_pushes(tmp_path, monkeypatch, capsys):
+    import swarph_cli.commands.memory_sync as memory_sync
+
+    cell = type("Cell", (), {})()
+    cell.provider = "claude"
+    cell.role = "t"
+    cell.cwd = tmp_path
+    cell.assisted_memory = {"enabled": True, "repo": "https://example.invalid/m.git"}
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".gitignore").write_text("secrets/\n", encoding="utf-8")
+    monkeypatch.setattr(memory_sync, "load_cell", lambda path: cell)
+    monkeypatch.setattr(
+        memory_sync, "get_checkpoints_config",
+        lambda _cell: type("Cfg", (), {"enabled": False})(),
+    )
+    monkeypatch.setattr(memory_sync, "_clone_if_missing", lambda url, dest: True)
+    monkeypatch.setattr(memory_sync, "_get_files_to_sync", lambda _cell: [])
+    monkeypatch.setattr(memory_sync, "get_memory_repo_path", lambda _cell: repo)
+    monkeypatch.setattr(memory_sync, "MEMBRANES", {})
+    pushes = []
+
+    def unknown(runner, argv, **kwargs):
+        if "rev-list" in argv:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="no upstream")
+        if "push" in argv:
+            pushes.append(argv)
+            raise subprocess.CalledProcessError(1, argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(memory_sync.proc_limit, "call", unknown)
+    assert memory_sync.run_memory_sync([str(tmp_path / "cell.yaml")]) == 1
+    err = capsys.readouterr().err
+    assert "unknown" in err
+    assert pushes
+
+
+def test_unit_exists_limit_is_not_absent(monkeypatch):
+    import swarph_cli.commands.monitor as monitor
+
+    def boom(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, 30)
+
+    monkeypatch.setattr(monitor.subprocess, "run", boom)
+    with pytest.raises(subprocess.TimeoutExpired):
+        monitor._unit_exists("swarph-monitor@c.service")
+
+
+def test_unit_exists_loadstate_limit_is_not_absent(monkeypatch):
+    import swarph_cli.commands.monitor as monitor
+
+    calls = {"n": 0}
+
+    def run(argv, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        raise subprocess.TimeoutExpired(argv, 30)
+
+    monkeypatch.setattr(monitor.subprocess, "run", run)
+    with pytest.raises(subprocess.TimeoutExpired):
+        monitor._unit_exists("swarph-monitor@c.service")
+
+
+def test_partition_limit_is_unknown(monkeypatch):
+    import swarph_cli.commands.monitor as monitor
+
+    def boom(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, 30)
+
+    monkeypatch.setattr(monitor.subprocess, "run", boom)
+    cause = monitor._classify_drain_failure("cell", "absent", hb={"pid": 1})
+    assert cause == "unknown"
+
+
+def test_unit_identity_limit_is_unknown(monkeypatch):
+    import swarph_cli.commands.monitor as monitor
+
+    def run(argv, **kwargs):
+        if "list-units" in argv:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="other.service loaded active running\n", stderr="")
+        raise subprocess.TimeoutExpired(argv, 30)
+
+    monkeypatch.setattr(monitor.subprocess, "run", run)
+    cause = monitor._classify_drain_failure("cell", "absent", hb=None)
+    assert cause == "unknown"
+
+
+def test_heartbeat_limit_registers_degraded_unknown(monkeypatch, capsys, tmp_path):
+    import argparse
+
+    import swarph_cli.commands.monitor as monitor
+
+    info = {
+        "self": "lonely",
+        "state_dir": str(tmp_path),
+        "configured_sinks": [],
+        "sinks": [],
+        "pidfile_status": "absent",
+        "poll_s": 30,
+        "pid": None,
+        "emits_heartbeat": None,
+        "started_at": None,
+    }
+    monkeypatch.setattr(monitor, "_collect", lambda args: info)
+    monkeypatch.setattr(monitor, "_register_capabilities", lambda *args: 0)
+
+    def boom(*args, **kwargs):
+        raise subprocess.TimeoutExpired(["systemctl"], 30)
+
+    monkeypatch.setattr(monitor, "_classify_drain_failure", boom)
+    rc = monitor._cmd_heartbeat_check(argparse.Namespace(
+        self_name="lonely", stale_after_s=None, gateway="", token_file=None))
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "DEGRADED cause=unknown" in err
+
+
+def test_restart_limit_says_no_answer_yet(monkeypatch, capsys, tmp_path):
+    import argparse
+
+    import swarph_cli.commands.monitor as monitor
+
+    monkeypatch.setattr(monitor, "_installed_build", lambda: ("0", "p", "t"))
+    monkeypatch.setattr(
+        monitor, "_supervised_monitor_units",
+        lambda: [("alpha", "swarph-monitor@alpha.service")])
+    monkeypatch.setattr(monitor.mesh, "pidfile_status", lambda path: ("stale", {}))
+    monkeypatch.setattr(monitor, "_systemctl_run", lambda args: None)
+    rc = monitor._cmd_reexec_on_change(argparse.Namespace(
+        state_root=str(tmp_path), apply=True, stagger_s=0))
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "no answer yet, the restart may still finish" in out
+    assert "rc=1" not in out
+    assert "systemctl rc=" not in out
+
+
+def test_list_units_limit_says_did_not_answer(monkeypatch):
+    import swarph_cli.commands.monitor as monitor
+
+    def boom(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, 30)
+
+    monkeypatch.setattr(monitor.subprocess, "run", boom)
+    with pytest.raises(RuntimeError, match="did not answer") as caught:
+        monitor._supervised_monitor_units()
+    assert "cannot list" not in str(caught.value)
+
+
+def test_show_execstart_limit_stays_none(monkeypatch):
+    """monitor.py:1871 is older than this PR. A limit still returns None."""
+    import swarph_cli.commands.monitor as monitor
+
+    def boom(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, 10)
+
+    monkeypatch.setattr(monitor.subprocess, "run", boom)
+    assert monitor._peer_from_monitor_unit("swarph-monitor-bespoke.service") is None
+
+
+def test_protocol_limit_finishes_like_a_failure(tmp_path, monkeypatch):
+    import swarph_cli.commands.protocol_handler as ph
+
+    calls = {"n": 0}
+
+    def boom(runner, argv, **kwargs):
+        calls["n"] += 1
+        raise subprocess.TimeoutExpired(argv, 60)
+
+    monkeypatch.setattr(ph.proc_limit, "call", boom)
+    notes = []
+    rc = ph.install_protocol_handler(
+        applications_dir=tmp_path,
+        swarph_bin="/usr/bin/swarph",
+        platform_system="Linux",
+        out=notes.append,
+    )
+    text = "\n".join(notes)
+    assert rc == 0
+    assert calls["n"] == 1
+    assert "did not answer in time" in text
+    assert "registered swarph://" in text
+    assert (tmp_path / ph._DESKTOP_FILENAME).exists()
+
+    calls["n"] = 0
+
+    def second(runner, argv, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return subprocess.CompletedProcess(argv, 0)
+        raise subprocess.TimeoutExpired(argv, 60)
+
+    monkeypatch.setattr(ph.proc_limit, "call", second)
+    notes = []
+    rc = ph.install_protocol_handler(
+        applications_dir=tmp_path,
+        swarph_bin="/usr/bin/swarph",
+        platform_system="Linux",
+        out=notes.append,
+    )
+    text = "\n".join(notes)
+    assert rc == 0
+    assert "update-desktop-database did not answer in time" in text
+    assert "registered swarph://" in text
+
+    notes = []
+    monkeypatch.setattr(ph.proc_limit, "call", boom)
+    rc = ph.status_protocol_handler(
+        applications_dir=tmp_path, platform_system="Linux", out=notes.append)
+    text = "\n".join(notes)
+    assert rc == 0
+    assert "did not answer in time" in text
+    assert "unavailable" not in text
+
+    notes = []
+    rc = ph.remove_protocol_handler(
+        applications_dir=tmp_path, platform_system="Linux", out=notes.append)
+    text = "\n".join(notes)
+    assert rc == 0
+    assert "did not answer in time" in text
+    assert not (tmp_path / ph._DESKTOP_FILENAME).exists()
+
+
+def test_install_service_limit_returns_5(tmp_path, monkeypatch, capsys):
+    import argparse
+
+    import swarph_cli.commands.watchdog as watchdog
+
+    unit_dir = tmp_path / "systemd"
+    default_dir = tmp_path / "default"
+    unit_dir.mkdir()
+    default_dir.mkdir()
+    monkeypatch.setattr(watchdog, "_SYSTEMD_UNIT_DIR", unit_dir)
+    monkeypatch.setattr(watchdog, "_SYSTEMD_DEFAULT_DIR", default_dir)
+    monkeypatch.setattr(watchdog.os, "geteuid", lambda: 0)
+    monkeypatch.delenv("MESH_GATEWAY_TOKEN", raising=False)
+
+    def boom(runner, argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, 60)
+
+    monkeypatch.setattr(watchdog.proc_limit, "call", boom)
+    rc = watchdog.run_install_service(argparse.Namespace(cell="t", dry_run=False))
+    err = capsys.readouterr().err
+    assert rc == 5
+    assert "did not answer in time" in err
+    assert "unit files are written" in err
+    assert "installed + enabled" not in err
+    assert any(unit_dir.iterdir())
+
+
+def test_an_unknown_spawn_is_not_counted_as_a_respawn(tmp_path, monkeypatch):
+    import argparse
+
+    import swarph_cli.commands.watchdog as watchdog
+
+    log = tmp_path / "watchdog.log"
+    args = argparse.Namespace(
+        no_respawn=False, a2_respawn_window_sec=3600, a2_max_respawns=3, notify_peer=None)
+    monkeypatch.setattr(watchdog, "_spawn_via_swarph", lambda role, sess: None)
+    rc = watchdog._escalate_a2(
+        args, {}, log, "role", "sess", tmp_path / "a1", tmp_path / "model",
+        "process_dead", False)
+    hist = watchdog._history_path(log, "role", "sess", "a2-respawns")
+    assert rc == 4
+    assert not hist.exists()
+    monkeypatch.setattr(watchdog, "_spawn_via_swarph", lambda role, sess: False)
+    rc = watchdog._escalate_a2(
+        args, {}, log, "role", "sess", tmp_path / "a1", tmp_path / "model",
+        "process_dead", False)
+    assert rc == 4
+    assert hist.exists()
+
+
+def test_tmux_session_limit_is_not_no_session(monkeypatch):
+    import swarph_cli.commands.watchdog as watchdog
+
+    def boom(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, 5)
+
+    monkeypatch.setattr(watchdog.subprocess, "run", boom)
+    assert watchdog._tmux_session_exists("sess") is None
+
+
+def test_main_catches_a_limit(capsys, monkeypatch):
+    import swarph_cli.main as mainmod
+
+    def boom(argv=None):
+        raise subprocess.TimeoutExpired(["git", "status"], 60)
+
+    monkeypatch.setattr(mainmod, "_main_dispatch", boom)
+    assert mainmod.main(["status"]) == 124
+    assert "timed out after 60s" in capsys.readouterr().err
+
+
+def test_mcp_wait_has_a_limit(monkeypatch):
+    import swarph_cli.commands.identity_provision as ident
+
+    waited = {}
+
+    class Proc:
+        def __init__(self):
+            self.stdin = type("In", (), {"write": lambda *a, **k: None, "flush": lambda *a, **k: None})()
+            self.stdout = iter(())
+
+        def kill(self):
+            return None
+
+        def wait(self, timeout=None):
+            waited["timeout"] = timeout
+            return 0
+
+    class Timer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            return None
+
+        def cancel(self):
+            return None
+
+    monkeypatch.setattr(ident.subprocess, "Popen", lambda *a, **k: Proc())
+    monkeypatch.setattr(ident.threading, "Timer", Timer)
+    with pytest.raises(ident.Refused):
+        with ident._mcp(["swarph", "mcp-server"], {}):
+            pass
+    assert waited.get("timeout") == 5
+
+
+def test_index_check_runs_by_path_without_the_package(tmp_path):
+    script = SRC / "swarph_cli" / "dreaming" / "index_check.py"
+    mem = tmp_path / "mem"
+    mem.mkdir()
+    (mem / "MEMORY.md").write_text("# m\n", encoding="utf-8")
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp_path),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    proc = subprocess.run(
+        [sys.executable, "-S", str(script), f"--mem-dir={mem}"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=env, cwd=str(tmp_path),
+    )
+    assert proc.returncode in (0, 1)
+    assert "ModuleNotFoundError" not in (proc.stderr or "")
+    assert "swarph_cli" not in (proc.stderr or "")

@@ -1028,7 +1028,7 @@ def _tmux_kill_session(name: str) -> Optional[bool]:
         return False
 
 
-def _spawn_via_swarph(role: str, tmux_session: str) -> bool:
+def _spawn_via_swarph(role: str, tmux_session: str) -> Optional[bool]:
     """A2 escalation: kill stale tmux + respawn via `swarph spawn`.
 
     Reuses sidecar UUID (R5 fix) so fresh sibling takes over the same
@@ -1038,11 +1038,11 @@ def _spawn_via_swarph(role: str, tmux_session: str) -> bool:
     exists = _tmux_session_exists(tmux_session)
     if exists is None:
         print("timeout: tmux has-session; this tick given up", file=sys.stderr)
-        return False
+        return None
     if exists:
         if _tmux_kill_session(tmux_session) is None:
             print("timeout: tmux kill-session; this tick given up", file=sys.stderr)
-            return False
+            return None
 
     swarph_bin = os.environ.get("SWARPH_BIN", "swarph")
     spawn_cmd = (
@@ -1308,8 +1308,9 @@ def _escalate_a2(
         )
         _log_event(log_path, "a2_circuit_open", diag, verbose)
         return 6
-    _append_event(respawn_hist, now, recent)
     spawn_ok = _spawn_via_swarph(role, tmux_session)
+    if spawn_ok is not None:
+        _append_event(respawn_hist, now, recent)
     diag["spawn_ok"] = spawn_ok
     _notify_peer_event(
         args, role, "a2_respawn",
@@ -2126,6 +2127,12 @@ def run_install_service(args: argparse.Namespace) -> int:
             ["systemctl", "enable", "--now", timer_name],
             check=True,
          timeout=proc_limit.COMMAND_S, role="command", site="watchdog.2105")
+    except subprocess.TimeoutExpired:
+        print(
+            "ERROR: systemctl did not answer in time (unknown); the unit files are written",
+            file=sys.stderr,
+        )
+        return 5
     except (subprocess.CalledProcessError, FileNotFoundError) as exc:
         print(f"ERROR: systemctl failed: {exc}", file=sys.stderr)
         return 5

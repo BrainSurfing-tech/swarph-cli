@@ -179,20 +179,25 @@ def _run_checkpoint_maintenance(cell: Cell) -> None:
         print(f"swarph memory-sync: checkpoints rotation skipped: {exc}", file=sys.stderr)
 
 
-def _commits_ahead(repo_dir: Path) -> int:
-    """Commits on HEAD that the upstream does not have. 0 when there is no upstream."""
+def _commits_ahead(repo_dir: Path) -> Optional[int]:
+    """Commits on HEAD that origin does not have.
+
+    None means the count was not read. That is not zero. The caller still
+    tries the push. A limit leaves this function still raised.
+    """
     proc = proc_limit.call(
         subprocess.run,
-        ["git", "-C", str(repo_dir), "rev-list", "--count", "@{upstream}..HEAD"],
+        ["git", "-C", str(repo_dir), "rev-list", "--count",
+         "HEAD", "--not", "--remotes=origin"],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
         timeout=proc_limit.GIT_LOCAL_S, role="command", site="memory_sync.ahead",
     )
     if proc.returncode != 0:
-        return 0
+        return None
     try:
         return int((proc.stdout or "0").strip() or "0")
     except ValueError:
-        return 0
+        return None
 
 
 def _push_main(repo_dir: Path) -> None:
@@ -342,11 +347,16 @@ def run_memory_sync(argv: list[str]) -> int:
             _push_main(repo_dir)
         except subprocess.CalledProcessError:
             return 1
-    elif _commits_ahead(repo_dir):
-        print("swarph memory-sync: commits are not pushed", file=sys.stderr)
-        try:
-            _push_main(repo_dir)
-        except subprocess.CalledProcessError:
-            return 1
+    else:
+        ahead = _commits_ahead(repo_dir)
+        if ahead is None or ahead:
+            if ahead is None:
+                print("swarph memory-sync: the unpushed count is unknown", file=sys.stderr)
+            else:
+                print("swarph memory-sync: commits are not pushed", file=sys.stderr)
+            try:
+                _push_main(repo_dir)
+            except subprocess.CalledProcessError:
+                return 1
 
     return 0

@@ -224,6 +224,12 @@ def _register_scheme(apps_dir: Path, out) -> None:
             f"{_DESKTOP_FILENAME} {_SCHEME}` manually."
         )
         return
+    except subprocess.TimeoutExpired:
+        out(
+            "note: xdg-mime default did not answer in time (unknown); "
+            ".desktop written anyway."
+        )
+        return
     except subprocess.CalledProcessError as exc:
         out(f"note: xdg-mime default failed ({exc}); .desktop written anyway.")
         return
@@ -237,6 +243,11 @@ def _register_scheme(apps_dir: Path, out) -> None:
         out(
             "note: update-desktop-database not found — registration may need a "
             "re-login to take effect."
+        )
+    except subprocess.TimeoutExpired:
+        out(
+            "note: update-desktop-database did not answer in time (unknown); "
+            "continuing."
         )
     except subprocess.CalledProcessError as exc:
         out(f"note: update-desktop-database failed ({exc}); continuing.")
@@ -268,6 +279,8 @@ def status_protocol_handler(
              timeout=proc_limit.COMMAND_S, role="command", site="protocol_handler.262")
             current = res.stdout.strip()
             out(f"xdg-mime default for {_SCHEME}: {current or '(none)'}")
+        except subprocess.TimeoutExpired:
+            out(f"xdg-mime query for {_SCHEME}: did not answer in time (unknown)")
         except (FileNotFoundError, subprocess.CalledProcessError):
             out(f"xdg-mime query for {_SCHEME}: unavailable")
 
@@ -302,6 +315,8 @@ def remove_protocol_handler(
                 ["update-desktop-database", str(apps_dir)],
                 check=True,
              timeout=proc_limit.COMMAND_S, role="command", site="protocol_handler.300")
+        except subprocess.TimeoutExpired:
+            out("note: update-desktop-database did not answer in time (unknown).")
         except (FileNotFoundError, subprocess.CalledProcessError):
             pass
 

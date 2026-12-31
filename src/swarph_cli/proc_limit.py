@@ -33,7 +33,11 @@ def command_text(argv) -> str:
 
 
 def command_sentence(argv, seconds) -> str:
-    return f"{command_text(argv)} timed out after {seconds}s and did not finish."
+    try:
+        shown = int(round(float(seconds)))
+    except (TypeError, ValueError):
+        shown = seconds
+    return f"{command_text(argv)} timed out after {shown}s and did not finish."
 
 
 def command_is_git(argv) -> bool:
@@ -74,7 +78,7 @@ def _descendants(pid: int) -> list[int]:
         if not entry.isdigit():
             continue
         try:
-            with open(f"/proc/{entry}/status", encoding="ascii") as fh:
+            with open(f"/proc/{entry}/status", encoding="utf-8", errors="replace") as fh:
                 status = fh.read()
         except OSError:
             continue
@@ -128,8 +132,9 @@ def _reap(proc: subprocess.Popen, grace: float) -> None:
                 pids.extend(_descendants(proc.pid))
             except Exception:
                 pass
+        sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
         for pid in dict.fromkeys(pids):
-            _end(pid, signal.SIGKILL)
+            _end(pid, sigkill)
         try:
             proc.communicate(timeout=1)
         except Exception:
@@ -158,7 +163,7 @@ def _run_bounded(argv, *, timeout, grace, **kwargs):
     proc = subprocess.Popen(argv, **popen_kwargs)
     try:
         stdout, stderr = proc.communicate(input=data, timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except BaseException:
         _reap(proc, grace)
         raise
     if check and proc.returncode != 0:

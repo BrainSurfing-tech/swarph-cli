@@ -1298,15 +1298,20 @@ def _classify_drain_failure(self_name: str, pidfile_status: str,
         # supervisor catches this; it is exactly what A/B exist to catch.
         return "silent_hang"
 
-    units, unattributable = _partition_units(self_name)
+    try:
+        units, unattributable = _partition_units(self_name)
+    except subprocess.TimeoutExpired:
+        return "unknown"
     for unit in units:
         try:
             probe = proc_limit.call(subprocess.run, 
                 ["systemctl", "is-active", unit], capture_output=True, text=True,
                 encoding="utf-8", errors="replace",
              timeout=proc_limit.LOOP_S, role="loop", site="monitor.1302")
-        except (OSError, subprocess.TimeoutExpired):
+        except OSError:
             continue
+        except subprocess.TimeoutExpired:
+            return "unknown"
         if probe.returncode == 0 and probe.stdout.strip() == "active":
             try:
                 journal = proc_limit.call(subprocess.run, 
@@ -1315,6 +1320,8 @@ def _classify_drain_failure(self_name: str, pidfile_status: str,
                     encoding="utf-8", errors="replace",
                  role="loop", site="monitor.1310")
                 text = journal.stdout or ""
+            except subprocess.TimeoutExpired:
+                return "unknown"
             except (subprocess.SubprocessError, OSError):
                 text = ""
             for pattern, cause in _CAUSE_PATTERNS:
@@ -1335,8 +1342,10 @@ def _classify_drain_failure(self_name: str, pidfile_status: str,
                 ["systemctl", "is-active", unit], capture_output=True, text=True,
                 encoding="utf-8", errors="replace",
              timeout=proc_limit.LOOP_S, role="loop", site="monitor.1332")
-        except (OSError, subprocess.TimeoutExpired):
+        except OSError:
             continue
+        except subprocess.TimeoutExpired:
+            return "unknown"
         if probe.returncode == 0 and probe.stdout.strip() == "active":
             return "supervisor_unattributable"
 
@@ -1501,10 +1510,13 @@ def _cmd_heartbeat_check(args: argparse.Namespace) -> int:
 
     interval_s = int(info.get("poll_s") or _DEFAULT_POLL_S_FALLBACK)
     started_at = (info.get("started_at") or 0)
-    cause = _classify_drain_failure(
-        self_name, info["pidfile_status"], hb=hb, live_pid=info.get("pid"),
-        writer_uptime_s=(now - started_at) if started_at else None,
-        interval_s=interval_s, emits_heartbeat=info.get("emits_heartbeat"))
+    try:
+        cause = _classify_drain_failure(
+            self_name, info["pidfile_status"], hb=hb, live_pid=info.get("pid"),
+            writer_uptime_s=(now - started_at) if started_at else None,
+            interval_s=interval_s, emits_heartbeat=info.get("emits_heartbeat"))
+    except subprocess.TimeoutExpired:
+        cause = "unknown"
     try:
         since = float(json.loads(since_path.read_text(encoding="utf-8"))["since"])
     except (OSError, ValueError, KeyError, json.JSONDecodeError):
@@ -1832,11 +1844,11 @@ def _installed_build() -> "tuple[str, str, str]":
     return version, origin, mtime
 
 
-def _systemctl_run(unit_args: list[str]) -> int:
-    """Seam for tests. A restart that hits its limit counts as failed.
+def _systemctl_run(unit_args: list[str]) -> "int | None":
+    """Seam for tests. None means the restart did not answer.
 
-    The reexec loop still restarts the next monitor. The sentence is not
-    printed here: a tick that continues is not given up.
+    The reexec loop still counts that tick as not done, and still restarts
+    the next monitor. The sentence is printed there.
     """
     verb = unit_args[0] if unit_args else ""
     seconds = proc_limit.SYSTEMCTL_RESTART_S if verb == "restart" else proc_limit.LOOP_S
@@ -1846,7 +1858,7 @@ def _systemctl_run(unit_args: list[str]) -> int:
             timeout=seconds, role="loop", site="monitor.1832",
         ).returncode
     except subprocess.TimeoutExpired:
-        return 1
+        return None
 
 
 def _sleep(seconds: float) -> None:
@@ -1890,6 +1902,10 @@ def _supervised_monitor_units() -> "list[tuple[str, str]]":
              "--no-legend", "--no-pager", "--plain"],
             capture_output=True, text=True, check=True,
             encoding="utf-8", errors="replace", timeout=proc_limit.LOOP_S, role="loop", site="monitor.1871").stdout
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            "systemctl list-units did not answer in time (unknown)"
+        ) from exc
     except (OSError, subprocess.CalledProcessError) as exc:
         # Say WHY when the why is the platform: on Windows/macOS there is no
         # systemd, so "cannot list" is the expected abstention, not a fault. On
@@ -2003,6 +2019,9 @@ def _cmd_reexec_on_change(args: argparse.Namespace) -> int:
             restarted_n += 1
             print(f"  reexec: {peer} restarted onto {version} via {unit} "
                   f"(was running since {since})")
+        elif rc is None:
+            failed.append(f"{peer} ({unit}, systemctl restart: no answer yet)")
+            print(f"  reexec: {peer} ({unit}): no answer yet, the restart may still finish")
         else:
             failed.append(f"{peer} ({unit}, systemctl restart rc={rc})")
             print(f"  reexec FAILED: {peer} ({unit}, systemctl rc={rc})")

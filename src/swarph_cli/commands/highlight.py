@@ -323,6 +323,14 @@ def _has_remote(repo: Path) -> bool:
     return _git(repo, "remote", "get-url", "origin").returncode == 0
 
 
+def _abort_rebase(repo: Path) -> None:
+    """The pull already missed. A limit on the abort means go on."""
+    try:
+        _git(repo, "rebase", "--abort")
+    except subprocess.TimeoutExpired:
+        return
+
+
 def _revert_append(repo: Path, line: str) -> None:
     """Undo our failed add/commit without deleting another writer's bytes (#65).
 
@@ -331,24 +339,37 @@ def _revert_append(repo: Path, line: str) -> None:
     already end with it. Then ``git reset -q -- TIMELINE.md``. Not
     checkout/restore: those are rc 128 under index.lock (the add-failure case).
     """
-    if _git(repo, "diff", "--quiet", "HEAD", "--", "TIMELINE.md").returncode == 0:
+    try:
+        diff = _git(repo, "diff", "--quiet", "HEAD", "--", "TIMELINE.md")
+    except subprocess.TimeoutExpired:
+        diff = None
+    if diff is not None and diff.returncode == 0:
         return
     our = line if line.endswith("\n") else line + "\n"
     tl = repo / "TIMELINE.md"
     try:
         body = tl.read_text(encoding="utf-8")
     except OSError:
-        _git(repo, "reset", "-q", "--", "TIMELINE.md")
+        try:
+            _git(repo, "reset", "-q", "--", "TIMELINE.md")
+        except subprocess.TimeoutExpired:
+            return
         return
     if body.endswith(our):
-        head = _git(repo, "show", "HEAD:TIMELINE.md")
-        head_txt = head.stdout if head.returncode == 0 else ""
+        try:
+            head = _git(repo, "show", "HEAD:TIMELINE.md")
+        except subprocess.TimeoutExpired:
+            head = None
+        head_txt = "" if head is None or head.returncode != 0 else (head.stdout or "")
         if not head_txt.endswith(our):
             try:
                 tl.write_text(body[: -len(our)], encoding="utf-8")
             except OSError:
                 pass
-    _git(repo, "reset", "-q", "--", "TIMELINE.md")
+    try:
+        _git(repo, "reset", "-q", "--", "TIMELINE.md")
+    except subprocess.TimeoutExpired:
+        return
 
 
 def _current_branch(repo: Path) -> str:
@@ -421,8 +442,13 @@ def run_highlight(argv: list) -> int:
 
     # Converge on a clean tree first (shared timeline).
     if pushing:
-        if _git(repo, "pull", "--rebase", "origin", branch).returncode != 0:
-            _git(repo, "rebase", "--abort")
+        try:
+            pulled = _git(repo, "pull", "--rebase", "origin", branch)
+        except subprocess.TimeoutExpired:
+            _abort_rebase(repo)
+            raise
+        if pulled.returncode != 0:
+            _abort_rebase(repo)
             print("swarph highlight: pull --rebase failed (dirty tree / non-union "
                   "conflict) — NOT logged", file=sys.stderr)
             return 1
@@ -470,11 +496,22 @@ def run_highlight(argv: list) -> int:
 
     # Push, retrying the union-auto-merging rebase on a non-ff race.
     for _ in range(_PUSH_RETRIES):
-        if _git(repo, "push", "origin", branch).returncode == 0:
+        try:
+            pushed = _git(repo, "push", "origin", branch)
+        except subprocess.TimeoutExpired:
+            print("swarph highlight: push failed after retries — committed locally, NOT pushed",
+                  file=sys.stderr)
+            raise
+        if pushed.returncode == 0:
             print(done)
             return 0
-        if _git(repo, "pull", "--rebase", "origin", branch).returncode != 0:
-            _git(repo, "rebase", "--abort")
+        try:
+            pulled = _git(repo, "pull", "--rebase", "origin", branch)
+        except subprocess.TimeoutExpired:
+            _abort_rebase(repo)
+            raise
+        if pulled.returncode != 0:
+            _abort_rebase(repo)
             print("swarph highlight: rebase failed — committed locally, NOT pushed",
                   file=sys.stderr)
             return 1
