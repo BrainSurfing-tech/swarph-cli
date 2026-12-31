@@ -1,6 +1,7 @@
 """Card locations on a synthetic codegraph. All board reads and writes are local fixtures."""
 
 import json
+import re
 import sqlite3
 from contextlib import closing
 from types import SimpleNamespace
@@ -256,7 +257,7 @@ def test_repo_name_misses_are_indistinguishable(graph):
 
 
 def without_clock(text):
-    return [line for line in text.splitlines() if not line.startswith("as of ")]
+    return re.sub(r"as of 20[-0-9T:.+]+", "as of", text).splitlines()
 
 
 def add_symbol(graph, repo, name, path):
