@@ -346,6 +346,7 @@ def test_subprocess_wake_watchdog_cell_probe_and_gateway_server(server_pair, tmp
     assert s2.seen == []
 
     # 3. Fresh subprocess importing swarph_cli.gateway.server
+    pytest.importorskip("fastapi")  # not on the Windows runner; parts 1 and 2 have run by here
     code_gw = (
         "import urllib.error, urllib.request, sys\n"
         "import swarph_cli.gateway.server\n"

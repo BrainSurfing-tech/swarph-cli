@@ -366,7 +366,23 @@ def _git(repo: Path, *args: str, check: bool = True):
     )
 
 
-def test_hung_commit_a_clears_the_lock_and_the_child(tmp_path):
+@pytest.mark.skipif(sys.platform == "win32", reason="no ps there")
+@pytest.mark.parametrize("fault", [OSError("no ps"), subprocess.TimeoutExpired(["ps"], 5), "x y z\n"])
+def test_descendants_without_proc_never_raise(monkeypatch, fault):
+    def listed(*a, **k):
+        if isinstance(fault, Exception):
+            raise fault
+        return subprocess.CompletedProcess(a, 0, fault, "")
+
+    monkeypatch.setattr(proc_limit, "_proc_tree", lambda: False)
+    monkeypatch.setattr(proc_limit.subprocess, "run", listed)
+    assert proc_limit._descendants(1) == []
+
+
+@pytest.mark.parametrize("without_proc", [False, True])
+def test_hung_commit_a_clears_the_lock_and_the_child(tmp_path, monkeypatch, without_proc):
+    if without_proc:  # as on a Mac, where the descendants come from ps
+        monkeypatch.setattr(proc_limit, "_proc_tree", lambda: False)
     if sys.platform == "win32":
         pytest.skip(
             "Windows ends the process with a hard kill, so git cannot clear index.lock")
