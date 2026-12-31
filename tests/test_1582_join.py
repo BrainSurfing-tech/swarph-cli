@@ -354,7 +354,7 @@ def test_join_help_survives_optimized_python(tmp_path):
     """python -OO strips docstrings: the parser description must not assume one."""
     result = subprocess.run([sys.executable, "-OO", "-m", "swarph_cli.main", "join", "--help"],
                             env={**os.environ, "HOME": str(tmp_path)}, text=True,
-                            capture_output=True, timeout=10)
+                            capture_output=True, timeout=60)  # -OO has no cached bytecode
     assert result.returncode == 0, result.stderr
 
 

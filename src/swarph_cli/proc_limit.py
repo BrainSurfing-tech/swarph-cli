@@ -1,9 +1,9 @@
 """Time limits for subprocess calls. Card #136.
 
 After a limit the child is asked to end, and killed five seconds later.
-Descendants get the same ask where /proc exists. Without /proc only the
-child is signalled, and the clean-up itself does not raise. main() prints
-the one sentence. A loop decides its own tick.
+Descendants get the same ask, read from /proc or, on a Mac, from ps. On
+Windows only the child is signalled. The clean-up itself does not raise.
+main() prints the one sentence. A loop decides its own tick.
 """
 
 from __future__ import annotations
@@ -62,36 +62,36 @@ def _proc_tree() -> bool:
         return False
 
 
+def _pairs() -> list[tuple[int, int]]:
+    """(pid, parent) of every process: from /proc, else from ps (macOS), else none (Windows)."""
+    if _proc_tree():
+        pairs = []
+        for entry in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                with open(f"/proc/{entry}/status", encoding="utf-8", errors="replace") as fh:
+                    pairs.append((int(entry), int(fh.read().split("\nPPid:", 1)[1].split()[0])))
+            except (OSError, IndexError, ValueError):  # it ended while we looked
+                continue
+        return pairs
+    if os.name == "nt":
+        return []
+    listed = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, check=True,
+                            encoding="utf-8", errors="replace", timeout=GROUP_GRACE_S).stdout
+    return [(int(pid), int(parent)) for pid, parent in map(str.split, listed.splitlines())]
+
+
 def _descendants(pid: int) -> list[int]:
     """Children of ``pid``, read before the direct child is asked to end.
 
-    Empty where /proc is missing. Any error is an empty list, never a raise.
+    Any error is an empty list, never a raise.
     """
-    if not _proc_tree():
-        return []
     children: dict[int, list[int]] = {}
     try:
-        entries = os.listdir("/proc")
-    except OSError:
+        for child, parent in _pairs():
+            if child > 1 and child != os.getpid():  # 0 and below are whole groups to os.kill
+                children.setdefault(parent, []).append(child)
+    except (OSError, ValueError, subprocess.SubprocessError):
         return []
-    for entry in entries:
-        if not entry.isdigit():
-            continue
-        try:
-            with open(f"/proc/{entry}/status", encoding="utf-8", errors="replace") as fh:
-                status = fh.read()
-        except OSError:
-            continue
-        ppid = None
-        for line in status.splitlines():
-            if line.startswith("PPid:"):
-                try:
-                    ppid = int(line.split()[1])
-                except (IndexError, ValueError):
-                    ppid = None
-                break
-        if ppid is not None:
-            children.setdefault(ppid, []).append(int(entry))
     found: list[int] = []
     stack = [pid]
     seen = {pid}
