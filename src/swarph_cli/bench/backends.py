@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Callable, Optional, Protocol
 
+from swarph_cli.http_redirect import PortInRange
 from swarph_cli.redact import encode_outbound_json
 
 
@@ -50,7 +51,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_AUTH_HTTP_OPENER = urllib.request.build_opener(_NoRedirect())
+_AUTH_HTTP_OPENER = urllib.request.build_opener(_NoRedirect(), PortInRange())
 
 
 @dataclass

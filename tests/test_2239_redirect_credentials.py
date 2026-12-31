@@ -737,3 +737,27 @@ def test_rework2_proxy_set_after_import_used_and_guard_active():
         assert "other.invalid" not in proc2.stdout
     finally:
         chain_proxy.close()
+
+
+# ── Card #2256: the system cuts a port to 16 bits ───────────────────────────
+
+
+@pytest.mark.parametrize("beyond", [65536, 2 * 65536])
+def test_a_port_above_65535_never_reaches_another_program(server_pair, beyond):
+    """urllib hands the number on as text; 65536 more is the same port to the system."""
+    s1, _, _ = server_pair
+    port = urllib.parse.urlsplit(s1.origin).port
+    url = f"http://127.0.0.1:{port + beyond}/x"
+    openers = {
+        "global": lambda req: urllib.request.urlopen(req, timeout=5),
+        "stall_alert": lambda req: stall_alert._open_url(req, 5),
+        "duplicate_session": lambda req: duplicate_session._open_url(req, 5),
+        "bench provider": lambda req: bench_backends._AUTH_HTTP_OPENER.open(req, timeout=5),
+    }
+    for name, call in openers.items():
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {INVENTED_KEY}"})
+        with pytest.raises(urllib.error.URLError) as said:
+            call(req)
+        assert "between 0 and 65535" in str(said.value), name
+        assert INVENTED_KEY not in str(said.value)
+        assert s1.seen == [], name

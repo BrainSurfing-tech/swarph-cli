@@ -29,7 +29,19 @@ def _ours(req: urllib.request.Request) -> bool:
             or any(name.lower() not in _HARMLESS for name, _ in req.header_items()))
 
 
-class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+class PortInRange(urllib.request.BaseHandler):
+    def http_request(self, req):
+        # The system cuts a port to 16 bits: 99999 would reach whatever listens on 34463.
+        try:
+            urllib.parse.urlsplit(req.full_url).port
+        except ValueError:
+            raise urllib.error.URLError("the port in the address is not between 0 and 65535") from None
+        return req
+
+    https_request = http_request
+
+
+class SameOriginRedirect(PortInRange, urllib.request.HTTPRedirectHandler):
     # Before urllib looks at the new address: its own refusals quote it in full.
     def http_error_302(self, req, fp, code, msg, headers):
         new = headers.get("location") or headers.get("uri")
