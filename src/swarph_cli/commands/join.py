@@ -115,6 +115,10 @@ def _gateway(value, allow_unsafe=False):
         raise JoinError("invalid gateway URL", code="invalid_gateway_url") from None
 
 
+_REQUEST_FAILED = ("gateway request failed; check the URL and tailnet connectivity; "
+                   "do not blindly retry a token pickup")
+
+
 def _request(url, method, path, body=None, token=None, timeout=15):
     connection = (http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection)(
         url.hostname, url.port, timeout=timeout)
@@ -128,6 +132,10 @@ def _request(url, method, path, body=None, token=None, timeout=15):
         if body is not None:
             data = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
+        try:
+            connection.connect()
+        except ConnectionRefusedError:
+            raise _Refused(_REQUEST_FAILED, code="gateway_error") from None
         connection.request(method, path, data, headers)
         response = connection.getresponse()
         if 300 <= response.status < 400:
@@ -149,9 +157,8 @@ def _request(url, method, path, body=None, token=None, timeout=15):
         if type(payload) is not dict:
             raise JoinError("invalid gateway response", code="gateway_error")
         return response.status, payload, retry
-    except (OSError, ValueError, http.client.HTTPException) as exc:
-        error = _Refused if isinstance(exc, ConnectionRefusedError) else JoinError
-        raise error("gateway request failed; check the URL and tailnet connectivity; do not blindly retry a token pickup", code="gateway_error") from None
+    except (OSError, ValueError, http.client.HTTPException):
+        raise JoinError(_REQUEST_FAILED, code="gateway_error") from None
     finally:
         connection.close()
 

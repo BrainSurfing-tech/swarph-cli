@@ -407,7 +407,8 @@ def test_launcher_uses_socket_peer(g, monkeypatch):
 
 
 def join_with(monkeypatch, tmp_path, answers):
-    """Run join against scripted answers; an exception among them is raised."""
+    """Run join against scripted answers. An exception is raised at connect;
+    a pair (step, exception) at request, getresponse or read."""
     from swarph_cli.commands import join
 
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -419,15 +420,28 @@ def join_with(monkeypatch, tmp_path, answers):
         def __init__(self, *_args, **_kwargs):
             pass
 
-        def request(self, _method, path, *_rest):
-            sent.append(path)
+        def fail_at(self, step):
+            if self.answer[0] == step:
+                raise self.answer[1]
+
+        def connect(self):
             self.answer = answers.pop(0) if len(answers) > 1 else answers[0]
             if isinstance(self.answer, Exception):
                 raise self.answer
 
+        def request(self, _method, path, *_rest):
+            sent.append(path)
+            self.fail_at("request")
+
         def getresponse(self):
-            status, body, headers = self.answer
-            return SimpleNamespace(status=status, read=lambda _n: json.dumps(body).encode(),
+            self.fail_at("getresponse")
+
+            def read(_limit):
+                self.fail_at("read")
+                return json.dumps(self.answer[1]).encode()
+
+            status, headers = (200, {}) if self.answer[0] == "read" else self.answer[::2]
+            return SimpleNamespace(status=status, read=read,
                                    getheader=lambda name, default=None: headers.get(name, default))
 
         def close(self):
@@ -446,7 +460,7 @@ DENIED = (400, {"error": "access_denied"}, {})
 def test_join_waits_through_a_server_restart(monkeypatch, tmp_path, capsys):
     refused = ConnectionRefusedError()
     rc, sent, _ = join_with(monkeypatch, tmp_path, [CREATED, PENDING, refused, refused, PENDING, DENIED])
-    assert rc == 1 and sent == [CREATE] + ["/join/token"] * 5
+    assert rc == 1 and sent == [CREATE] + ["/join/token"] * 3  # nothing left while refused
     assert "access_denied" in capsys.readouterr().err
 
 
@@ -458,9 +472,10 @@ def test_join_stops_when_the_server_stays_away(monkeypatch, tmp_path, capsys):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="join requires POSIX credential storage")
-@pytest.mark.parametrize("lost", [TimeoutError(), ConnectionResetError()])
-def test_join_never_repeats_a_pickup_that_may_have_arrived(monkeypatch, tmp_path, lost):
-    rc, sent, _ = join_with(monkeypatch, tmp_path, [CREATED, PENDING, lost, PENDING])
+@pytest.mark.parametrize("step", ["request", "getresponse", "read"])
+@pytest.mark.parametrize("lost", [TimeoutError(), ConnectionResetError(), ConnectionRefusedError()])
+def test_join_never_repeats_a_pickup_that_may_have_arrived(monkeypatch, tmp_path, step, lost):
+    rc, sent, _ = join_with(monkeypatch, tmp_path, [CREATED, PENDING, (step, lost), PENDING])
     assert rc == 1 and sent == [CREATE] + ["/join/token"] * 2
 
 
