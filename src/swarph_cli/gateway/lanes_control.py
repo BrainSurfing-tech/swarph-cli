@@ -212,8 +212,7 @@ def _audit(actor, lane, action, unit, result):
     # privileged action into a different outcome. Log the failure; never raise.
     # Mirrors services_control._audit.
     try:
-        private_files.make_folder(os.path.dirname(AUDIT_PATH))
-        with open(AUDIT_PATH, "a") as f:
+        with private_files.open_log(AUDIT_PATH) as f:
             f.write(json.dumps({"ts": time.time(), "actor": actor, "lane": lane,
                                 "action": action, "unit": unit, "result": result}) + "\n")
     except Exception as e:

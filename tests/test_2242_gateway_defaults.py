@@ -362,6 +362,26 @@ def test_the_real_program_leaves_nothing_open(tmp_path, old):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Unix file modes")
+@pytest.mark.parametrize("kind", ["fresh", "used", "link"])
+def test_only_a_fresh_own_folder_is_tightened(tmp_path, monkeypatch, kind):
+    from swarph_cli.gateway import private_files
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    own, target = tmp_path / ".swarph", tmp_path / "elsewhere"
+    if kind == "link":
+        target.mkdir()
+        own.symlink_to(target)
+    else:
+        own.mkdir()
+    if kind == "used":
+        (own / "cells.json").touch()
+    own.chmod(0o755)
+    private_files.prepare_database(own / "mesh.db")
+    assert stat.S_IMODE(own.stat().st_mode) == (0o700 if kind == "fresh" else 0o755)
+    assert stat.S_IMODE((own / "mesh.db").stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix file modes")
 def test_folders_of_the_lanes_are_private(env, tmp_path, monkeypatch):
     lanes = env.s._lc
     mask = os.umask(0o002)
@@ -370,8 +390,14 @@ def test_folders_of_the_lanes_are_private(env, tmp_path, monkeypatch):
         monkeypatch.setattr(lanes, "AUDIT_PATH", str(tmp_path / "logs" / "lane.jsonl"))
         lanes.create_lane("one", sorted(lanes.PROVIDERS)[0], "m", 1)
         lanes._audit("me", "one", "scale", "u", "ok")
+        (tmp_path / "logs" / "fleet.jsonl").touch(0o644)  # as an older program left it
+        monkeypatch.setattr(lanes._svc, "AUDIT_PATH", str(tmp_path / "logs" / "fleet.jsonl"))
+        lanes._svc._audit("me", "one", "start", "m", "ok")
     finally:
         os.umask(mask)
+    for name in ("lane.jsonl", "fleet.jsonl"):
+        log = tmp_path / "logs" / name
+        assert stat.S_IMODE(log.stat().st_mode) == 0o600 and json.loads(log.read_text())["actor"] == "me"
     for folder in ("ctx", "ctx/root", "ctx/root/one", "logs"):
         assert stat.S_IMODE((tmp_path / folder).stat().st_mode) == 0o700, folder
 

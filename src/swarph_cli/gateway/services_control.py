@@ -136,8 +136,7 @@ def _audit(actor, lane, action, model, result):
     # An audit-write hiccup must never turn an already-succeeded privileged action
     # into a 500. Log the failure; keep the action result truthful.
     try:
-        private_files.make_folder(os.path.dirname(AUDIT_PATH))
-        with open(AUDIT_PATH, "a") as f:
+        with private_files.open_log(AUDIT_PATH) as f:
             f.write(json.dumps({"ts": time.time(), "actor": actor, "lane": lane,
                                 "action": action, "model": model, "result": result}) + "\n")
     except Exception as e:

@@ -38,11 +38,22 @@ def prepare_database(path: str | os.PathLike) -> None:
         ) from error
 
 
+def open_log(path: str | os.PathLike):
+    """Open a log for appending, 0600, one that is there already too."""
+    make_folder(Path(path).parent)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    if os.name == "posix":
+        os.fchmod(fd, 0o600)
+    return os.fdopen(fd, "a", encoding="utf-8")
+
+
 def _own_folder_is_private(path: Path) -> None:
-    # Importing swarph_mesh makes ~/.swarph with the rights of the shell
-    # before the gateway looks. Without a database in it nobody relies on them.
+    # On a fresh home the import of swarph_mesh makes ~/.swarph, with the
+    # rights of the shell, before the gateway looks. Only that: a folder with
+    # anything in it, or a link, may have other uses.
     own = Path(os.path.expanduser("~/.swarph"))
-    if path.parent == own and not path.exists() and own.is_dir() and own.stat().st_uid == os.getuid():
+    if (path.parent == own and own.is_dir() and not own.is_symlink()
+            and own.stat().st_uid == os.getuid() and not any(own.iterdir())):
         own.chmod(0o700)
 
 
