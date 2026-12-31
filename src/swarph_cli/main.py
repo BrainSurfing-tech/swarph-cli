@@ -141,6 +141,7 @@ _VERB_HANDLERS: dict[str, str] = {
     "service": "swarph_cli.commands.service.run_service",
     "channel": "swarph_cli.commands.channel.run_channel",
     "channel-serve": "swarph_cli.commands.channel.run_channel_serve",
+    "env": "swarph_cli.commands.env.run_env",
     "event": "swarph_cli.commands.event.run_event",
     "schedule": "swarph_cli.commands.schedule.run_schedule",
     "subscribe": "swarph_cli.commands.subscribe.run_subscribe",
