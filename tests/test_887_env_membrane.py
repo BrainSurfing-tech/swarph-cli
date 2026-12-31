@@ -670,10 +670,13 @@ def test_wait_deadline_follows_timeout_minutes(monkeypatch, capsys):
 
 
 def test_dispatch_http_refusal_says_nothing_started(capsys, monkeypatch):
-    """Rework 2 point 4: an HTTP 4xx dispatch answer means nothing was
-    started; 5xx stays 'it is not known'. Both exit non-zero (1)."""
+    """Rework 2 point 4: an end-anchored HTTP 4xx dispatch answer means
+    nothing was started; an end-anchored 5xx stays 'it is not known'. Both
+    exit non-zero (1). Only the '(HTTP NNN)' gh appends at the VERY END of
+    its stderr counts, so both stand-ins below use gh's real end shape."""
     real_gh = env_mod._gh
-    refusal = {"text": "HTTP 403: Resource not accessible by integration"}
+    refusal = {"text":
+               "gh: Resource not accessible by integration (HTTP 403)"}
 
     def gh_refused(argv, timeout=None):
         if argv[0] == "api" and len(argv) > 1 and argv[1] == "-X":
@@ -688,10 +691,94 @@ def test_dispatch_http_refusal_says_nothing_started(capsys, monkeypatch):
     assert "nothing was started" in err
     assert "it is not known" not in err
 
-    refusal["text"] = "HTTP 500: Internal Server Error"
+    refusal["text"] = "gh: Internal Server Error (HTTP 500)"
     rc = run_env(["run", "--os", "linux", "--repo", "octocat/Hello-World",
                   "--", "echo", "hi"])
     err = capsys.readouterr().err
     assert rc == 1
     assert "it is not known whether it was started" in err
     assert RUNS_LIST_URL in err
+
+
+def test_dispatch_http_500_end_with_403_in_body_is_unknown(
+        capsys, monkeypatch):
+    """Only the END status rules: the line ends with '(HTTP 500)' so the
+    start is unknown, even though the body mentions HTTP 403."""
+    real_gh = env_mod._gh
+
+    def gh_failed(argv, timeout=None):
+        if argv[0] == "api" and len(argv) > 1 and argv[1] == "-X":
+            return _fail(argv, err="gh: HTTP 403: Resource not accessible "
+                                   "by integration (HTTP 500)")
+        return real_gh(argv, timeout)
+
+    monkeypatch.setattr(env_mod, "_gh", gh_failed)
+    rc = run_env(["run", "--os", "linux", "--repo", "octocat/Hello-World",
+                  "--", "echo", "hi"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "it is not known whether it was started" in err
+    assert "nothing was started" not in err
+    assert RUNS_LIST_URL in err
+
+
+def test_dispatch_http_403_mid_message_with_500_end_is_unknown(
+        capsys, monkeypatch):
+    """'(HTTP 403)' in the MIDDLE of the message never counts as a refusal:
+    gh's own end status '(HTTP 500)' rules, so the start is unknown."""
+    real_gh = env_mod._gh
+
+    def gh_failed(argv, timeout=None):
+        if argv[0] == "api" and len(argv) > 1 and argv[1] == "-X":
+            return _fail(argv, err="gh: first attempt (HTTP 403) retried; "
+                                   "Internal Server Error (HTTP 500)")
+        return real_gh(argv, timeout)
+
+    monkeypatch.setattr(env_mod, "_gh", gh_failed)
+    rc = run_env(["run", "--os", "linux", "--repo", "octocat/Hello-World",
+                  "--", "echo", "hi"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "it is not known whether it was started" in err
+    assert "nothing was started" not in err
+    assert RUNS_LIST_URL in err
+
+
+def test_dispatch_failure_without_status_is_unknown(capsys, monkeypatch):
+    """No '(HTTP NNN)' at the end at all -> the start is unknown."""
+    real_gh = env_mod._gh
+
+    def gh_failed(argv, timeout=None):
+        if argv[0] == "api" and len(argv) > 1 and argv[1] == "-X":
+            return _fail(argv, err="gh: unexpected error: connection reset "
+                                   "by peer")
+        return real_gh(argv, timeout)
+
+    monkeypatch.setattr(env_mod, "_gh", gh_failed)
+    rc = run_env(["run", "--os", "linux", "--repo", "octocat/Hello-World",
+                  "--", "echo", "hi"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "it is not known whether it was started" in err
+    assert "nothing was started" not in err
+    assert RUNS_LIST_URL in err
+
+
+def test_run_wait_limit_with_json_prints_link_payload(monkeypatch, capsys):
+    """--json wait-limit: JSON on stdout carrying the run link, exit 125."""
+    monkeypatch.setenv("SWARPH_ENV_WAIT_TIMEOUT", "0.2")
+    _STATE["dispatch_run_id"] = 224
+    pending = _row(224, "membrane ubuntu octocat/Hello-World", _now_iso(),
+                   conclusion="", status="in_progress")
+    pending["conclusion"] = None
+    _STATE["views"] = {"224": pending}
+    rc = run_env(["run", "--os", "linux", "--repo", "octocat/Hello-World",
+                  "--json", "--", "echo", "hi"])
+    captured = capsys.readouterr()
+    assert rc == 125
+    payload = json.loads(captured.out)
+    link = f"https://github.com/{OWNER_REPO}/actions/runs/224"
+    assert payload["run"] == 224
+    assert payload["url"] == link
+    assert payload["exit_code"] is None
+    assert link in payload["note"]
