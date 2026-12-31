@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import shlex
 import socket
 import stat
 import subprocess
@@ -144,7 +145,7 @@ def test_point_4_handshake_names_configured_witness(monkeypatch, tmp_path):
     assert rc == 0
     hs = state_root / "new-peer" / "new-peer-handshake.md"
     body = hs.read_text(encoding="utf-8")
-    assert f"swarph mesh send wit-peer --as new-peer --gateway http://127.0.0.1:8788 --kind fyi --content-file {hs}" in body
+    assert f"swarph mesh send wit-peer --as new-peer --gateway http://127.0.0.1:8788 --kind fyi --content-file {shlex.quote(str(hs))}" in body
 
 
 # ── Point 5: unratified capabilities explained on established & fresh mesh ──
