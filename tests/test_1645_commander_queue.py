@@ -194,7 +194,7 @@ def test_bad_cockpit_expiry_is_exact_400_without_mint(api, expires):
 
 
 def test_cockpit_middleware_walks_every_route_before_auth_or_validity_lookup(api, monkeypatch):
-    """T2, the 515-pair walk: every route template times seven methods, minus
+    """T2, the 487-pair walk: every route template times seven methods, minus
     the three allowed pairs, each with a valid, a revoked and an unknown
     credential. No lookup, no _authorize, no validity oracle."""
     server, client, _, sso = api
@@ -229,7 +229,7 @@ def test_cockpit_middleware_walks_every_route_before_auth_or_validity_lookup(api
                 if method != "HEAD":  # HTTP forbids response bodies on HEAD.
                     assert response.json() == {"error": "cockpit_not_allowed"}
     print(f"\ncard #1645 T2: {len(templates)} route templates, {pairs} forbidden (method, route) pairs x 3 credentials")
-    assert pairs == len(templates) * len(METHODS) - len(ALLOWED) == 515, "update this number when a route is added"
+    assert pairs == len(templates) * len(METHODS) - len(ALLOWED) == 487, "update this number when a route is added"
     assert cockpit_sql == []
     assert client.get("/not-a-route", headers=bearer("swck_unknown")).status_code == 403
     assert client.get("/commander/requests/", headers=bearer(valid)).status_code == 403
@@ -717,7 +717,8 @@ def test_no_caller_can_post_a_message_as_commander(api, monkeypatch, sender, _re
                 assert response.status_code == post_status, (enforce, headers, target, response.text)
             # the other route that writes a caller-supplied from_node (kind 'unblock')
             response = client.post("/tasks/1/unblock", headers=headers, json={"posted_by": sender, "evidence": "x"})
-            assert response.status_code == post_status, (enforce, headers, "unblock", response.text)
+            expected = 403 if headers == sso else post_status
+            assert response.status_code == expected, (enforce, headers, "unblock", response.text)
     with server._conn() as connection:
         assert connection.execute("SELECT COUNT(*) FROM claude_messages WHERE from_node LIKE '%ommander%'").fetchone()[0] == 0
     row = create(client, peer)  # the notify path still writes it

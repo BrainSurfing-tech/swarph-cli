@@ -57,3 +57,32 @@ Native Windows credential storage is not supported; use Linux/WSL for `join`.
 Operator preview/decision is a separate read-only-credential client action.
 Local processes that can read your private files or memory can still steal
 your credential; device onboarding does not replace per-cell OS isolation.
+
+## Upgrading an existing gateway
+
+The packaged server now enforces peer-key revocation on every start, including
+upgrades. A stored key whose latest action is revoke will receive HTTP 401.
+Check the startup log for the number of such keys still in the token table.
+Replace affected credentials before relying on them. Only an explicit
+`MESH_REVOCATION_ENFORCE=0` keeps the old warning-only behavior. That setting
+allows revoked keys to authenticate. Remove it and restart to enforce revocation.
+
+On Unix, the server creates private database directories (0700) and tightens
+the database, WAL and SHM files (0600) before opening SQLite. Use a regular
+database file owned by the service account in a directory you control. Check
+the permissions on existing directories yourself. Stop other users of the
+database before upgrading.
+
+Public `/health` returns only status and version. Set `MESH_GATEWAY_DOCS=1`
+to publish the API schema and documentation. To let a browser read responses
+from another origin, set `MESH_CORS_ORIGINS` to a comma-separated list of
+exact origins, including the scheme and any non-default port. Wildcards are
+ignored. Restart after changing these settings. The two native join endpoints
+still reject requests with an Origin header.
+
+A Meta-Edge join key can identify itself and register a new name or one
+already registered to its owner. A website login can also see its own
+peers and their features, remove its own peers and use their direct messages.
+Only the recipient's account can acknowledge a DM through this login.
+Designated commander actions keep their separate subject check. Use the
+cell's own peer credential for peer operations such as witnessing.

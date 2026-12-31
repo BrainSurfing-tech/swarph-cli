@@ -26,6 +26,20 @@ def _reply(status, retry=None, **data):
     return JSONResponse(data, status_code=status, headers=headers)
 
 
+class NativeOnly:
+    """Reject browser requests before parsing, including CORS preflights."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"].rstrip("/").endswith(
+            ("/join/requests", "/join/token")
+        ) and "origin" in Request(scope).headers:
+            return await _reply(403, error="origin_not_allowed")(scope, receive, send)
+        return await self.app(scope, receive, send)
+
+
 async def _body(request: Request):
     # Don't put request contents into framework validation errors.
     try:

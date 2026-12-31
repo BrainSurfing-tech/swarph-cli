@@ -287,7 +287,7 @@ def revoke(g, name):
 
 def test_revoked_is_never_operator(g, monkeypatch):
     revoke(g, "witness")
-    assert not g.s.MESH_REVOCATION_ENFORCE
+    assert g.s.MESH_REVOCATION_ENFORCE
     d = create(g)
     for enforce, status in ((False, 403), (True, 401)):
         monkeypatch.setattr(g.s, "MESH_REVOCATION_ENFORCE", enforce)

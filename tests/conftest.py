@@ -160,6 +160,8 @@ _SWARPH_ENV = (
     "MESH_DB_PATH",
     "MESH_CALLER_BINDING_ENFORCE",
     "MESH_REVOCATION_ENFORCE",
+    "MESH_GATEWAY_DOCS",
+    "MESH_CORS_ORIGINS",
     "MESH_GROUP_ADMINS",
     # card #1321: layered outbound redaction settings
     "SWARPH_REDACT_AUDIT_LOG",
