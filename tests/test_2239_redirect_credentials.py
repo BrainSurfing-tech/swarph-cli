@@ -218,9 +218,7 @@ def test_redirect_codes_refuse_with_key_and_allow_plain_download(server_pair, co
     with pytest.raises(urllib.error.URLError) as exc:
         urllib.request.urlopen(req, timeout=5)
     assert s2.seen == [], f"status {code} leaked to server2: {s2.seen}"
-    assert INVENTED_KEY not in str(exc.value)
-    if not (code == 308 and sys.version_info < (3, 11)):
-        _assert_refused_text(str(exc.value), s1.origin, s2.origin, INVENTED_KEY)
+    _assert_refused_text(str(exc.value), s1.origin, s2.origin, INVENTED_KEY)
 
     # Without a credential header, plain requests follow across origins (308 on Py>=3.11).
     if code == 308 and sys.version_info < (3, 11):
@@ -400,3 +398,191 @@ def test_proxies_preserved_and_bench_no_redirect_unchanged(server_pair, monkeypa
         bench_backends._AUTH_HTTP_OPENER.open(req, timeout=5)
     assert exc.value.code == 302
     assert s2.seen == []
+
+
+def test_f1a_body_secret_refused_for_mcp_search_and_bare_body(server_pair, monkeypatch):
+    from swarph_cli.commands import mcp_server
+
+    s1, s2, _ = server_pair
+
+    # 1. mcp_server._search sends the token only in the JSON body of POST /api/ask.
+    monkeypatch.setattr(mcp_server, "_proxy_mode", lambda: False)
+
+    def ask_s1_handler(method, path, headers, body):
+        if method == "POST" and path == "/api/ask":
+            parsed_token = json.loads(body.decode("utf-8"))["token"]
+            return 302, {"Location": f"{s2.origin}/leak?t={parsed_token}"}, b""
+        return 404, {}, b""
+
+    ask_s1 = _RecordingServer(ask_s1_handler)
+    try:
+        res = mcp_server._search("hello", url=ask_s1.origin, token=INVENTED_KEY)
+        assert res == []
+        assert s2.seen == []
+        assert len(ask_s1.seen) == 1
+        assert ask_s1.seen[0]["method"] == "POST"
+        assert ask_s1.seen[0]["path"] == "/api/ask"
+        assert json.loads(ask_s1.seen[0]["body"].decode("utf-8"))["token"] == INVENTED_KEY
+    finally:
+        ask_s1.close()
+
+    # 2. Bare-body Request with no extra headers (req.data is not None triggers _ours).
+    body_bytes = ('{"k":"' + INVENTED_KEY + '"}').encode("utf-8")
+    req = urllib.request.Request(f"{s1.origin}/body-only", data=body_bytes, method="POST")
+    with pytest.raises(urllib.error.URLError) as exc:
+        urllib.request.urlopen(req, timeout=5)
+    assert s2.seen == []
+    _assert_refused_text(str(exc.value), s1.origin, s2.origin, INVENTED_KEY)
+
+    # 3. Direct handler invocation on bare-body Request before urllib adds Content-Type/Length
+    import http.client
+    import io
+
+    bare_req = urllib.request.Request(f"{s1.origin}/body-direct", data=body_bytes, method="POST")
+    fp = io.BytesIO(b"")
+    resp_headers = http.client.HTTPMessage()
+    resp_headers["Location"] = f"{s2.origin}/steal"
+    with pytest.raises(urllib.error.URLError) as exc_direct:
+        from swarph_cli.http_redirect import SameOriginRedirect
+
+        SameOriginRedirect().http_error_302(bare_req, fp, 302, "Found", headers=resp_headers)
+    _assert_refused_text(str(exc_direct.value), s1.origin, s2.origin, INVENTED_KEY)
+    assert fp.closed
+
+
+def test_f1b_query_secret_refused_for_refresh_prices(server_pair, monkeypatch):
+    from swarph_cli.bench import refresh_prices
+
+    s1, s2, set_redirect = server_pair
+    set_redirect(302, f"{s2.origin}/prices.json?token={INVENTED_KEY}")
+    monkeypatch.setenv(
+        "SWARPH_BENCH_PRICE_URL",
+        f"{s1.origin}/prices.json?token={INVENTED_KEY}",
+    )
+    with pytest.raises(urllib.error.URLError) as exc:
+        refresh_prices.fetch(timeout=5)
+    assert s2.seen == []
+    _assert_refused_text(str(exc.value), s1.origin, s2.origin, INVENTED_KEY)
+
+
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_f1b_query_secret_refused_for_all_redirect_codes(server_pair, code):
+    s1, s2, set_redirect = server_pair
+    set_redirect(code, f"{s2.origin}/steal?token={INVENTED_KEY}")
+    req = urllib.request.Request(f"{s1.origin}/q?token={INVENTED_KEY}")
+    with pytest.raises(urllib.error.URLError) as exc:
+        urllib.request.urlopen(req, timeout=5)
+    assert s2.seen == []
+    _assert_refused_text(str(exc.value), s1.origin, s2.origin, INVENTED_KEY)
+
+
+def test_f2_file_scheme_redirect_refused_before_urllib_quotes_location(server_pair):
+    s1, s2, set_redirect = server_pair
+    set_redirect(302, f"file:///not-opened/{INVENTED_KEY}")
+    resp = operator_api.request_json("GET", f"{s1.origin}/ops", INVENTED_KEY)
+    assert s2.seen == []
+    assert resp["_http_status"] == 0
+    assert s1.origin in resp["detail"]
+    assert "an unusable address" in resp["detail"]
+    assert INVENTED_KEY not in resp["detail"]
+    assert "file:///" not in resp["detail"]
+
+
+def test_f3_explicit_port_zero_distinct_from_default_port():
+    import http.client
+    import io
+
+    from swarph_cli.http_redirect import SameOriginRedirect, _origin
+
+    assert _origin("http://example.invalid:0") == ("http", "example.invalid", 0)
+    assert _origin("http://example.invalid:0") != _origin("http://example.invalid")
+    assert _origin("https://example.invalid:0") == ("https", "example.invalid", 0)
+    assert _origin("https://example.invalid:0") != _origin("https://example.invalid")
+
+    req = urllib.request.Request(
+        "http://example.invalid/a",
+        headers={"Authorization": f"Bearer {INVENTED_KEY}"},
+    )
+    fp = io.BytesIO(b"")
+    headers = http.client.HTTPMessage()
+    headers["Location"] = "http://example.invalid:0/b"
+    with pytest.raises(urllib.error.URLError) as exc:
+        SameOriginRedirect().http_error_302(req, fp, 302, "Found", headers=headers)
+    assert "http://example.invalid:80 to http://example.invalid:0" in str(exc.value)
+    assert INVENTED_KEY not in str(exc.value)
+    assert fp.closed
+
+
+def test_plain_downloads_follow_cross_origin_redirects(monkeypatch):
+    from swarph_cli import multiplexer
+    from swarph_cli.bench import refresh_prices
+    from swarph_cli.commands import version
+
+    def make_pair(dst_handler):
+        dst = _RecordingServer(dst_handler)
+
+        def src_handler(method, path, headers, body):
+            return 302, {"Location": f"{dst.origin}{path}"}, b""
+
+        src = _RecordingServer(src_handler)
+        return src, dst
+
+    # a. version._latest_published
+    s1, s2 = make_pair(
+        lambda m, p, h, b: (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps({"info": {"version": "9.9.9"}}).encode("utf-8"),
+        )
+    )
+    try:
+        monkeypatch.setattr(version, "_PYPI_URL", f"{s1.origin}/pypi/{{}}/json")
+        assert version._latest_published("swarph-cli") == "9.9.9"
+        assert len(s2.seen) == 1
+    finally:
+        s1.close()
+        s2.close()
+
+    # b. refresh_prices.fetch
+    s1, s2 = make_pair(
+        lambda m, p, h, b: (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps(
+                {
+                    "demo-model": {
+                        "input_cost_per_token": 0.000001,
+                        "output_cost_per_token": 0.000002,
+                    }
+                }
+            ).encode("utf-8"),
+        )
+    )
+    try:
+        monkeypatch.setenv(
+            "SWARPH_BENCH_PRICE_URL",
+            f"{s1.origin}/BerriAI/litellm/main/model_prices_and_context_window.json",
+        )
+        assert refresh_prices.fetch(timeout=5) == {"demo-model": {"in": 1.0, "out": 2.0}}
+        assert len(s2.seen) == 1
+    finally:
+        s1.close()
+        s2.close()
+
+    # c. multiplexer._default_opener
+    s1, s2 = make_pair(
+        lambda m, p, h, b: (
+            200,
+            {"Content-Type": "application/octet-stream"},
+            b"PK-fixture",
+        )
+    )
+    try:
+        data = multiplexer._default_opener(
+            f"{s1.origin}/psmux/psmux/releases/download/v3.3.6/psmux-v3.3.6-windows-x64.zip"
+        )
+        assert data == b"PK-fixture"
+        assert len(s2.seen) == 1
+    finally:
+        s1.close()
+        s2.close()

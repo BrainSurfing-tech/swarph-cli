@@ -1,57 +1,53 @@
-"""A redirect to another origin never carries our headers along (card #2239)."""
+"""A request that carries anything of ours never follows to another origin (card #2239)."""
 from __future__ import annotations
 
 import urllib.error
 import urllib.parse
 import urllib.request
 
-# What may follow anywhere. Everything else counts as a credential, so a new
-# name for a key is safe without anybody adding it here.
-_HARMLESS = frozenset({
-    "accept",
-    "accept-encoding",
-    "accept-language",
-    "user-agent",
-    "if-none-match",
-    "if-modified-since",
-    "range",
-})
-
-_DEFAULT_PORTS = {"http": 80, "https": 443}
+# What anybody would send. Every other header, a body or a query counts as
+# ours, so a new name for a key is safe without anybody adding it here.
+_HARMLESS = frozenset({"accept", "accept-encoding", "accept-language", "connection", "host",
+                       "if-modified-since", "if-none-match", "range", "user-agent"})
+_PORTS = {"http": 80, "https": 443}
 
 
-def _origin(url: str) -> tuple[str, str | None, int | None] | None:
+def _origin(url: str) -> tuple[str, str, int] | None:
+    """None for anything but a plain http or https address; None equals nothing."""
     try:
         u = urllib.parse.urlsplit(url)
-        port = u.port
-    except ValueError:
+        port = _PORTS[u.scheme] if u.port is None else u.port
+    except (KeyError, ValueError):
         return None
-    if u.scheme not in _DEFAULT_PORTS or not u.hostname:
+    if not u.hostname or u.username is not None or u.password is not None:
         return None
-    if u.username is not None or u.password is not None:
-        return None
-    return u.scheme, u.hostname, port or _DEFAULT_PORTS[u.scheme]
+    return u.scheme, u.hostname, port
 
 
-def _format_origin(origin: tuple[str, str | None, int | None] | None) -> str:
-    return "%s://%s:%s" % origin if origin else "<invalid>"
+def _ours(req: urllib.request.Request) -> bool:
+    return (req.data is not None or bool(urllib.parse.urlsplit(req.full_url).query)
+            or any(name.lower() not in _HARMLESS for name, _ in req.header_items()))
 
 
 class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
-    # urllib drops the body and never repeats a POST with 307 or 308, so the
-    # headers of the new request are all that could leave.
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        new = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new is not None and any(h.lower() not in _HARMLESS for h in new.headers):
-            here, there = _origin(req.full_url), _origin(new.full_url)
-            if here is None or there is None or here != there:
+    # Before urllib looks at the new address: its own refusals quote it in full.
+    def http_error_302(self, req, fp, code, msg, headers):
+        new = headers.get("location") or headers.get("uri")
+        if new and _ours(req):
+            here = _origin(req.full_url)
+            try:
+                there = _origin(urllib.parse.urljoin(req.full_url, new))
+            except ValueError:
+                there = None
+            if here is None or here != there:
                 if fp is not None:
                     fp.close()
                 raise urllib.error.URLError(
-                    f"redirect refused, the request carries a credential: "
-                    f"{_format_origin(here)} to {_format_origin(there)}"
-                )
-        return new
+                    "redirect to another origin refused, the request carries something of ours: "
+                    + " to ".join("%s://%s:%s" % o if o else "an unusable address" for o in (here, there)))
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 def install() -> None:
