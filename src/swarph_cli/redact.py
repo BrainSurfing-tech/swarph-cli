@@ -297,8 +297,19 @@ _GLUED_PROVIDER_PREFIXES = (
     "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "xai-", "AIza", "xox", "AKIA", "ASIA",
 )
 
+# Two or more AWS keys glued to each other, and nothing else: one character is
+# checked on each side, never a whole run. A single key keeps its old layers.
+_GLUED_AWS_PAIR_RE = re.compile(r"(?<![A-Za-z0-9])(?:(?:AKIA|ASIA)[A-Z0-9]{16}){2,}(?![A-Z0-9])")
+
+
+def _replace_glued_aws_pairs(text: str) -> str:
+    # Card #2222 (point 3): cut every glued run of AWS keys whole, so no
+    # fragment of a key this run covers stays behind. Linear: one pass.
+    return _GLUED_AWS_PAIR_RE.sub(lambda m: _MARKERS["AWS_KEY"] * (len(m.group(0)) // 20), text)
+
 
 def _replace_glued_provider_keys(text: str, pattern=_GLUED_PROVIDER_RE) -> str:
+    text = _replace_glued_aws_pairs(text)
     if not any(prefix in text for prefix in _GLUED_PROVIDER_PREFIXES):
         return text
 
@@ -712,7 +723,14 @@ _LAYERS = (
     ("jwt", _replace_jwts),
     ("bearer", _known_secrets(_BEARER_RE, rf"\1{_MARKERS['BEARER_TOKEN']}")),
     ("address", _replace_scheme_credentials),
+    # Card #2222 named limit (point 2): of two glued schemeless addresses, after
+    # one run the password of the SECOND stays, not the first. No pair parser.
     ("address without scheme", _known_secrets(_URI_SCHEMELESS_RE, rf"\1{_MARKERS['URI_CREDENTIAL']}\3")),
+    # Card #2222 named limit (point 1): a value behind a key name glued to a flag
+    # stays: `mysql -pPASSWORD= value`, and the two-flag `--password=PASSWORD=
+    # --password value` whose bare `KEY=` eats the second flag. A value behind two
+    # markers stays too, with or without a custom rule cutting the program name.
+    # No new command-line reading.
     ("key=value", _known_secrets(_DSN_KEY_VALUE_RE, rf"\1\2\4{_MARKERS['DSN_CREDENTIAL']}")),
     ("command line", _replace_cli_passwords),
     ("assignment", _known_secrets(_SECRET_ASSIGN_RE, _replace_secret_assignment)),
