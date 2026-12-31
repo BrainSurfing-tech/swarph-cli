@@ -29,7 +29,31 @@ def _ours(req: urllib.request.Request) -> bool:
             or any(name.lower() not in _HARMLESS for name, _ in req.header_items()))
 
 
-class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+def _port_is_real(place: str) -> bool:
+    """The port as http.client finds it: behind the last colon that no bracket closes."""
+    host = place.rpartition("@")[2]
+    port = host[host.rfind(":") + 1:] if host.rfind(":") > host.rfind("]") else ""
+    return not port or (port.isascii() and port.isdigit() and len(port.lstrip("0")) < 6 and int(port) < 65536)
+
+
+class PortInRange(urllib.request.BaseHandler):
+    """The system cuts a port to 16 bits: 99999 would reach whatever listens on 34463."""
+    handler_order = 450  # after ProxyHandler has put its own address in, before the connection
+
+    def http_open(self, req):
+        # The place that is opened, and the one asked for, which a proxy opens for us. Decoded
+        # as urllib does it, but never read as an address again: %2F would hide the port.
+        try:
+            asked = urllib.parse.unquote(urllib.parse.urlsplit(req.full_url).netloc)
+        except ValueError:  # brackets that do not close
+            asked = ":no"
+        if not (_port_is_real(req.host) and _port_is_real(asked)):
+            raise urllib.error.URLError("a port in the address or in the proxy is not between 0 and 65535")
+
+    https_open = ftp_open = http_open
+
+
+class SameOriginRedirect(PortInRange, urllib.request.HTTPRedirectHandler):
     # Before urllib looks at the new address: its own refusals quote it in full.
     def http_error_302(self, req, fp, code, msg, headers):
         new = headers.get("location") or headers.get("uri")
