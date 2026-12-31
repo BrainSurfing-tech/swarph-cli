@@ -158,6 +158,8 @@ def _serve(args: argparse.Namespace) -> int:
         "swarph_cli.gateway.server:app",
         host=args.host,
         port=args.port,
+        # Device join quotas must use the socket peer, even on loopback.
+        proxy_headers=False,
         log_level="info",
     )
     return 0

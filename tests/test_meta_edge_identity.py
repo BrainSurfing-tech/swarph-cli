@@ -129,7 +129,11 @@ def test_valid_identity_token_verifies_and_authorizes(gw, sign):
     assert claims["sub"] == "u-123"
     assert claims["iss"] == ISSUER and claims["aud"] == AUDIENCE
 
-    ctx = gw._authorize(f"Bearer {tok}")
+    # This unit has no matched route. Check the principal and default denial.
+    ctx = gw._resolve_bearer(f"Bearer {tok}")
+    with pytest.raises(gw.HTTPException) as denied:
+        gw._authorize(f"Bearer {tok}")
+    assert denied.value.status_code == 403
     assert ctx.kind == "user_identity"
     assert ctx.user == "u-123"
     assert ctx.provider == "github"

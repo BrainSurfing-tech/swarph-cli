@@ -44,6 +44,7 @@ import unicodedata
 import urllib.request
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
@@ -51,7 +52,7 @@ from typing import Any, NamedTuple, Optional
 from swarph_cli.redact import encode_outbound_json
 
 import jwt  # PyJWT — B1 Meta-Edge RS256 identity-token verification (gateway extra)
-from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
@@ -59,7 +60,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.routing import Match
 
-from . import commander_queue
+from . import commander_queue, device_join, private_files
 from .feature_registry import aggregate_features, apply_allowlist, apply_caps
 
 # =====================================================================
@@ -159,20 +160,40 @@ logging.basicConfig(
 )
 log = logging.getLogger("mesh-gateway")
 
-app = FastAPI(title="Swarph Mesh Gateway", version="0.1.2")
+# Use the matched route template, never a path or a name supplied by the
+# client. The async dependency also covers synchronous device-join handlers
+# (FastAPI copies the request's context into the worker thread).
+_current_route = ContextVar("gateway_route", default=None)
 
-# CORS — a browser client (e.g. a PWA) may be served from a separate origin
-# (bound to a private/tailnet IP). Bearer auth on every endpoint
-# means open CORS does NOT grant unauthenticated access; it only allows the
-# browser to deliver a preflight + the Authorization header on cross-origin
-# fetches. The cookie surface is empty, so credentialed-cookie attacks are N/A.
+
+async def _route_scope(request: Request):
+    token = _current_route.set((request.method, request.scope["route"].path))
+    try:
+        yield
+    finally:
+        _current_route.reset(token)
+
+
+_docs = os.environ.get("MESH_GATEWAY_DOCS") == "1"
+app = FastAPI(
+    title="Swarph Mesh Gateway", version="0.1.2",
+    dependencies=[Depends(_route_scope)],
+    docs_url="/docs" if _docs else None,
+    redoc_url="/redoc" if _docs else None,
+    openapi_url="/openapi.json" if _docs else None,
+)
+
+_origins = [v.strip() for v in os.environ.get("MESH_CORS_ORIGINS", "").split(",")
+            if v.strip() and "*" not in v]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
+# Check even an allowed website's preflight before CORS can answer it.
+app.add_middleware(device_join.NativeOnly)
 
 
 # card #1645: the commander queue's refusals and the cockpit allow-list, ported
@@ -234,7 +255,9 @@ def _conn():
     We don't pool — request volume on a 4-node mesh is single-digit per second
     at peak. Pooling adds bug surface (stale handles after schema migrations).
     """
-    c = sqlite3.connect(DB_PATH, isolation_level=None)  # autocommit; we control transactions
+    # Never silently create a replacement under the process umask.
+    uri = Path(DB_PATH).absolute().as_uri() + "?mode=rw"
+    c = sqlite3.connect(uri, uri=True, isolation_level=None)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys = ON")
     try:
@@ -248,7 +271,6 @@ def _init_db() -> None:
     if not os.path.exists(SCHEMA_PATH):
         log.error("schema.sql not found at %s", SCHEMA_PATH)
         return
-    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     with _conn() as c:
         # v2 migration runs BEFORE schema.sql executescript to satisfy
         # the CREATE INDEX in schema.sql which references session_id.
@@ -690,6 +712,11 @@ def _init_db() -> None:
 
     with _conn() as c:
         v = c.execute("SELECT MAX(version) AS v FROM schema_version").fetchone()["v"]
+        revoked = sum(_is_revoked(c, row["peer"], row["key_generation"])
+                      for row in c.execute("SELECT peer, key_generation FROM peer_tokens"))
+    if revoked:
+        log.warning("Stored revoked peer keys: %d (MESH_REVOCATION_ENFORCE=%d)",
+                    revoked, MESH_REVOCATION_ENFORCE)
     log.info("DB ready at %s (schema v%s)", DB_PATH, v)
 
 
@@ -790,25 +817,9 @@ def _verify_meta_edge_token(token: str) -> Optional[dict]:
 class AuthContext(NamedTuple):
     """Resolved identity of an authenticated caller (R1 C1).
 
-    Returned by _authorize. Three regimes:
-      - 'shared_token'   : caller presented MESH_GATEWAY_TOKEN or the commander
-                           token. peer=None (shared tokens carry no peer identity),
-                           key_generation=None. This is today's behavior for every
-                           caller until per-peer tokens are minted + adopted.
-      - 'per_peer_token' : caller presented a per-peer token resolved via
-                           peer_tokens.token_sha256. peer=<name>,
-                           key_generation=<gen>.
-      - 'signed'         : reserved for R2 (Ed25519 signed manifests); not issued
-                           in R1.
-
-    BACKWARD-COMPAT: the 35 existing _authorize() call sites ignore the return
-    value, so returning an AuthContext instead of None is a no-op for them. Only
-    C3-B (peer_ratify) and C2 (caller-binding) read it. Live behavior is
-    unchanged: shared tokens authenticate exactly as before; per-peer resolution
-    is additive and nothing enforces caller==peer yet.
-
-    B1/B2 (META_EDGE_IDENTITY_CONTRACT.md) adds a THIRD principal kind alongside
-    the two lab regimes, discriminated by ``kind`` (None for the lab regimes):
+    A shared/commander credential is explicitly shared_token. A cell key
+    is per_peer_token. Neither has a Meta-Edge kind. Unspecified authority
+    is never operator authority. For Meta-Edge the regime matches the kind:
       - kind='user_identity' : a verified Meta-Edge SSO login. user=<sub> (the
                                canonical Meta-Edge user id / owner key),
                                provider/login informational. Scopes GET /peers to
@@ -817,12 +828,9 @@ class AuthContext(NamedTuple):
                                --authkey` analog). owner=<owner claim>; a
                                one-purpose registration credential — stamps
                                owner on register, grants nothing else.
-    All NamedTuple fields carry defaults so the two existing keyword call sites
-    (shared_token / per_peer_token) are untouched and the identity branches
-    construct with only their own fields.
     """
     peer: Optional[str] = None
-    regime: str = "shared_token"
+    regime: str = "unknown"
     key_generation: Optional[int] = None
     kind: Optional[str] = None
     user: Optional[str] = None
@@ -852,7 +860,57 @@ def _is_revoked(c, peer, key_generation) -> bool:
     return row is not None and row["action"] == "revoke"
 
 
+_JOIN_ROUTES = {
+    ("GET", "/whoami"),
+    ("POST", "/peers/register"),
+}
+_LOGIN_ROUTES = _JOIN_ROUTES | {
+    ("GET", "/features"),
+    ("GET", "/peers"),
+    ("GET", "/peers/{name}"),
+    ("DELETE", "/peers/{name}"),
+    ("GET", "/messages"),
+    ("POST", "/messages"),
+    ("POST", "/messages/{msg_id}/read"),
+}
+_COMMANDER_ROUTES = {
+    ("POST", "/commander/cockpit-credential"),
+    ("POST", "/commander/cockpit-credential/revoke"),
+    ("GET", "/commander/requests"),
+    ("GET", "/commander/requests/{request_id}"),
+    ("POST", "/commander/requests/{request_id}/decide"),
+    ("POST", "/commander/requests/{request_id}/result"),
+}
+
+
+def _deny_binding(auth, site, field="route", claimed=None, *, connection=None):
+    # An owner check is the first step of its transaction. Release its lock
+    # before recording the refusal independently of the abandoned operation.
+    if connection is not None:
+        connection.rollback()
+    owner = auth.owner if auth.kind == "cell_join" else auth.user
+    _record_caller_binding_event(
+        "caller_binding_mismatch", owner or "__unknown__", field=field,
+        site=site, claimed=claimed, caller=None, regime=auth.regime)
+    if site == "POST /channels":
+        raise HTTPException(403, "operator-gated or peer-only channel operation")
+    raise HTTPException(403, "credential not permitted for this operation")
+
+
 def _authorize(authorization: Optional[str]) -> AuthContext:
+    auth = _resolve_bearer(authorization)
+    if auth.kind is None and auth.regime in ("shared_token", "per_peer_token"):
+        return auth
+    route = _current_route.get()
+    if auth.kind == "cell_join" and route in _JOIN_ROUTES:
+        return auth
+    if auth.kind == "user_identity":
+        if route in _LOGIN_ROUTES or (route in _COMMANDER_ROUTES and _decide_is_commander(auth)):
+            return auth
+    _deny_binding(auth, " ".join(route) if route else "no route")
+
+
+def _resolve_bearer(authorization: Optional[str]) -> AuthContext:
     if not AUTH_TOKEN:
         raise HTTPException(500, "server misconfigured: MESH_GATEWAY_TOKEN unset")
     if not authorization or not authorization.startswith("Bearer "):
@@ -872,8 +930,10 @@ def _authorize(authorization: Optional[str]) -> AuthContext:
         if purpose in (None, "identity"):
             # Verified SSO login → read + owner-scope. sub is the canonical
             # Meta-Edge user id (the owner key); provider/login are informational.
+            if not isinstance(claims.get("sub"), str) or not claims["sub"].strip():
+                raise HTTPException(401, "invalid Meta-Edge token")
             return AuthContext(
-                kind="user_identity",
+                kind="user_identity", regime="user_identity",
                 user=claims.get("sub"),
                 provider=claims.get("provider"),
                 login=claims.get("login"),
@@ -884,10 +944,10 @@ def _authorize(authorization: Optional[str]) -> AuthContext:
             # owner claim is fail-closed (it would otherwise register an
             # unowned/lab-visible cell, defeating the scoping it exists for).
             owner = claims.get("owner")
-            if not owner:
+            if not isinstance(owner, str) or not owner.strip():
                 log.warning("Meta-Edge cell-join token missing owner claim; rejected")
                 raise HTTPException(401, "invalid Meta-Edge token")
-            return AuthContext(kind="cell_join", owner=owner)
+            return AuthContext(kind="cell_join", regime="cell_join", owner=owner)
         # A validly-signed token with an UNRECOGNIZED purpose is fail-closed —
         # never default an unknown purpose into the privileged identity path.
         log.warning("Meta-Edge token with unrecognized purpose=%r rejected", purpose)
@@ -929,12 +989,7 @@ def _authorize(authorization: Optional[str]) -> AuthContext:
         log.warning("per-peer token lookup failed (DB error: %s); returning 401", e)
         row = None
     if row is not None:
-        # R1 C4: a revoked token is DEAD on every endpoint. In enforce mode it
-        # 401s (401 = dead/revoked token, NOT 403 — a 403 would mean valid
-        # identity refused a scope; here the credential itself is dead). In the
-        # warn-only default it still authenticates (return the AuthContext) but
-        # logs so the adoption drive can see revoked-token traffic before the
-        # flag flips. Commander-gated enforce, same discipline as C2.
+        # Only an explicit compatibility setting permits warning-only use.
         if revoked:
             log.warning(
                 "revoked per-peer token presented: peer=%s gen=%s (enforce=%s)",
@@ -969,13 +1024,8 @@ def _authorize(authorization: Optional[str]) -> AuthContext:
 # tests and flips with an env change + restart (reversible in seconds).
 # On unless the value is exactly "0" (warn mode), so a typo keeps the refusal on.
 MESH_CALLER_BINDING_ENFORCE = os.environ.get("MESH_CALLER_BINDING_ENFORCE", "1") != "0"
-# R1 C4 — per-peer token revocation enforce flag. Read at CALL time (module
-# global, monkeypatchable in tests, flips with an env change + restart). Default
-# warn-only: a revoked token still authenticates but logs a warning, so merge is
-# behavior-neutral (the enforce flip is commander-gated later — same discipline
-# as the C2 binding flag above). When enforce=1, a revoked token 401s on EVERY
-# endpoint (the check lives in _authorize, not per-site).
-MESH_REVOCATION_ENFORCE = os.environ.get("MESH_REVOCATION_ENFORCE", "0") == "1"
+# As with caller binding, only an explicit 0 selects warning-only operation.
+MESH_REVOCATION_ENFORCE = os.environ.get("MESH_REVOCATION_ENFORCE") != "0"
 # peer_health_events.peer is NOT NULL (schema) — shared-token (peer-less) callers
 # record their telemetry under this sentinel so the INSERT can't fail.
 _CALLER_BINDING_SHARED_SENTINEL = "__shared__"
@@ -998,7 +1048,7 @@ def _record_caller_binding_event(event_type: str, peer: str, *, field: str,
     md = json.dumps({
         "site": site, "field": field, "claimed_actor": claimed,
         "caller_peer": caller, "regime": regime,
-        "enforce": MESH_CALLER_BINDING_ENFORCE,
+        "enforce": regime in ("user_identity", "cell_join") or MESH_CALLER_BINDING_ENFORCE,
     })
     now = _utcnow_iso()
     try:
@@ -1022,12 +1072,35 @@ def _record_caller_binding_event(event_type: str, peer: str, *, field: str,
         log.warning("caller-binding telemetry write failed (%s); continuing", e)
 
 
+def _may_register_new_name(c, name: str, owner: str) -> bool:
+    """Called after proving absence under the registration write lock."""
+    if name in MESH_GROUP_ADMINS:
+        return False
+    # Actor alone is ambiguous: an operator or self removal records the
+    # peer's name, which could also be a user's sub. Trust only a matching
+    # owner removal. Older untyped removals require operator approval.
+    last = c.execute(
+        "SELECT actor, reason FROM peer_token_revocations "
+        "WHERE peer=? AND action='revoke' AND reason IN ('deregister','deregister:owner') "
+        "ORDER BY id DESC LIMIT 1", (name,),
+    ).fetchone()
+    if last is not None:
+        return last["reason"] == "deregister:owner" and last["actor"] == owner
+    # A group or channel may list a name before its cell exists. Whoever
+    # takes that name takes the membership, so the operator decides.
+    return not c.execute(
+        "SELECT 1 FROM group_members WHERE peer=? UNION ALL "
+        "SELECT 1 FROM channel_members WHERE peer=?", (name, name)).fetchone()
+
+
 def _check_caller_binding(auth: AuthContext, actor_value, *, field: str, site: str,
-                          enforce_identity: bool = True) -> None:
+                          enforce_identity: bool = True, connection=None) -> None:
     """C2 canonical rule: the authenticated caller must match the actor-identity
     it claims in `actor_value` (the from_node/claimed_by/ratified_by/... field).
 
-    - shared-token caller (auth.peer is None): records a 'caller_unbound'
+    - Meta-Edge: check current ownership inside the caller's transaction.
+      Only registration can introduce a name. Never use peer warning mode.
+    - shared-token caller: records a 'caller_unbound'
       telemetry row under the __shared__ sentinel and RETURNS — NEVER raises,
       even in enforce mode. (This is the documented no-op: shared tokens carry no
       peer identity to bind. Real closure is C5.)
@@ -1047,12 +1120,27 @@ def _check_caller_binding(auth: AuthContext, actor_value, *, field: str, site: s
     intact gate handled at the call site. Full RBAC pool-ownership is deferred to
     #1693.
     """
-    if auth.peer is None:
+    if auth.kind in ("user_identity", "cell_join"):
+        registering = site == "peers_register_mint"
+        owner = auth.owner if auth.kind == "cell_join" else auth.user
+        if (connection is not None and connection.in_transaction and owner
+                and (auth.kind == "user_identity" or registering)):
+            row = connection.execute(
+                "SELECT owner FROM claude_peers WHERE name = ?", (actor_value,)
+            ).fetchone()
+            if row is not None and row["owner"] == owner:
+                return
+            if row is None and registering and _may_register_new_name(connection, actor_value, owner):
+                return
+        _deny_binding(auth, site, field, actor_value, connection=connection)
+    if _is_operator(auth):
         _record_caller_binding_event(
             "caller_unbound", _CALLER_BINDING_SHARED_SENTINEL,
             field=field, site=site, claimed=actor_value, caller=None,
             regime=auth.regime)
         return
+    if auth.regime != "per_peer_token" or not auth.peer or auth.kind is not None:
+        _deny_binding(auth, site, field, actor_value)
     if auth.peer == actor_value:
         return
     _record_caller_binding_event(
@@ -1082,25 +1170,15 @@ def _check_caller_binding(auth: AuthContext, actor_value, *, field: str, site: s
 # =====================================================================
 
 @app.get("/health")
-async def health() -> dict:
-    """Public liveness — no auth, no peer-state-disclosing details."""
+async def health():
+    """Public readiness, with the same two fields on failure."""
     try:
         with _conn() as c:
-            v = c.execute("SELECT MAX(version) AS v FROM schema_version").fetchone()["v"]
-            n_peers = c.execute("SELECT COUNT(*) AS n FROM claude_peers WHERE enabled=1").fetchone()["n"]
-            n_pending = c.execute("SELECT COUNT(*) AS n FROM claude_tasks WHERE status='pending'").fetchone()["n"]
-        return {
-            "status": "ok",
-            "service": "mesh-gateway",
-            "version": app.version,
-            "schema_version": v,
-            "db_path": DB_PATH,
-            "n_peers_enabled": n_peers,
-            "n_tasks_pending": n_pending,
-        }
-    except Exception as e:
+            c.execute("SELECT MAX(version) FROM schema_version").fetchone()
+        return {"status": "ok", "version": app.version}
+    except Exception:
         log.exception("health check failed")
-        raise HTTPException(500, f"db unhealthy: {type(e).__name__}: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "version": app.version})
 
 
 # =====================================================================
@@ -1127,6 +1205,17 @@ class PeerRegisterRequest(BaseModel):
     defer_token_mint: bool = False
 
 
+def _token_generations(c, peer):
+    """Latest retained token and next generation, including purged peers' audit history."""
+    current = c.execute(
+        "SELECT MAX(key_generation) FROM peer_tokens WHERE peer = ?", (peer,)
+    ).fetchone()[0]
+    audited = c.execute(
+        "SELECT MAX(key_generation) FROM peer_token_revocations WHERE peer = ?", (peer,)
+    ).fetchone()[0]
+    return current, max(current or 0, audited or 0) + 1
+
+
 @app.post("/peers/register")
 async def peers_register(req: PeerRegisterRequest,
                           authorization: Optional[str] = Header(None)) -> dict:
@@ -1142,17 +1231,11 @@ async def peers_register(req: PeerRegisterRequest,
     _require_peer_name(req.name, "name")
     if req.name == "commander":
         raise HTTPException(400, "the name 'commander' is reserved; it is not a peer")
-    # #472: bind the caller to the name it registers. Without this, any
-    # per-peer-authenticated caller could register ANY name and be handed a
-    # freshly minted credential for it. Ported from the deployed gateway
-    # (mesh-gateway #467b/#108), same field and site names so both trees'
-    # telemetry agrees: UNCONDITIONAL (never gated on predicting whether a
-    # mint will happen; #467b's race) and OUTSIDE the transaction below
-    # (_check_caller_binding writes telemetry on its own connection, which
-    # would wait out the busy timeout against a held write lock; #108).
-    # The shared token stays unbound (C2's documented no-op; closure is C5).
-    _check_caller_binding(ctx, req.name, field="register_mint_target",
-                          site="peers_register_mint")
+    # #472: always bind before minting. Peer/shared telemetry uses its own
+    # connection before BEGIN. Account ownership must wait for the lock.
+    if ctx.kind is None:
+        _check_caller_binding(ctx, req.name, field="register_mint_target",
+                              site="peers_register_mint")
     # B2 owner-stamping (META_EDGE_IDENTITY_CONTRACT.md §Cell-join). A Meta-Edge
     # principal ties the registered cell to its owner (the node-in-your-tailnet
     # relationship); lab principals (shared/commander/per-peer token) leave owner
@@ -1165,7 +1248,6 @@ async def peers_register(req: PeerRegisterRequest,
         owner = ctx.owner
     elif ctx.kind == "user_identity":
         owner = ctx.user
-    now = _utcnow_iso()
     # R1 C1: mint-once per-peer token. Set only when a fresh token is minted
     # on this call; a re-register of a peer whose LIVE token still exists returns
     # peer_token=None + token_status='existing' and NEVER re-mints (re-minting
@@ -1186,7 +1268,13 @@ async def peers_register(req: PeerRegisterRequest,
         # R1 C1: the peer upsert + the token mint must be ONE transaction so a
         # crash can't leave a peer row without its token (or vice-versa).
         c.execute("BEGIN IMMEDIATE")
+        if ctx.kind is not None:
+            _check_caller_binding(ctx, req.name, field="register_mint_target",
+                                  site="peers_register_mint", connection=c)
         try:
+            # Stamp a new registration only after acquiring the write lock.
+            # ON CONFLICT deliberately preserves the previous start time.
+            now = _utcnow_iso()
             c.execute(
                 """INSERT INTO claude_peers
                      (name, url, capabilities, registered_at, last_seen, ratified, owner)
@@ -1194,11 +1282,7 @@ async def peers_register(req: PeerRegisterRequest,
                    ON CONFLICT(name) DO UPDATE SET
                      url = excluded.url,
                      capabilities = excluded.capabilities,
-                     last_seen = excluded.last_seen,
-                     -- B2: a Meta-Edge register stamps/refreshes owner; a lab
-                     -- (owner-NULL) re-register PRESERVES an existing owner via
-                     -- COALESCE rather than clobbering it back to NULL.
-                     owner = COALESCE(excluded.owner, claude_peers.owner)""",
+                     last_seen = excluded.last_seen""",
                 (req.name, req.url, json.dumps(req.capabilities), now, now, owner),
             )
             # R1 C4: mint-once becomes mint-or-rotate-past-a-revocation.
@@ -1219,23 +1303,9 @@ async def peers_register(req: PeerRegisterRequest,
             # token (works under warn-only, 401s the instant enforce flips). Seeding
             # from max(tokens_gen, revocations_gen) means a purged-then-recreated
             # peer always gets a fresh, never-revoked generation.
-            max_gen_row = c.execute(
-                "SELECT MAX(key_generation) AS g FROM peer_tokens WHERE peer = ?",
-                (req.name,),
-            ).fetchone()
-            max_tok_gen = max_gen_row["g"] if max_gen_row else None
-            max_rev_row = c.execute(
-                "SELECT MAX(key_generation) AS g FROM peer_token_revocations WHERE peer = ?",
-                (req.name,),
-            ).fetchone()
-            max_rev_gen = max_rev_row["g"] if max_rev_row else None
-            hwm = max(max_tok_gen or 0, max_rev_gen or 0)  # gen high-water mark
-            if max_tok_gen is None or _is_revoked(c, req.name, max_tok_gen):
-                # first onboarding (hwm 0 → gen 1), purged peer (hwm = revoked gen
-                # → next), or latest live gen revoked → always a fresh gen past hwm
-                new_gen = hwm + 1
-            else:
-                new_gen = None  # live token exists → keep it (mint-once)
+            max_tok_gen, next_gen = _token_generations(c, req.name)
+            new_gen = (next_gen if max_tok_gen is None or _is_revoked(c, req.name, max_tok_gen)
+                       else None)
             if new_gen is not None and req.defer_token_mint:
                 n_ratified_row = c.execute(
                     "SELECT COUNT(*) AS n FROM claude_peers WHERE ratified = 1"
@@ -1316,7 +1386,7 @@ async def peers_list(authorization: Optional[str] = Header(None),
     }
 
 
-def _fetch_peers_for_features() -> list[dict]:
+def _fetch_peers_for_features(owner=None) -> list[dict]:
     """Pull the peer rows /features needs.
 
     Extracted as its own function so tests can monkeypatch without touching
@@ -1324,7 +1394,8 @@ def _fetch_peers_for_features() -> list[dict]:
     """
     with _conn() as c:
         rows = c.execute(
-            "SELECT name, capabilities FROM claude_peers WHERE enabled = 1"
+            "SELECT name, capabilities FROM claude_peers WHERE enabled = 1 "
+            "AND (? IS NULL OR owner = ?)", (owner, owner),
         ).fetchall()
     return [
         {"name": r["name"], "capabilities": json.loads(r["capabilities"])}
@@ -1340,8 +1411,8 @@ async def features_list(authorization: Optional[str] = Header(None)) -> dict:
     table. Pipeline: aggregate → allowlist-gate → cap-enforce. Each stage
     is a pure function in feature_registry, individually unit-tested.
     """
-    _authorize(authorization)
-    peers = _fetch_peers_for_features()
+    auth = _authorize(authorization)
+    peers = _fetch_peers_for_features(auth.user) if auth.kind else _fetch_peers_for_features()
     entries = aggregate_features(peers)
     entries = apply_allowlist(entries)
     entries = apply_caps(entries)
@@ -1361,8 +1432,11 @@ async def peer_get(name: str,
     ttl_seconds=0 (i.e., bypass any client-side cache) before flipping
     ratified=true to confirm the peer is in registered_unratified state.
     """
-    _authorize(authorization)
+    auth = _authorize(authorization)
     with _conn() as c:
+        if auth.kind is not None:
+            c.execute("BEGIN")
+            _check_caller_binding(auth, name, field="name", site="peer_get", connection=c)
         r = c.execute(
             "SELECT name, url, capabilities, registered_at, last_health, "
             "last_seen, enabled, ratified, ratified_at, ratified_by, "
@@ -1546,8 +1620,13 @@ async def peer_deregister(name: str, authorization: Optional[str] = Header(None)
     # ONLY itself (caller==name path-param) — else under C4 a peer could revoke a
     # rival's credential (authenticated cross-peer credential-DoS). Shared-token
     # callers stay unbound (admin path), same no-op semantics as the actor binder.
-    _check_caller_binding(auth, name, field="deregister_target", site="peer_deregister")
+    if auth.kind is None:
+        _check_caller_binding(auth, name, field="deregister_target", site="peer_deregister")
     with _conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if auth.kind is not None:
+            _check_caller_binding(auth, name, field="deregister_target",
+                                  site="peer_deregister", connection=c)
         r = c.execute("SELECT name FROM claude_peers WHERE name = ?", (name,)).fetchone()
         if not r:
             raise HTTPException(404, f"peer {name!r} not registered")
@@ -1559,27 +1638,31 @@ async def peer_deregister(name: str, authorization: Optional[str] = Header(None)
         # — see schema — so the delete order is ours to control; C4 layers a
         # revoke-audit row on top of this purge.) peer_ratifications rows are
         # deliberately NOT touched (append-only audit, per the docstring above).
-        c.execute("BEGIN IMMEDIATE")
         try:
             # R1 C4: stamp a revoke row for EACH live generation BEFORE the
             # purge, in the SAME txn. A crash between the revoke-insert and the
             # DELETEs leaves the token revoked (fail-closed); the audit row has
             # NO FK on peer so it survives the claude_peers/peer_tokens delete
-            # (schema rationale). actor=name (caller==name per the C2 ownership
-            # gate above), reason='deregister', no witness (self-action).
+            # (schema rationale). A deferred mint still needs a removal
+            # record. Generation zero is never issued and cannot advance
+            # the generation counter or count as a retained revoked key.
             now = _utcnow_iso()
-            gens = c.execute(
+            actor, reason = ((auth.user, "deregister:owner") if auth.kind == "user_identity"
+                             else (name, "deregister"))
+            gens = [row[0] for row in c.execute(
                 "SELECT key_generation FROM peer_tokens WHERE peer = ?", (name,)
-            ).fetchall()
-            for g in gens:
+            )]
+            for generation in gens or [0]:
                 c.execute(
                     "INSERT INTO peer_token_revocations "
                     "(peer, key_generation, action, actor, reason, witness_dm_id, created_at) "
-                    "VALUES (?, ?, 'revoke', ?, 'deregister', NULL, ?)",
-                    (name, g["key_generation"], name, now),
+                    "VALUES (?, ?, 'revoke', ?, ?, NULL, ?)",
+                    (name, generation, actor, reason, now),
                 )
             c.execute("DELETE FROM peer_tokens WHERE peer = ?", (name,))
             c.execute("DELETE FROM claude_peers WHERE name = ?", (name,))
+            # card #2227: an older approval must not bring the peer back.
+            device_join.close_requests(c, name)
             c.execute("COMMIT")
         except Exception:
             c.execute("ROLLBACK")
@@ -2289,7 +2372,28 @@ class MessagePostRequest(BaseModel):
                                      "from content (B2). Accepted for compat.")
 
 
-def _message_post_response(message: sqlite3.Row) -> dict:
+def _during_registration(created_at, registered_at) -> bool:
+    """Compare only canonical _utcnow_iso stamps, including microseconds."""
+    try:
+        sent = datetime.fromisoformat(created_at)
+        start = datetime.fromisoformat(registered_at)
+    except (TypeError, ValueError):
+        return False
+    return (sent.tzinfo == start.tzinfo == timezone.utc
+            and sent.isoformat() == created_at and start.isoformat() == registered_at
+            and sent >= start)
+
+
+def _replay_dm(c, auth, message: sqlite3.Row, digest: str) -> dict:
+    matches = message["idempotency_digest"] == digest
+    if matches and auth.kind == "user_identity":
+        # Reuse the locked sender's current registration. A stale key must
+        # not return an earlier registration's message metadata.
+        row = c.execute("SELECT registered_at FROM claude_peers WHERE name=? AND owner=?",
+                        (message["from_node"], auth.user)).fetchone()
+        matches = row is not None and _during_registration(message["created_at"], row[0])
+    if not matches:
+        raise HTTPException(409, "idempotency_key conflicts with an existing message")
     return {"id": message["id"], "from_node": message["from_node"],
             "to_node": message["to_node"], "kind": message["kind"],
             "thread_id": message["thread_id"], "created_at": message["created_at"]}
@@ -2335,11 +2439,10 @@ async def message_post(req: MessagePostRequest,
     _require_peer_name(req.from_node, "from_node")
     if req.from_node == "commander":
         raise HTTPException(403, "from_node 'commander' is reserved for the gateway's own notifications")
-    # Caller-binding on from_node stays as before. ASPIRATIONAL-UNTIL-C5: with the
-    # shared token (today's 100% of traffic) auth.peer is None → this is a no-op,
-    # exactly like the channels create/join gates. Real closure is C5 (per-peer
-    # tokens the norm). The B1 membership gate below is wired the same way.
-    _check_caller_binding(auth, req.from_node, field="from_node", site="message_post")
+    if auth.kind is None:
+        _check_caller_binding(auth, req.from_node, field="from_node", site="message_post")
+    elif req.channel is not None:
+        _deny_binding(auth, "message_post", "channel", req.channel)
     if req.kind not in VALID_KINDS:
         raise HTTPException(400, f"kind must be one of {sorted(VALID_KINDS)}")
     # EXACTLY ONE of {to_node, channel}. The `channel` column is the SOLE
@@ -2353,18 +2456,20 @@ async def message_post(req: MessagePostRequest,
     if req.channel is not None:
         return _message_post_channel(req, auth)
 
-    # ── DM path — BYTE-IDENTICAL to pre-channel behavior ─────────────────────
+    # DM path
     now = _utcnow_iso()
     sender = _idempotency_sender(auth, req)
     digest = _idempotency_digest(req) if req.idempotency_key is not None else None
-    with _conn() as c:
+    with _conn() as c, c:
+        if auth.kind is not None:
+            c.execute("BEGIN IMMEDIATE")
+            _check_caller_binding(auth, req.from_node, field="from_node",
+                                  site="message_post", connection=c)
         existing = None
         if req.idempotency_key is not None:
             existing = _find_idempotent_message(c, sender, req.idempotency_key)
         if existing is not None:
-            if existing["idempotency_digest"] != digest:
-                raise HTTPException(409, "idempotency_key conflicts with an existing message")
-            return _message_post_response(existing)
+            return _replay_dm(c, auth, existing, digest)
         try:
             cur = c.execute(
                 "INSERT INTO claude_messages (thread_id, from_node, to_node, kind, content, "
@@ -2381,9 +2486,7 @@ async def message_post(req: MessagePostRequest,
             existing = _find_idempotent_message(c, sender, req.idempotency_key)
             if existing is None:
                 raise
-            if existing["idempotency_digest"] != digest:
-                raise HTTPException(409, "idempotency_key conflicts with an existing message")
-            return _message_post_response(existing)
+            return _replay_dm(c, auth, existing, digest)
         # Bump from_node's last_seen — proves the peer was active enough to
         # write a DM at this timestamp. No-op for unknown peers (the UPDATE
         # filter never matches). Pre-existing field on claude_peers was only
@@ -2483,6 +2586,15 @@ async def message_list(request: Request,
     to = to or to_node
     from_ = from_ or from_node
     clauses, params = [], []
+    if auth.kind is not None:
+        if channel is not None:
+            _deny_binding(auth, "message_list", "channel", channel)
+        # Intersect every filter (including aliases) with the account's DMs
+        # before ORDER BY/LIMIT. A correspondent need not be owned.
+        clauses.append("EXISTS (SELECT 1 FROM claude_peers p WHERE p.owner = ? "
+                       "AND p.name IN (claude_messages.from_node, claude_messages.to_node) "
+                       "AND during_registration(claude_messages.created_at, p.registered_at))")
+        params.append(auth.user)
     if channel:
         # CHANNEL READ (subscriber path). GATE: operator (shared token) OR a member
         # of the channel — else 403. ASPIRATIONAL-UNTIL-C5: today most traffic is
@@ -2517,6 +2629,8 @@ async def message_list(request: Request,
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     params.append(limit)
     with _conn() as c:
+        if auth.kind is not None:
+            c.create_function("during_registration", 2, _during_registration)
         rows = c.execute(
             f"SELECT id, thread_id, from_node, to_node, channel, mentions, kind, "
             f"content, related_task_id, created_at, read_at "
@@ -2528,19 +2642,29 @@ async def message_list(request: Request,
         # `to` is absent (generic / cross-peer queries don't identify a single
         # active peer). No-op for unknown peers.
         if to:
-            c.execute("UPDATE claude_peers SET last_seen = ? WHERE name = ?",
-                      (_utcnow_iso(), to))
+            c.execute("UPDATE claude_peers SET last_seen = ? WHERE name = ? "
+                      "AND (? IS NULL OR owner = ?)", (_utcnow_iso(), to, auth.user, auth.user))
     return {"messages": [dict(r) for r in rows], "n": len(rows)}
 
 
 @app.post("/messages/{msg_id}/read")
 async def message_mark_read(msg_id: int,
                              authorization: Optional[str] = Header(None)) -> dict:
-    """Mark a message as read. Caller is on the honor system about which
-    messages it actually consumed (4-node mesh, low trust requirement)."""
-    _authorize(authorization)
+    """An account can acknowledge DMs only for its current recipients."""
+    auth = _authorize(authorization)
     now = _utcnow_iso()
-    with _conn() as c:
+    with _conn() as c, c:
+        if auth.kind is not None:
+            c.execute("BEGIN IMMEDIATE")
+            # Visibility via the sender does not authorize the recipient's receipt.
+            c.create_function("during_registration", 2, _during_registration)
+            msg = c.execute(
+                "SELECT m.to_node FROM claude_messages m JOIN claude_peers p ON p.name=m.to_node "
+                "WHERE m.id=? AND m.channel IS NULL AND during_registration(m.created_at, p.registered_at)",
+                (msg_id,),
+            ).fetchone()
+            _check_caller_binding(auth, msg["to_node"] if msg else None,
+                                  field="to_node", site="message_mark_read", connection=c)
         cur = c.execute(
             "UPDATE claude_messages SET read_at = ? WHERE id = ? AND read_at IS NULL",
             (now, msg_id),
@@ -2649,7 +2773,7 @@ def _is_operator(auth: AuthContext) -> bool:
     OAuth-driven operator factory. The genuine operator is the shared/commander
     token ALONE, which is the only context with BOTH peer=None AND kind=None.
     A Meta-Edge context is owner-scoped, never operator."""
-    return auth.peer is None and auth.kind is None
+    return auth.regime == "shared_token" and auth.peer is None and auth.kind is None
 
 
 class ChannelCreateRequest(BaseModel):
@@ -2909,38 +3033,21 @@ def _target_cell_served(target: str) -> tuple[bool, str | None]:
     - else UNSERVED (including bare names when the allowlist is empty —
       BEHAVIOUR CHANGE: empty allowlist no longer means any bare name creates)
 
-    served_reason / 400 bodies always carry source=unit-env|builtin-default so
-    a missing EnvironmentFile cannot look identical to a configured one.
+    Keep the runner state and source, without listing configured targets.
     """
     prefixes, source = _schedule_served_prefixes()
     if not target:
         return False, f"target_cell is empty — UNSERVED source={source}"
     for p in prefixes:
         if target.startswith(p):
-            return True, f"served by prefix {p!r} source={source}"
+            return True, f"served by prefix source={source}"
     if SCHEDULER_LOCAL_CELLS and target in SCHEDULER_LOCAL_CELLS:
         if SCHEDULE_WAKE_RUNNER_ACTIVE:
             return True, (
                 f"served by wake allowlist (runner=active) source={source}"
             )
-        return False, (
-            f"target_cell {target!r} is ALLOWLIST-BUT-NO-RUNNER "
-            f"(in SCHEDULER_LOCAL_CELLS but SCHEDULE_WAKE_RUNNER is not active — "
-            f"bare wake path not runnable; not plain SERVED). "
-            f"allowlist={sorted(SCHEDULER_LOCAL_CELLS)} source={source}"
-        )
-    pref = ",".join(prefixes)
-    if SCHEDULER_LOCAL_CELLS:
-        return False, (
-            f"target_cell {target!r} is UNSERVED (no live dispatcher prefix "
-            f"match; not in SCHEDULER_LOCAL_CELLS). served_prefixes={pref} "
-            f"allowlist={sorted(SCHEDULER_LOCAL_CELLS)} source={source}"
-        )
-    return False, (
-        f"target_cell {target!r} is UNSERVED (no live dispatcher prefix match; "
-        f"SCHEDULER_LOCAL_CELLS empty so bare wake targets refuse at create). "
-        f"served_prefixes={pref} source={source}"
-    )
+        return False, f"ALLOWLIST-BUT-NO-RUNNER source={source}"
+    return False, f"UNSERVED source={source}"
 
 
 
@@ -3262,6 +3369,8 @@ async def service_action_endpoint(lane: str, req: ServiceActionReq,
 # route uses (_is_operator(auth) → auth.peer is None). The provider + NAME_RE
 # allowlists in lanes_control are the fail-closed security boundary (unknown
 # provider/name/n → 4xx BEFORE any DB write or fleetctl call). LaneError → HTTP.
+# Do this before the lanes module can create the common parent.
+private_files.prepare_database(DB_PATH)
 from . import lanes_control as _lc  # noqa: E402
 
 
@@ -4192,7 +4301,7 @@ async def chat_sync(req: ChatSyncRequest,
                 ip_hash, prompt_hash, prompt_length, "failed",
                 latency_ms, None, job_id, source, err[:500],
             )
-            raise HTTPException(502, f"worker failed: {err[:200]}")
+            raise HTTPException(502, "worker failed")
 
     # Timeout reached without completion
     latency_ms = int((time.time() - t_start) * 1000)
@@ -4592,6 +4701,11 @@ async def brain_query(req: BrainQueryRequest,
 # STARTUP
 # =====================================================================
 
+device_join.install(
+    app, connect=_conn, authorize=_authorize, is_operator=_is_operator,
+    name_re=PEER_NAME_RE, utcnow=_utcnow_iso, generations=_token_generations,
+)
+
 _init_db()
 _lc.init_db()   # launched-lane registry (separate lanes.db; mirrors the table inits above)
 log.info("mesh-gateway ready: port=%d db=%s", PORT, DB_PATH)
@@ -4639,9 +4753,11 @@ def _group_actor(auth: "AuthContext", asserted: Optional[str]) -> str:
     """Acting peer. A per-peer token binds identity; a shared token cannot, so
     the asserted value is honour-system there — the same ASPIRATIONAL-UNTIL-C5
     posture the deployed gateway documents. Not a production identity boundary."""
-    if getattr(auth, "regime", None) == "per_peer_token" and getattr(auth, "peer", None):
+    if auth.kind is None and auth.regime == "per_peer_token" and auth.peer:
         return auth.peer
-    return (asserted or "").strip() or "anonymous"
+    if _is_operator(auth):
+        return (asserted or "").strip() or "anonymous"
+    _deny_binding(auth, "group_admin", "actor", asserted)
 
 
 def _require_group_admin(actor: str) -> None:

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json, logging, os, re, shutil, sqlite3, subprocess, sys, time
 from dataclasses import dataclass
 
+from . import private_files
 from . import services_control as _svc   # reuse _wrapper_trusted + FLEETCTL
 
 _log = logging.getLogger("mesh-gateway")
@@ -43,7 +44,7 @@ DB_PATH = os.environ.get(
     "LANES_DB_PATH",
     os.path.expanduser("~/.swarph/gateway/lanes.db"),
 )
-os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+private_files.prepare_database(DB_PATH)
 AUDIT_PATH = os.environ.get(
     "LANE_AUDIT_PATH",
     os.path.expanduser("~/.swarph/gateway/logs/lane_audit.jsonl"),
@@ -113,7 +114,7 @@ def create_lane(name: str, provider: str, model: str, n: int = 0) -> dict:
         raise LaneError(409, f"lane {name!r} exists")
     finally:
         con.close()
-    os.makedirs(_lane_ctx_dir(name), exist_ok=True)
+    private_files.make_folder(_lane_ctx_dir(name))
     return {"name": name, "provider": provider, "model": model, "n": 0}
 
 
@@ -211,8 +212,7 @@ def _audit(actor, lane, action, unit, result):
     # privileged action into a different outcome. Log the failure; never raise.
     # Mirrors services_control._audit.
     try:
-        os.makedirs(os.path.dirname(AUDIT_PATH), exist_ok=True)
-        with open(AUDIT_PATH, "a") as f:
+        with private_files.open_log(AUDIT_PATH) as f:
             f.write(json.dumps({"ts": time.time(), "actor": actor, "lane": lane,
                                 "action": action, "unit": unit, "result": result}) + "\n")
     except Exception as e:
