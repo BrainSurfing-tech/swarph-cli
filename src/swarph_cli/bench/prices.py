@@ -195,7 +195,7 @@ def load(force: bool = False) -> dict:
         table = _refresh_stale(prior, generated)
     else:
         table = _fetch_into_cache()
-    if not table and _reach_problem is None:
+    if not table:
         log.warning(
             "llm price table unavailable — pricing from the built-in "
             "fallbacks (pro/lite/flash). No cache at %s and the price "

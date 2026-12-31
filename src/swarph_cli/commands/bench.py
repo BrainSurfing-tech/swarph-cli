@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import shutil
 import sys
 from decimal import Decimal, InvalidOperation
@@ -383,7 +384,25 @@ def _cmd_prices(args) -> int:
         rc = refresh_prices.main()
         if rc != 0:
             return rc
-    rows = prices_mod.all_cached(force=args.refresh)
+
+    class _Hold(logging.Handler):
+        def __init__(self):
+            super().__init__(level=logging.WARNING)
+            self.records: list[logging.LogRecord] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.records.append(record)
+
+    price_log = logging.getLogger("swarph.bench.prices")
+    hold = _Hold()
+    price_log.addHandler(hold)
+    was_propagating = price_log.propagate
+    price_log.propagate = False
+    try:
+        rows = prices_mod.all_cached(force=args.refresh)
+    finally:
+        price_log.removeHandler(hold)
+        price_log.propagate = was_propagating
     problem = prices_mod._reach_problem
     if problem is not None and not rows:
         reason = problem.reason if isinstance(problem.reason, str) else str(problem.reason or "")
@@ -392,6 +411,8 @@ def _cmd_prices(args) -> int:
             file=sys.stderr,
         )
         return 1
+    for record in hold.records:
+        price_log.handle(record)
     if args.grep:
         needle = args.grep.lower()
         rows = {m: v for m, v in rows.items() if needle in m.lower()}
