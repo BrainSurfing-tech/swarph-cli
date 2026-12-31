@@ -1577,6 +1577,8 @@ async def peer_deregister(name: str, authorization: Optional[str] = Header(None)
                 )
             c.execute("DELETE FROM peer_tokens WHERE peer = ?", (name,))
             c.execute("DELETE FROM claude_peers WHERE name = ?", (name,))
+            # card #2227: an older approval must not bring the peer back.
+            device_join.close_requests(c, name)
             c.execute("COMMIT")
         except Exception:
             c.execute("ROLLBACK")

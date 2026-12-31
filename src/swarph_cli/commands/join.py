@@ -39,6 +39,10 @@ class JoinError(Exception):
         self.code = code
 
 
+class _Refused(JoinError):
+    """Nobody listens there: the request never left, so it can be sent again."""
+
+
 class _Terminated(BaseException):
     pass
 
@@ -145,8 +149,9 @@ def _request(url, method, path, body=None, token=None, timeout=15):
         if type(payload) is not dict:
             raise JoinError("invalid gateway response", code="gateway_error")
         return response.status, payload, retry
-    except (OSError, ValueError, http.client.HTTPException):
-        raise JoinError("gateway request failed; check the URL and tailnet connectivity; do not blindly retry a token pickup", code="gateway_error") from None
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        error = _Refused if isinstance(exc, ConnectionRefusedError) else JoinError
+        raise error("gateway request failed; check the URL and tailnet connectivity; do not blindly retry a token pickup", code="gateway_error") from None
     finally:
         connection.close()
 
@@ -273,7 +278,7 @@ def run_join(argv):
         with _block_termination_signals():
             fd, info = _exclusive(config_path)
             reservations.append((config_path, fd, info))
-        status, created, _ = _request(url, "POST", "/join/requests", {"name": args.name})
+        status, created, retry = _request(url, "POST", "/join/requests", {"name": args.name})
         if status != 201:
             if status == 404:
                 gw = shlex.quote(args.gateway.rstrip("/"))
@@ -294,7 +299,8 @@ def run_join(argv):
                     f"peer name {args.name!r} is already taken (name_unavailable); choose another name",
                     code="name_unavailable",
                 )
-            raise JoinError("join request refused (HTTP " + str(status) + ")", code="request_refused")
+            wait = f"; too many join requests, try again in {-(-retry // 60)} min" if status == 429 else ""
+            raise JoinError(f"join request refused (HTTP {status}){wait}", code="request_refused")
         device = created.get("device_code")
         code = created.get("user_code")
         if (not isinstance(device, str) or not _SECRET.fullmatch(device)
@@ -316,11 +322,18 @@ def run_join(argv):
         else:
             print(f"Code: {code} (expires in 15 minutes). Ask the operator to run: swarph mesh approve {code} --gateway {shlex.quote(args.gateway)} --witness <peer>", flush=True)
         deadline = time.monotonic() + 900
+        refused = None
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
-                raise JoinError("join request expired", code="expired")
-            status, picked, retry = _request(url, "POST", "/join/token", {"device_code": device}, timeout=min(15, left))
+                raise refused or JoinError("join request expired", code="expired")
+            try:
+                status, picked, retry = _request(url, "POST", "/join/token", {"device_code": device}, timeout=min(15, left))
+                refused = None
+            except _Refused as exc:  # the server restarts; our request waits in its database
+                refused = exc
+                time.sleep(min(5, max(0, deadline - time.monotonic())))
+                continue
             if status == 200:
                 break
             if ((status == 400 and picked.get("error") == "authorization_pending")

@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib
+import json
 import logging
 import os
 import secrets
@@ -227,6 +228,17 @@ def test_removed_peer_does_not_revive_a_losing_approval(g):
     error(poll(g, loser), 400, "name_unavailable")
 
 
+def test_removal_ends_older_requests_for_the_name(g):
+    allowed, waiting = approved(g), create(g)
+    register(g, "new-peer")
+    assert g.http.delete("/peers/new-peer", headers=auth(g.root)).status_code == 200
+    error(poll(g, allowed), 400, "name_unavailable")
+    error(poll(g, waiting), 400, "name_unavailable")
+    error(decide(g, waiting), 404, "request_not_found")
+    assert not g.db.execute("SELECT 1 FROM claude_peers WHERE name='new-peer'").fetchone()
+    assert poll(g, approved(g)).status_code == 200
+
+
 def test_operator_and_witness(g):
     d = create(g)
     payload = dict(user_code=d["user_code"], decision="approve", witness="witness")
@@ -394,6 +406,71 @@ def test_launcher_uses_socket_peer(g, monkeypatch):
     assert seen["proxy_headers"] is False
 
 
+def join_with(monkeypatch, tmp_path, answers):
+    """Run join against scripted answers; an exception among them is raised."""
+    from swarph_cli.commands import join
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    clock, sent, answers = [0.0], [], list(answers)
+    monkeypatch.setattr(join.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(join.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+
+    class Connection:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def request(self, _method, path, *_rest):
+            sent.append(path)
+            self.answer = answers.pop(0) if len(answers) > 1 else answers[0]
+            if isinstance(self.answer, Exception):
+                raise self.answer
+
+        def getresponse(self):
+            status, body, headers = self.answer
+            return SimpleNamespace(status=status, read=lambda _n: json.dumps(body).encode(),
+                                   getheader=lambda name, default=None: headers.get(name, default))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(join.http.client, "HTTPConnection", Connection)
+    return join.run_join([f"http://{LOOP}:1", "--name", "new-peer"]), sent, clock[0]
+
+
+CREATED = (201, {"device_code": "d" * 43, "user_code": "BCDF-GHJK", "expires_in": 900, "interval": 5}, {})
+PENDING = (400, {"error": "authorization_pending"}, {})
+DENIED = (400, {"error": "access_denied"}, {})
+
+
+@pytest.mark.skipif(os.name == "nt", reason="join requires POSIX credential storage")
+def test_join_waits_through_a_server_restart(monkeypatch, tmp_path, capsys):
+    refused = ConnectionRefusedError()
+    rc, sent, _ = join_with(monkeypatch, tmp_path, [CREATED, PENDING, refused, refused, PENDING, DENIED])
+    assert rc == 1 and sent == [CREATE] + ["/join/token"] * 5
+    assert "access_denied" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="join requires POSIX credential storage")
+def test_join_stops_when_the_server_stays_away(monkeypatch, tmp_path, capsys):
+    rc, _, waited = join_with(monkeypatch, tmp_path, [CREATED, PENDING, ConnectionRefusedError()])
+    assert rc == 1 and waited == 900
+    assert "gateway request failed" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="join requires POSIX credential storage")
+@pytest.mark.parametrize("lost", [TimeoutError(), ConnectionResetError()])
+def test_join_never_repeats_a_pickup_that_may_have_arrived(monkeypatch, tmp_path, lost):
+    rc, sent, _ = join_with(monkeypatch, tmp_path, [CREATED, PENDING, lost, PENDING])
+    assert rc == 1 and sent == [CREATE] + ["/join/token"] * 2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="join requires POSIX credential storage")
+def test_join_says_when_to_try_again(monkeypatch, tmp_path, capsys):
+    rc, _, _ = join_with(monkeypatch, tmp_path, [(429, {"error": "slow_down"}, {"Retry-After": "61"})])
+    assert rc == 1
+    assert "try again in 2 min" in capsys.readouterr().err
+
+
 @pytest.fixture
 def loopback(g):
     uvicorn = pytest.importorskip("uvicorn")
@@ -473,6 +550,12 @@ def test_loopback_readers(g, loopback, credential, monkeypatch, tmp_path, capsys
     assert ("[x] token identifies as this peer" if ok else "[ ] token identifies as this peer") in report
     url = join._gateway(loopback)[0]
     if ok:
+        # The next step that join prints keeps the address join registered; --url still wins.
+        step = ["new-peer", "--gateway", loopback, "--token-file", str(path), "--state-dir", str(tmp_path / "state")]
+        for extra, address in ([], "outbound-only://new-peer"), (["--url", "http://box:1"], "http://box:1"):
+            assert onboard.run_onboard(step + extra) == 0
+            assert g.db.execute("SELECT url FROM claude_peers WHERE name='new-peer'").fetchone()[0] == address
+        capsys.readouterr()
         assert peer_rotate._identity(url, checked) == ("new-peer", 1)
     else:
         with pytest.raises(peer_rotate.Refused):

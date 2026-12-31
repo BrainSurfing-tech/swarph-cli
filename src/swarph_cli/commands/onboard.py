@@ -134,7 +134,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--url",
         default=None,
-        help="this peer's HTTP URL for the registry (default: http://<peer>:8787).",
+        help="this peer's HTTP URL for the registry (default: the registered one, else http://<peer>:8787).",
     )
     p.add_argument(
         "--capability",
@@ -866,6 +866,8 @@ def run_onboard(argv: list[str]) -> int:
     # the write — the server-side guard still catches a real drop, and a
     # row that does not exist yet has nothing to destroy.
     gstatus, gpayload = _get_json(f"{args.gateway}/peers/{canonical}", token)
+    if gstatus == 200 and not args.url:  # the default address must not replace a stored one (#2227)
+        peer_url = gpayload.get("url") or peer_url
     if gstatus == 200 and isinstance(gpayload.get("capabilities"), dict):
         stored_caps = gpayload["capabilities"]
         dropped = sorted(set(stored_caps) - set(capabilities))

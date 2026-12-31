@@ -58,7 +58,9 @@ def _taken(db, name):
     ).fetchone() is not None
 
 
-def _close_others(db, name, now):
+def close_requests(db, name, now=None):
+    """End every living request for a name, approved ones too."""
+    now = time.time() if now is None else now
     db.execute(
         "UPDATE device_join_requests SET state='name_unavailable', ended_at=? "
         "WHERE name=? AND ended_at IS NULL AND expires_at>?", (now, name, now)
@@ -110,7 +112,7 @@ def _mint(db, row, now, stamp, generation):
         "UPDATE device_join_requests SET state='redeemed', ended_at=? WHERE device_hash=?",
         (now, row["device_hash"]),
     )
-    _close_others(db, name, now)
+    close_requests(db, name, now)
     return _reply(200, name=name, peer_token=token, witness=row["witness"],
                   registered_unratified=True)
 
@@ -177,7 +179,7 @@ def install(app, *, connect, authorize, is_operator, name_re, utcnow, generation
                 return _reply(404, error="request_not_found")
             name = row["name"]
             if _taken(db, name):
-                _close_others(db, name, now)
+                close_requests(db, name, now)
                 return _reply(409, error="name_unavailable")
             decision = data.get("decision")
             if decision == "approve":
@@ -214,7 +216,7 @@ def install(app, *, connect, authorize, is_operator, name_re, utcnow, generation
             if now >= row["expires_at"]:
                 return _reply(400, error="expired_token")
             if _taken(db, row["name"]):
-                _close_others(db, row["name"], now)
+                close_requests(db, row["name"], now)
                 return _reply(400, error="name_unavailable")
             if row["next_poll"] is not None and row["next_poll"] > now:
                 # RFC 8628 uses HTTP 400. The shipped client expects 429 and Retry-After.
