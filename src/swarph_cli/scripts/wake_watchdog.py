@@ -904,6 +904,10 @@ class PeersUnreadable(Exception):
     """Card #2050: /peers gave no trustworthy membership; the pass is skipped."""
 
 
+class ListingUnknown(Exception):
+    """A timer or process listing hit its limit. The pass is skipped."""
+
+
 def enabled_peer_names(gateway: str, token: str) -> set[str] | None:
     """Registered, enabled peer names; None only when no gateway is configured.
 
@@ -1442,7 +1446,9 @@ def _listing(argv: list[str]) -> str:
             argv, capture_output=True, text=True,
             encoding="utf-8", errors="replace", check=False,
             timeout=SUBPROCESS_TIMEOUT, role="loop", site="wake_watchdog.1440")
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+    except subprocess.TimeoutExpired as exc:
+        raise ListingUnknown(argv[0] if argv else "listing") from exc
+    except (FileNotFoundError, OSError):
         return ""
     return listed.stdout or ""
 
@@ -1902,9 +1908,15 @@ def main(argv: list[str] | None = None) -> int:
         os.path.expanduser("~/.local/state/wake-watchdog.json")))
     import time
     proc_root = _resolve_proc_root(None)
-    snapshot = _snapshot_cmdlines(_process_cmdlines(proc_root))
-    timers = _timer_lines()
-    crontab = _crontab()
+    try:
+        snapshot = _snapshot_cmdlines(_process_cmdlines(proc_root))
+        timers = _timer_lines()
+        crontab = _crontab()
+    except ListingUnknown:
+        # Same shape as peers unreadable: no scan and no state write. A missing
+        # binary stays an empty listing; only a limit skips the pass.
+        print("wake_watchdog: listing unreadable; pass skipped", flush=True)
+        return 0
     cells = cells_under(root)
     state = load_state(state_path)
     now = _clock()

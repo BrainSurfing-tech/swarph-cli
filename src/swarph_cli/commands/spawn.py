@@ -393,6 +393,9 @@ def _current_tmux_session() -> Optional[str]:
             ["tmux", "display-message", "-p", "#S"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
          timeout=proc_limit.COMMAND_S, role="command", site="spawn.391")
+    except subprocess.TimeoutExpired:
+        print("swarph spawn: the live pin was not recorded", file=sys.stderr)
+        return None
     except (OSError, subprocess.SubprocessError):
         return None
     if out.returncode != 0:
@@ -1750,12 +1753,13 @@ def _target_user_has_tmux_session(
     ``os_user``. It does not fall through to creating one as itself.
     """
     try:
-        result = proc_limit.call(subprocess.run, 
+        # lasting: sudo may ask for a password, and a limit would cut the typing off
+        result = subprocess.run(
             _sudo_has_session_argv(sudo, tmux, os_user, session),
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-         timeout=proc_limit.COMMAND_S, role="command", site="spawn.1752")
+        )
     except OSError:
         return False
     return result.returncode == 0
@@ -1810,7 +1814,8 @@ def _spawn_as_os_user(
         return 0
     if not _target_user_has_tmux_session(sudo, tmux, os_user, session, env):
         try:
-            started = proc_limit.call(subprocess.run, start, env=env, timeout=proc_limit.COMMAND_S, role="command", site="spawn.1812")
+            # lasting: sudo may ask for a password, and a limit would cut the typing off
+            started = subprocess.run(start, env=env)
         except OSError as exc:
             print(
                 f"swarph spawn: could not start the cell as {os_user}: {exc}",
@@ -3615,9 +3620,8 @@ def _opencode_prior_session(cell: Cell) -> Optional[str]:
     list --format json` rows carry `id` + `directory` + `updated`). `--continue`
     resumes the LAST session GLOBALLY, which on a multi-cell box is the wrong
     cell's session — so the membrane discovers per-directory and resumes a SPECIFIC
-    id. Never raises: fails toward fresh, because the failure DIRECTION is the
-    design (losing a resume is recoverable; emitting a resume the CLI cannot satisfy
-    may stop the cell).
+    id. A missing binary or a bad listing fails toward fresh. A limit is not
+    "no earlier session": it is re-raised, the spawn stops, and nothing starts.
     """
     binary = _opencode_binary()
     if binary is None:
@@ -3631,6 +3635,8 @@ def _opencode_prior_session(cell: Cell) -> Optional[str]:
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=15, env=env,
          role="command", site="spawn.3626")
+    except subprocess.TimeoutExpired:
+        raise
     except (OSError, subprocess.SubprocessError):
         return None
     if out.returncode != 0:

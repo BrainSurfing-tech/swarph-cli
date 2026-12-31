@@ -801,14 +801,17 @@ def _liveness_via_cmd(cmd: str) -> bool:
         return True
 
 
-def _tmux_session_exists(name: str) -> bool:
+def _tmux_session_exists(name: str) -> Optional[bool]:
+    """True, False, or None when has-session hit its limit."""
     try:
         result = proc_limit.call(subprocess.run, 
             ["tmux", "has-session", "-t", name],
             capture_output=True, timeout=5,
          role="loop", site="watchdog.805")
         return result.returncode == 0
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+    except subprocess.TimeoutExpired:
+        return None
+    except (FileNotFoundError, OSError):
         return False
 
 
@@ -1011,14 +1014,17 @@ def _pane_activity_age_sec(name: str) -> Optional[int]:
         return None
 
 
-def _tmux_kill_session(name: str) -> bool:
+def _tmux_kill_session(name: str) -> Optional[bool]:
+    """True when the session is gone, False when it is not, None on a limit."""
     try:
         result = proc_limit.call(subprocess.run, 
             ["tmux", "kill-session", "-t", name],
             capture_output=True, timeout=5,
          role="loop", site="watchdog.1015")
         return result.returncode == 0
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+    except subprocess.TimeoutExpired:
+        return None
+    except (FileNotFoundError, OSError):
         return False
 
 
@@ -1027,9 +1033,16 @@ def _spawn_via_swarph(role: str, tmux_session: str) -> bool:
 
     Reuses sidecar UUID (R5 fix) so fresh sibling takes over the same
     /resume picker slot. Cell-yaml-driven cwd, starter prompt, etc.
+    Unknown is not "no session": do not start another one.
     """
-    if _tmux_session_exists(tmux_session):
-        _tmux_kill_session(tmux_session)
+    exists = _tmux_session_exists(tmux_session)
+    if exists is None:
+        print("timeout: tmux has-session; this tick given up", file=sys.stderr)
+        return False
+    if exists:
+        if _tmux_kill_session(tmux_session) is None:
+            print("timeout: tmux kill-session; this tick given up", file=sys.stderr)
+            return False
 
     swarph_bin = os.environ.get("SWARPH_BIN", "swarph")
     spawn_cmd = (
@@ -1631,7 +1644,13 @@ def _run_local_check(args: argparse.Namespace) -> int:
         _log_event(log_path, "noop", diag, verbose)
         return 0
 
-    if not _tmux_session_exists(tmux_session):
+    session_state = _tmux_session_exists(tmux_session)
+    if session_state is None:
+        diag["decision"] = "noop_tmux_unknown"
+        print("timeout: tmux has-session; this tick given up", file=sys.stderr)
+        _log_event(log_path, "noop", diag, verbose)
+        return 7
+    if not session_state:
         # Process alive somewhere but tmux session gone — partial state.
         # Treat as A2 case: respawn fresh sibling.
         _clear_a1_marker(marker)
@@ -2102,11 +2121,11 @@ def run_install_service(args: argparse.Namespace) -> int:
         return 5
 
     try:
-        proc_limit.call(subprocess.run, ["systemctl", "daemon-reload"], check=True, timeout=proc_limit.LOOP_S, role="loop", site="watchdog.2104")
+        proc_limit.call(subprocess.run, ["systemctl", "daemon-reload"], check=True, timeout=proc_limit.COMMAND_S, role="command", site="watchdog.2104")
         proc_limit.call(subprocess.run, 
             ["systemctl", "enable", "--now", timer_name],
             check=True,
-         timeout=proc_limit.LOOP_S, role="loop", site="watchdog.2105")
+         timeout=proc_limit.COMMAND_S, role="command", site="watchdog.2105")
     except (subprocess.CalledProcessError, FileNotFoundError) as exc:
         print(f"ERROR: systemctl failed: {exc}", file=sys.stderr)
         return 5

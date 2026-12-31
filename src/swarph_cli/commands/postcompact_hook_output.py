@@ -50,10 +50,10 @@ def _maybe_pull(timeline_path: str) -> None:
         proc_limit.call(subprocess.run, 
             ["git", "-C", str(repo), "pull", "--ff-only", "-q"],
             capture_output=True, timeout=_PULL_TIMEOUT_S,
-         role="command", site="postcompact_hook_output.49", group=True)
+         role="command", site="postcompact_hook_output.49")
     except Exception:
         # 2s is the freshness budget of this hook, not the success of the turn.
-        # A timeout already printed its sentence inside proc_limit before landing here.
+        # A limit is swallowed here: a stale timeline is still a timeline.
         pass
 
 

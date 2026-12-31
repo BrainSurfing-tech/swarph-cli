@@ -5008,7 +5008,7 @@ def _tmux_enter(target: str) -> bool:
             text=True, encoding="utf-8", errors="replace",
          timeout=proc_limit.COMMAND_S, role="command", site="mesh.5002")
         return True
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return False
 
 
@@ -5119,7 +5119,7 @@ def _tmux_notify(target: str, dm_count: int) -> bool:
             text=True, encoding="utf-8", errors="replace",
          timeout=proc_limit.COMMAND_S, role="command", site="mesh.5110")
         return True
-    except (OSError, subprocess.CalledProcessError) as exc:
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         print(f"[monitor] tmux notification failed: {exc}", file=sys.stderr, flush=True)
         return False
 

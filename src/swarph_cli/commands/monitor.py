@@ -1304,7 +1304,7 @@ def _classify_drain_failure(self_name: str, pidfile_status: str,
                 ["systemctl", "is-active", unit], capture_output=True, text=True,
                 encoding="utf-8", errors="replace",
              timeout=proc_limit.LOOP_S, role="loop", site="monitor.1302")
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             continue
         if probe.returncode == 0 and probe.stdout.strip() == "active":
             try:
@@ -1334,7 +1334,7 @@ def _classify_drain_failure(self_name: str, pidfile_status: str,
                 ["systemctl", "is-active", unit], capture_output=True, text=True,
                 encoding="utf-8", errors="replace",
              timeout=proc_limit.LOOP_S, role="loop", site="monitor.1332")
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             continue
         if probe.returncode == 0 and probe.stdout.strip() == "active":
             return "supervisor_unattributable"
@@ -1562,7 +1562,7 @@ def _cmd_install_task(args: argparse.Namespace) -> int:
         cmd += ["-SwarphBin", args.swarph_bin]
     if args.start:
         cmd.append("-Start")
-    return proc_limit.call(subprocess.run, cmd, timeout=proc_limit.LOOP_S, role="loop", site="monitor.1564").returncode
+    return proc_limit.call(subprocess.run, cmd, timeout=proc_limit.COMMAND_S, role="command", site="monitor.1564").returncode
 
 
 # ── install-unit (#648 Linux supervision, #1686 macOS) ─────────────────────
@@ -1829,8 +1829,20 @@ def _installed_build() -> "tuple[str, str, str]":
 
 
 def _systemctl_run(unit_args: list[str]) -> int:
-    """Seam for tests. Returns the systemctl exit code."""
-    return proc_limit.call(subprocess.run, ["systemctl", *unit_args], timeout=proc_limit.LOOP_S, role="loop", site="monitor.1832").returncode
+    """Seam for tests. A restart that hits its limit counts as failed.
+
+    The reexec loop still restarts the next monitor. The sentence is not
+    printed here: a tick that continues is not given up.
+    """
+    verb = unit_args[0] if unit_args else ""
+    seconds = proc_limit.SYSTEMCTL_RESTART_S if verb == "restart" else proc_limit.LOOP_S
+    try:
+        return proc_limit.call(
+            subprocess.run, ["systemctl", *unit_args],
+            timeout=seconds, role="loop", site="monitor.1832",
+        ).returncode
+    except subprocess.TimeoutExpired:
+        return 1
 
 
 def _sleep(seconds: float) -> None:

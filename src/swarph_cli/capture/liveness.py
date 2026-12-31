@@ -17,22 +17,28 @@ from typing import List, Optional
 import swarph_cli.proc_limit as proc_limit
 
 
-def _tmux_has_session(holder: str) -> bool:
+def _tmux_has_session(holder: str) -> Optional[bool]:
+    """True, False, or None when the probe hit its limit."""
     try:
         return proc_limit.call(subprocess.run, 
             ["tmux", "has-session", "-t", holder],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
          timeout=proc_limit.LOOP_S, role="loop", site="liveness.21").returncode == 0
+    except subprocess.TimeoutExpired:
+        return None
     except (OSError, subprocess.SubprocessError):
         return False
 
 
-def _pane_pids(holder: str) -> List[int]:
+def _pane_pids(holder: str) -> Optional[List[int]]:
+    """Pane pids, an empty list when the session has none, or None on a limit."""
     try:
         out = proc_limit.call(subprocess.run, 
             ["tmux", "list-panes", "-t", holder, "-F", "#{pane_pid}"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
          timeout=proc_limit.LOOP_S, role="loop", site="liveness.31")
+    except subprocess.TimeoutExpired:
+        return None
     except (OSError, subprocess.SubprocessError):
         return []
     if out.returncode != 0:
@@ -58,13 +64,21 @@ def _process_alive(pid: int) -> bool:
     return True
 
 
-def probe_holder_liveness(holder: Optional[str]) -> bool:
-    """True iff `holder`'s tmux session exists AND a pane process is alive."""
+def probe_holder_liveness(holder: Optional[str]) -> Optional[bool]:
+    """True alive, False dead, None when a probe hit its limit.
+
+    None is not dead: the caller must not clear a pin or allow a second resume.
+    """
     if not holder:
         return False
-    if not _tmux_has_session(holder):
+    has = _tmux_has_session(holder)
+    if has is None:
+        return None
+    if not has:
         return False
     pids = _pane_pids(holder)
+    if pids is None:
+        return None
     if not pids:
         return False
     return any(_process_alive(pid) for pid in pids)

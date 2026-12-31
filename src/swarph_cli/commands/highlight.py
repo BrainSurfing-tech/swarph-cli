@@ -247,31 +247,22 @@ def _now_ts() -> str:
 
 
 _GIT_NETWORK = {"push", "pull", "fetch", "clone", "ls-remote"}
-_GIT_GROUP = {
-    "add", "commit", "push", "pull", "fetch", "rebase",
-    "rm", "reset", "merge", "stash", "clone",
-}
 
 
 def _git(repo: Path, *args: str, check: bool = False):
-    """Git writes run in their own session so a timeout can signal the group.
+    """A limit is not an answer. It leaves this function still raised.
 
-    Read-only git (rev-parse, status, diff) keeps a plain timeout. A timeout
-    already printed its sentence; the caller sees a non-zero result and can
-    revert a half-written line.
+    rev-parse, remote get-url and push must not be read as "not a repo",
+    "no origin", or a reason to try the push again.
     """
     kind = args[0] if args else ""
     timeout = proc_limit.GIT_NETWORK_S if kind in _GIT_NETWORK else proc_limit.GIT_LOCAL_S
-    try:
-        return proc_limit.call(
-            subprocess.run,
-            ["git", "-C", str(repo), *args],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            check=check, timeout=timeout, role="command", site="highlight.git",
-            group=kind in _GIT_GROUP,
-        )
-    except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(["git", *args], 124, "", "timed out\n")
+    return proc_limit.call(
+        subprocess.run,
+        ["git", "-C", str(repo), *args],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        check=check, timeout=timeout, role="command", site="highlight.git",
+    )
 
 
 def _resolve_dir(arg) -> Path:
@@ -440,12 +431,20 @@ def run_highlight(argv: list) -> int:
     entry = _format_line(ts, cell, highlight, memory, opt_out=no_redact) + "\n"
     with tl.open("a", encoding="utf-8") as f:
         f.write(entry)
-    add = _git(repo, "add", "TIMELINE.md")
+    try:
+        add = _git(repo, "add", "TIMELINE.md")
+    except subprocess.TimeoutExpired:
+        _revert_append(repo, entry)
+        raise
     if add.returncode != 0:
         _revert_append(repo, entry)
         print(f"swarph highlight: git add failed: {add.stderr.strip()}", file=sys.stderr)
         return 1
-    commit = _git(repo, "commit", "-m", f"highlight({cell}): {highlight[:60]}")
+    try:
+        commit = _git(repo, "commit", "-m", f"highlight({cell}): {highlight[:60]}")
+    except subprocess.TimeoutExpired:
+        _revert_append(repo, entry)
+        raise
     if commit.returncode != 0:
         _revert_append(repo, entry)
         print(f"swarph highlight: commit failed: {commit.stderr.strip()}", file=sys.stderr)
