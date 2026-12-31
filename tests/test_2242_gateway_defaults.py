@@ -564,3 +564,25 @@ def test_prior_dm_retry(env):
     assert retry.status_code == 409 and retry.content == conflict.content
     assert env.http.get("/messages", headers=env.login).json()["n"] == 0
     assert env.http.get("/messages", headers=env.root).json()["n"] == 1
+
+
+@pytest.mark.parametrize("table", ["group", "channel"])
+@pytest.mark.parametrize("kind", ["login", "join"])
+def test_name_listed_before_its_cell_exists(env, kind, table):
+    with env.s._conn() as db:
+        if table == "group":
+            db.execute("INSERT INTO group_members VALUES ('readers','later','admin','x')")
+        else:
+            db.execute("INSERT INTO channel_members(channel,peer,joined_at) VALUES ('topic','later','x')")
+    assert register(env, "later", getattr(env, kind)).status_code == 403
+    assert register(env, "free", getattr(env, kind)).status_code == 200
+    assert register(env, "later", env.root).status_code == 200
+
+
+@pytest.mark.parametrize("kind", ["login", "join"])
+def test_member_returns_to_its_own_name(env, kind):
+    assert register(env, "alpha", env.login).status_code == 200
+    with env.s._conn() as db:
+        db.execute("INSERT INTO group_members VALUES ('readers','alpha','admin','x')")
+    assert env.http.delete("/peers/alpha", headers=env.login).status_code == 200
+    assert register(env, "alpha", getattr(env, kind)).status_code == 200

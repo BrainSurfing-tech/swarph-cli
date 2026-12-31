@@ -1119,7 +1119,13 @@ def _may_register_new_name(c, name: str, owner: str) -> bool:
         "WHERE peer=? AND action='revoke' AND reason IN ('deregister','deregister:owner') "
         "ORDER BY id DESC LIMIT 1", (name,),
     ).fetchone()
-    return last is None or (last["reason"] == "deregister:owner" and last["actor"] == owner)
+    if last is not None:
+        return last["reason"] == "deregister:owner" and last["actor"] == owner
+    # A group or channel may list a name before its cell exists. Whoever
+    # takes that name takes the membership, so the operator decides.
+    return not c.execute(
+        "SELECT 1 FROM group_members WHERE peer=? UNION ALL "
+        "SELECT 1 FROM channel_members WHERE peer=?", (name, name)).fetchone()
 
 
 def _check_caller_binding(auth: AuthContext, actor_value, *, field: str, site: str,

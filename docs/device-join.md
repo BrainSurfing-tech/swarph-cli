@@ -82,8 +82,9 @@ still reject requests with an Origin header.
 
 A Meta-Edge login or join key can register a new non-admin name or renew
 a name already registered to the same owner. An absent group admin name
-requires operator approval. Other removed names can return through
-Meta-Edge only if the most recent removal was by the same account.
+requires operator approval, and so does a name that a group or channel
+already lists. A removed name can return through Meta-Edge only if the
+most recent removal was by the same account.
 Older removal records without an owner marker require operator approval.
 
 A website login can see its own peers and their features, remove its own
