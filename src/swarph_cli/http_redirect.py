@@ -25,7 +25,7 @@ def _origin(url: str) -> tuple[str, str, int] | None:
 
 
 def _ours(req: urllib.request.Request) -> bool:
-    return (req.data is not None or bool(urllib.parse.urlsplit(req.full_url).query)
+    return (getattr(req, "carried_ours", False) or req.data is not None or bool(urllib.parse.urlsplit(req.full_url).query)
             or any(name.lower() not in _HARMLESS for name, _ in req.header_items()))
 
 
@@ -42,10 +42,18 @@ class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
             if here is None or here != there:
                 if fp is not None:
                     fp.close()
+                # The new address is the server's text and may quote us: not a word of it.
                 raise urllib.error.URLError(
-                    "redirect to another origin refused, the request carries something of ours: "
-                    + " to ".join("%s://%s:%s" % o if o else "an unusable address" for o in (here, there)))
+                    "redirect to another origin refused, the request carries something of ours (sent to %s)"
+                    % ("%s://%s:%s" % here if here else "an unusable address"))
         return super().http_error_302(req, fp, code, msg, headers)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Body and query are gone after one hop on the same origin; the next must still know.
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            new.carried_ours = _ours(req)
+        return new
 
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 

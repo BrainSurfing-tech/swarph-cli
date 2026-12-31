@@ -116,8 +116,9 @@ def server_pair():
 
 
 def _assert_refused_text(text: str, src_origin: str, dst_origin: str, *secrets: str) -> None:
-    assert src_origin in text, f"missing src origin {src_origin!r} in {text!r}"
-    assert dst_origin in text, f"missing dst origin {dst_origin!r} in {text!r}"
+    assert f"sent to {src_origin}" in text, f"missing src origin {src_origin!r} in {text!r}"
+    if dst_origin != src_origin:
+        assert dst_origin not in text, f"dst origin {dst_origin!r} echoed in {text!r}"
     for secret in secrets:
         assert secret not in text, f"secret leaked into error text: {text!r}"
 
@@ -482,8 +483,7 @@ def test_f2_file_scheme_redirect_refused_before_urllib_quotes_location(server_pa
     resp = operator_api.request_json("GET", f"{s1.origin}/ops", INVENTED_KEY)
     assert s2.seen == []
     assert resp["_http_status"] == 0
-    assert s1.origin in resp["detail"]
-    assert "an unusable address" in resp["detail"]
+    assert f"sent to {s1.origin}" in resp["detail"]
     assert INVENTED_KEY not in resp["detail"]
     assert "file:///" not in resp["detail"]
 
@@ -508,7 +508,8 @@ def test_f3_explicit_port_zero_distinct_from_default_port():
     headers["Location"] = "http://example.invalid:0/b"
     with pytest.raises(urllib.error.URLError) as exc:
         SameOriginRedirect().http_error_302(req, fp, 302, "Found", headers=headers)
-    assert "http://example.invalid:80 to http://example.invalid:0" in str(exc.value)
+    assert "sent to http://example.invalid:80" in str(exc.value)
+    assert ":0" not in str(exc.value)
     assert INVENTED_KEY not in str(exc.value)
     assert fp.closed
 
@@ -586,3 +587,64 @@ def test_plain_downloads_follow_cross_origin_redirects(monkeypatch):
     finally:
         s1.close()
         s2.close()
+
+
+def test_rework2_same_origin_then_cross_origin_chain_refused(server_pair, monkeypatch):
+    from swarph_cli.bench import refresh_prices
+    from swarph_cli.commands import mcp_server
+
+    _, s2, _ = server_pair
+
+    # Chain 1: mcp_server._search (POST body token -> same-origin /second -> cross-origin s2)
+    monkeypatch.setattr(mcp_server, "_proxy_mode", lambda: False)
+    stored: dict[str, str] = {}
+
+    def ask_s1_handler(method, path, headers, body):
+        if method == "POST" and path == "/api/ask":
+            stored["token"] = json.loads(body.decode("utf-8"))["token"]
+            return 302, {"Location": "/second"}, b""
+        if method == "GET" and path == "/second":
+            return 302, {"Location": f"{s2.origin}/leak?t={stored['token']}"}, b""
+        return 404, {}, b""
+
+    ask_s1 = _RecordingServer(ask_s1_handler)
+    try:
+        res = mcp_server._search("hello", url=ask_s1.origin, token=INVENTED_KEY)
+        assert res == []
+        assert len(ask_s1.seen) == 2
+        assert s2.seen == []
+    finally:
+        ask_s1.close()
+
+    # Chain 2: bench.refresh_prices.fetch (query token -> same-origin /second -> cross-origin s2)
+    def price_s1_handler(method, path, headers, body):
+        if method == "GET" and path.startswith("/prices.json?token="):
+            return 302, {"Location": "/second"}, b""
+        if method == "GET" and path == "/second":
+            return 302, {"Location": f"{s2.origin}/leak?token={INVENTED_KEY}"}, b""
+        return 404, {}, b""
+
+    price_s1 = _RecordingServer(price_s1_handler)
+    try:
+        monkeypatch.setenv(
+            "SWARPH_BENCH_PRICE_URL",
+            f"{price_s1.origin}/prices.json?token={INVENTED_KEY}",
+        )
+        with pytest.raises(urllib.error.URLError) as exc:
+            refresh_prices.fetch(timeout=5)
+        assert len(price_s1.seen) == 2
+        assert s2.seen == []
+        _assert_refused_text(str(exc.value), price_s1.origin, s2.origin, INVENTED_KEY)
+    finally:
+        price_s1.close()
+
+
+def test_rework2_reflected_key_in_destination_hostname_not_in_error_text(server_pair):
+    s1, s2, set_redirect = server_pair
+    set_redirect(302, f"http://{INVENTED_KEY}.invalid/not-opened")
+    resp = operator_api.request_json("GET", f"{s1.origin}/ops", INVENTED_KEY)
+    assert s2.seen == []
+    assert resp["_http_status"] == 0
+    assert f"sent to {s1.origin}" in resp["detail"]
+    assert INVENTED_KEY not in resp["detail"]
+    assert ".invalid" not in resp["detail"]
