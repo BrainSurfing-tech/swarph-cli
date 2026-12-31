@@ -53,7 +53,7 @@ from swarph_cli import identity
 from swarph_cli import session_bridge, stall_alert
 from swarph_cli.console_safe import print_safe
 from swarph_cli.delivery_queue import DeliveryQueue
-from swarph_cli.gateway_default import env_gateway, require_gateway
+from swarph_cli.gateway_default import GatewayNotConfigured, env_gateway, require_gateway
 
 
 _DEFAULT_POLL_S = 30
@@ -572,10 +572,18 @@ def run_daemon(argv: list[str]) -> int:
     # concurrently-starting `swarph monitor` sees it and refuses (PR #139).
     # #578: identity is resolved above first, so a missing --self reports THAT,
     # not a missing env var. The gateway is only needed for the requests below.
-    args.gateway = require_gateway(getattr(args, "gateway", ""))
+    try:
+        args.gateway = require_gateway(getattr(args, "gateway", ""))
+    except GatewayNotConfigured as exc:
+        _print_safe(f"swarph daemon: {exc}", file=sys.stderr)
+        return 2
 
     _write_daemon_pidfile(state_dir)
-    token = _resolve_token(args.token_file)
+    try:
+        token = _resolve_token(args.token_file)
+    except RuntimeError as exc:
+        _print_safe(f"swarph daemon: {exc}", file=sys.stderr)
+        return 2
     if not token:
         _print_safe("swarph daemon: empty MESH_GATEWAY_TOKEN", file=sys.stderr)
         return 2

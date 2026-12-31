@@ -88,7 +88,7 @@ def _build_parser(parser_type=argparse.ArgumentParser) -> argparse.ArgumentParse
 
     send = sub.add_parser("send", help="send a mesh DM")
     send.add_argument("to", help="recipient peer name")
-    send.add_argument("--kind", required=True, help="message kind")
+    send.add_argument("--kind", required=True, help="message kind: status, question, answer, unblock, or fyi")
     send.add_argument(
         "--thread",
         default=None,
@@ -1053,8 +1053,7 @@ def _run_reply(args: argparse.Namespace) -> int:
               f"THAT: this gateway returns no close fact. Check the card.")
     else:
         print(f"replied id={payload.get('id')} to={to_node} kind={args.kind} "
-              f"— NOT IN A THREAD: message {args.message_id} carries no thread_id, so "
-              f"this closes no obligation. It was sent as an ordinary DM.")
+              f"(ordinary DM; no thread, closes no obligation)")
     return 0
 
 
@@ -1531,6 +1530,28 @@ def _run_mint(args: argparse.Namespace) -> int:
         except Exception:
             wstatus, who = 0, {}
         gen = who.get("key_generation") if isinstance(who, dict) else None
+        if wstatus == 404:
+            # Older server without /whoami: probe the minted peer token against
+            # /messages to verify it authenticates without printing the token.
+            qname = urllib.parse.quote(name, safe="")
+            try:
+                mstatus, _ = _http_get_json(
+                    f"{gateway}/messages?to={qname}&limit=1", peer_token
+                )
+            except Exception:
+                mstatus = 0
+            if mstatus == 200:
+                print(
+                    f"swarph mesh mint: wrote {out_path} "
+                    "(key generation could not be read; this server has no /whoami)."
+                )
+                return 0
+            print(
+                f"swarph mesh mint: wrote {out_path} but key generation could not be read "
+                f"(fallback check returned HTTP {mstatus})",
+                file=sys.stderr,
+            )
+            return 1
         if wstatus != 200 or type(gen) is not int:
             print(
                 f"swarph mesh mint: wrote {out_path} but key generation could not be read",

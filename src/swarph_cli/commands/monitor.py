@@ -395,6 +395,28 @@ def _supervisor_for_pidfile(explicit: "str | None") -> "str | None":
     return None
 
 
+def _inspect_cgroup_supervisor(pid: "int | None") -> "tuple[str | None, bool]":
+    """Return ``(unit_name_or_none, source_readable)`` from /proc/<pid>/cgroup.
+
+    ``source_readable`` is True only when /proc/<pid>/cgroup could be read
+    and was non-empty. An unreadable (None) or empty cgroup returns
+    ``(None, False)`` so callers report ``not recorded, could not be
+    determined`` rather than asserting the process was started manually.
+    """
+    if pid is None:
+        return None, False
+    text = _read_cgroup(pid)
+    if text is None or not text.strip():
+        return None, False
+    for line in text.splitlines():
+        leaf = line.rsplit("/", 1)[-1].strip()
+        if leaf.endswith(".service"):
+            if leaf.startswith("user@"):
+                continue
+            return leaf[: -len(".service")], True
+    return None, True
+
+
 def _derive_systemd_unit(pid: "int | None") -> "str | None":
     """The supervisor Linux already knows (#344 review): Windows has no
     pid→task map so the pidfile CLAIM is the whole answer there, but on
@@ -402,25 +424,7 @@ def _derive_systemd_unit(pid: "int | None") -> "str | None":
     SWARPH_SUPERVISOR, so without this every systemd-owned monitor prints
     ORPHAN while its cgroup says otherwise. Derive where you can; assert
     only where you must."""
-    if pid is None:
-        return None
-    text = _read_cgroup(pid)
-    if not text:
-        return None
-    for line in text.splitlines():
-        # v2: "0::/system.slice/swarph-monitor@cell.service"; v1 carries the
-        # same unit path per subsystem. The leaf is the unit name.
-        leaf = line.rsplit("/", 1)[-1].strip()
-        if leaf.endswith(".service"):
-            # user@<uid>.service passes the suffix test but is the systemd
-            # SESSION MANAGER, not a supervisor (#647): it restarts nothing,
-            # owns no lifecycle — a process directly under it is unsupervised.
-            # Accepting it would be a false GREEN shipped inside the fix for
-            # a false RED. Keep looking.
-            if leaf.startswith("user@"):
-                continue
-            return leaf[: -len(".service")]
-    return None
+    return _inspect_cgroup_supervisor(pid)[0]
 
 
 def _self_name_was_derived(args: argparse.Namespace) -> bool:
@@ -822,6 +826,11 @@ def _collect(args: argparse.Namespace) -> dict:
             "delivery_gap": max(0, observed - delivered),
         })
 
+    derived, cgroup_readable = (
+        _inspect_cgroup_supervisor((rec or {}).get("pid"))
+        if pstatus == "live_ours" else (None, False)
+    )
+
     return {
         "self": self_name,
         "state_dir": str(state_dir),
@@ -847,10 +856,8 @@ def _collect(args: argparse.Namespace) -> dict:
         # ...and who the OS says owns it, where the OS can answer (#344
         # review): on Linux the cgroup names the systemd unit even when no
         # claim was recorded. None on Windows or unreadable procfs.
-        "supervisor_derived": (
-            _derive_systemd_unit((rec or {}).get("pid"))
-            if pstatus == "live_ours" else None
-        ),
+        "supervisor_derived": derived,
+        "supervisor_source_readable": cgroup_readable,
         "supervision_hold": (state_dir / _SUPERVISION_HOLD).exists(),
         # #654 R4: a hold against reinstall-triggered REEXEC is recorded as a
         # file with its reason, and status is where it is READ — a hold that
@@ -965,9 +972,10 @@ def _print_status(info: dict, pending: int) -> None:
                   "restarted under a different name")
     elif derived:
         print(f"  supervised by: systemd:{derived} (derived from cgroup)")
+    elif info.get("supervisor_source_readable"):
+        print("  supervised by: none (started manually)")
     else:
-        print("  supervised by: NOTHING ON RECORD — hand-started or predates "
-              "#644 (ORPHAN)")
+        print("  supervised by: not recorded, could not be determined")
     print(f"  state: {info['state_dir']}")
     print(f"  observation cursor: last_msg_id={info['observation_cursor']}")
     hb_line = _drain_heartbeat_line(info)

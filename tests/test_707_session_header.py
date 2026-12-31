@@ -300,6 +300,7 @@ READERS = {
     ("commands/mcp_server.py", "_dm_thread", "/messages?thread_id="),
     ("commands/mcp_server.py", "_dm_unread", "/messages?to="),
     ("commands/mesh.py", "_run_inbox", "/messages?"),
+    ("commands/mesh.py", "_run_mint", "/messages?to="),
     ("commands/mesh.py", "_find_inbox_message", "/messages?to_node="),
     ("commands/mesh.py", "_poll_channel_subscriptions_inner", "/messages?"),
     ("commands/mesh.py", "_monitor_iteration._poll", "/messages?"),
