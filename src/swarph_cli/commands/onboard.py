@@ -816,6 +816,22 @@ def _print_checklist(peer: str, gateway: str) -> int:
     return 1
 
 
+def _claude_credentials_missing() -> bool:
+    """True only when ~/.claude/.credentials.json is confirmed absent.
+
+    In doubt (file exists, symlink exists, or filesystem check fails), return
+    False so the WARN from verify_subscription_setup() stays visible.
+    """
+    creds = Path.home() / ".claude" / ".credentials.json"
+    try:
+        creds.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def run_onboard(argv: list[str]) -> int:
     """Entry point invoked by ``swarph_cli.main`` verb dispatch.
 
@@ -1102,9 +1118,8 @@ def run_onboard(argv: list[str]) -> int:
         verify_subscription_setup()
         print_safe("      ok (Claude subscription credentials + binary verified)")
     except Exception as exc:
-        if isinstance(exc, RuntimeError) and (
-            "subscription auth missing" in str(exc)
-            or "claude binary missing" in str(exc)
+        if isinstance(exc, FileNotFoundError) or (
+            isinstance(exc, RuntimeError) and _claude_credentials_missing()
         ):
             print_safe(
                 "      not configured (optional Claude CLI login not present — "

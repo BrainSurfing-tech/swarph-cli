@@ -29,7 +29,14 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _stub_onboard_deps(monkeypatch, *, register_body=None, peers=None, sub_fn=None):
+def _stub_onboard_deps(
+    monkeypatch,
+    *,
+    register_body=None,
+    peers=None,
+    sub_fn=None,
+    stub_sub: bool = True,
+):
     import swarph_shared
 
     if register_body is None:
@@ -53,12 +60,13 @@ def _stub_onboard_deps(monkeypatch, *, register_body=None, peers=None, sub_fn=No
 
     monkeypatch.setattr(onboard, "_post_json", fake_post)
     monkeypatch.setattr(onboard, "_get_json", fake_get)
-    monkeypatch.setattr(
-        swarph_shared,
-        "verify_subscription_setup",
-        sub_fn or (lambda: True),
-        raising=False,
-    )
+    if stub_sub or sub_fn is not None:
+        monkeypatch.setattr(
+            swarph_shared,
+            "verify_subscription_setup",
+            sub_fn or (lambda: True),
+            raising=False,
+        )
 
 
 # ── Point 3: first-peer mint home/out-of-band guidance ──────────────────────
@@ -628,43 +636,97 @@ def test_point_14_no_tracebacks_on_missing_gateway_or_token(monkeypatch, tmp_pat
 # ── Point 15: calm non-alarming messages ────────────────────────────────────
 
 
-@pytest.mark.parametrize(
-    "msg",
-    [
-        "subscription auth missing at ~/.credentials.json",
-        "claude binary missing from PATH",
-    ],
-)
-def test_point_15_onboard_optional_cli_login_is_calm_on_stdout(monkeypatch, tmp_path, capsys, msg):
+def test_point_15_onboard_missing_credentials_in_empty_home_is_calm(
+    monkeypatch, tmp_path, capsys
+):
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.setenv("USERPROFILE", str(empty_home))
     monkeypatch.setenv("MESH_GATEWAY_TOKEN", "operator-fixture-tok")
-
-    def boom():
-        raise RuntimeError(msg)
-
-    _stub_onboard_deps(monkeypatch, sub_fn=boom)
+    _stub_onboard_deps(monkeypatch, stub_sub=False)
     rc = onboard.run_onboard(
         ["new-peer", "--gateway", "http://127.0.0.1:8788", "--state-dir", str(tmp_path / "state")]
     )
     cap = capsys.readouterr()
     assert rc == 0
-    assert "not configured (optional Claude CLI login not present — not needed for mesh messaging)" in cap.out
+    assert (
+        "not configured (optional Claude CLI login not present — "
+        "not needed for mesh messaging)"
+    ) in cap.out
     assert "WARN" not in cap.err
 
 
-def test_point_15_onboard_permissive_credentials_still_warns_stderr(monkeypatch, tmp_path, capsys):
+def test_point_15_onboard_permissive_credentials_in_adversarial_home_warns(
+    monkeypatch, tmp_path, capsys
+):
+    home = tmp_path / "subscription auth missing"
+    (home / ".claude").mkdir(parents=True)
+    creds = home / ".claude" / ".credentials.json"
+    creds.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("MESH_GATEWAY_TOKEN", "operator-fixture-tok")
+    if sys.platform != "win32":
+        creds.chmod(0o644)
+        _stub_onboard_deps(monkeypatch, stub_sub=False)
+    else:
+        def boom():
+            raise RuntimeError("permissive .credentials.json mode 0644")
 
-    def boom():
-        raise RuntimeError("permissive .credentials.json mode 0644")
-
-    _stub_onboard_deps(monkeypatch, sub_fn=boom)
+        _stub_onboard_deps(monkeypatch, sub_fn=boom)
     rc = onboard.run_onboard(
         ["new-peer", "--gateway", "http://127.0.0.1:8788", "--state-dir", str(tmp_path / "state")]
     )
     cap = capsys.readouterr()
     assert rc == 0
     assert "WARN:" in cap.err
-    assert "0644" in cap.err
+    assert ("0o644" in cap.err or "0644" in cap.err)
+    assert "not configured" not in cap.out
+
+
+def test_point_15_onboard_dangling_symlink_and_unexpected_error_warn(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setenv("MESH_GATEWAY_TOKEN", "operator-fixture-tok")
+
+    if sys.platform != "win32":
+        link_home = tmp_path / "link-home"
+        (link_home / ".claude").mkdir(parents=True)
+        (link_home / ".claude" / ".credentials.json").symlink_to(
+            link_home / "nonexistent"
+        )
+        monkeypatch.setenv("HOME", str(link_home))
+        monkeypatch.setenv("USERPROFILE", str(link_home))
+
+        def missing():
+            raise RuntimeError("missing")
+
+        _stub_onboard_deps(monkeypatch, sub_fn=missing)
+        rc = onboard.run_onboard(
+            ["new-peer", "--gateway", "http://127.0.0.1:8788", "--state-dir", str(tmp_path / "state1")]
+        )
+        cap = capsys.readouterr()
+        assert rc == 0
+        assert "WARN:" in cap.err
+        assert "not configured" not in cap.out
+
+    empty_home = tmp_path / "empty-home-unexpected"
+    empty_home.mkdir()
+    monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.setenv("USERPROFILE", str(empty_home))
+
+    def unexpected():
+        raise ValueError("unexpected")
+
+    _stub_onboard_deps(monkeypatch, sub_fn=unexpected)
+    rc = onboard.run_onboard(
+        ["new-peer", "--gateway", "http://127.0.0.1:8788", "--state-dir", str(tmp_path / "state2")]
+    )
+    cap = capsys.readouterr()
+    assert rc == 0
+    assert "WARN:" in cap.err
+    assert "not configured" not in cap.out
 
 
 def test_point_15_reply_and_monitor_status_are_calm(monkeypatch, tmp_path, capsys):
@@ -682,27 +744,66 @@ def test_point_15_reply_and_monitor_status_are_calm(monkeypatch, tmp_path, capsy
     assert "(ordinary DM; no thread, closes no obligation)" in out
     assert "NOT IN A THREAD" not in out
 
-    # monitor status on hand-started process
-    monkeypatch.setenv("SWARPH_SELF", "me-peer")
-    monkeypatch.setattr(monitor, "_read_cgroup", lambda _pid: "")
+    # monitor status supervision — all three answers
     state_dir = tmp_path / "mon"
     state_dir.mkdir()
     pidfile = state_dir / "monitor.pid"
-    pidfile.write_text(
-        json.dumps({
+
+    def _write_pid(supervisor=None):
+        rec = {
             "pid": os.getpid(),
             "self": "me-peer",
             "sinks": ["pull"],
             "started_at": time.time(),
             "cmdline": mesh._proc_cmdline(os.getpid()),
-        }),
-        encoding="utf-8",
+        }
+        if supervisor is not None:
+            rec["supervisor"] = supervisor
+        pidfile.write_text(json.dumps(rec), encoding="utf-8")
+
+    # 1. Unit (derived from cgroup, and explicit pidfile claim)
+    _write_pid()
+    monkeypatch.setattr(
+        monitor, "_read_cgroup",
+        lambda _pid: "0::/system.slice/swarph-monitor@me-peer.service\n",
     )
     assert monitor.run_monitor(["status", "--state-dir", str(state_dir)]) in (0, 1)
     out = capsys.readouterr().out
-    assert "  supervised by: none (started manually)" in out
+    assert "  supervised by: systemd:swarph-monitor@me-peer (derived from cgroup)" in out
     assert "ORPHAN" not in out
     assert "NOTHING ON RECORD" not in out
+
+    _write_pid(supervisor="task:Swarph me-peer")
+    monkeypatch.setattr(monitor, "_read_cgroup", lambda _pid: None)
+    assert monitor.run_monitor(["status", "--state-dir", str(state_dir)]) in (0, 1)
+    out = capsys.readouterr().out
+    assert "  supervised by: task:Swarph me-peer" in out
+    assert "ORPHAN" not in out
+    assert "NOTHING ON RECORD" not in out
+
+    # 2. Manual (readable cgroup naming no supervising unit)
+    _write_pid()
+    for cgroup in (
+        "0::/user.slice/user-1000.slice/session-3.scope\n",
+        "0::/user.slice/user-1000.slice/user@1000.service\n",
+    ):
+        monkeypatch.setattr(monitor, "_read_cgroup", lambda _pid, cg=cgroup: cg)
+        assert monitor.run_monitor(["status", "--state-dir", str(state_dir)]) in (0, 1)
+        out = capsys.readouterr().out
+        assert "  supervised by: none (started manually)" in out
+        assert "ORPHAN" not in out
+        assert "NOTHING ON RECORD" not in out
+        assert "not recorded" not in out
+
+    # 3. Unknown (unreadable None OR empty "" cgroup)
+    for cgroup in (None, ""):
+        monkeypatch.setattr(monitor, "_read_cgroup", lambda _pid, cg=cgroup: cg)
+        assert monitor.run_monitor(["status", "--state-dir", str(state_dir)]) in (0, 1)
+        out = capsys.readouterr().out
+        assert "  supervised by: not recorded, could not be determined" in out
+        assert "none (started manually)" not in out
+        assert "ORPHAN" not in out
+        assert "NOTHING ON RECORD" not in out
 
 
 # ── Point 17: `swarph mesh send --help` lists valid kinds ───────────────────

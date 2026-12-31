@@ -228,7 +228,7 @@ def test_status_marks_an_unclaimed_pid(monkeypatch, tmp_path, capsys):
     _write_pidfile(tmp_path, _own_record())
     assert _run(["status"], tmp_path) in (0, 1)
     out = capsys.readouterr().out
-    assert "supervised by: none (started manually)" in out
+    assert "supervised by: not recorded, could not be determined" in out
 
 
 def test_status_derives_the_unit_from_cgroup_when_nothing_claims(

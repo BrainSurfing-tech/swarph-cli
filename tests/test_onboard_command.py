@@ -613,6 +613,14 @@ def test_run_onboard_gateway_error_returns_2(monkeypatch, tmp_path, capsys):
 def test_run_onboard_subscription_check_failure_is_warning_not_fatal(
     monkeypatch, tmp_path, capsys
 ):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    creds_dir = tmp_path / ".claude"
+    creds_dir.mkdir()
+    creds = creds_dir / ".credentials.json"
+    creds.write_text("{}", encoding="utf-8")
+    if sys.platform != "win32":
+        creds.chmod(0o600)
     monkeypatch.setenv("MESH_GATEWAY_URL", "http://gw.test:8788")  # #578: no host default
     """§15.6 #10 deferred non-Claude runtimes — subscription check
     failure shouldn't block onboard."""
