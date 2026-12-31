@@ -58,5 +58,14 @@ class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
+class _AtFirstUse(urllib.request.OpenerDirector):
+    """Built at the first request, as urllib does, so it sees the proxy settings of that moment."""
+
+    def open(self, *args, **kwargs):
+        opener = urllib.request.build_opener(SameOriginRedirect())
+        urllib.request.install_opener(opener)
+        return opener.open(*args, **kwargs)
+
+
 def install() -> None:
-    urllib.request.install_opener(urllib.request.build_opener(SameOriginRedirect()))
+    urllib.request.install_opener(_AtFirstUse())

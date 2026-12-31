@@ -349,13 +349,14 @@ def test_subprocess_wake_watchdog_cell_probe_and_gateway_server(server_pair, tmp
     code_gw = (
         "import urllib.error, urllib.request, sys\n"
         "import swarph_cli.gateway.server\n"
-        "from swarph_cli.http_redirect import SameOriginRedirect\n"
+        "from swarph_cli.http_redirect import SameOriginRedirect, _AtFirstUse\n"
         "assert urllib.request._opener is not None\n"
-        "assert any(isinstance(h, SameOriginRedirect) for h in urllib.request._opener.handlers)\n"
+        "assert isinstance(urllib.request._opener, _AtFirstUse)\n"
         f"req = urllib.request.Request({(s1.origin + '/gw')!r}, headers={{'Authorization': 'Bearer ' + {INVENTED_KEY!r}}})\n"
         "try:\n"
         "    urllib.request.urlopen(req, timeout=5)\n"
         "except urllib.error.URLError as exc:\n"
+        "    assert any(isinstance(h, SameOriginRedirect) for h in urllib.request._opener.handlers)\n"
         "    print(str(exc))\n"
         "    sys.exit(0)\n"
         "sys.exit(1)\n"
@@ -374,20 +375,29 @@ def test_subprocess_wake_watchdog_cell_probe_and_gateway_server(server_pair, tmp
 
 
 def test_proxies_preserved_and_bench_no_redirect_unchanged(server_pair, monkeypatch):
-    from swarph_cli.http_redirect import SameOriginRedirect, install
+    from swarph_cli.http_redirect import SameOriginRedirect, _AtFirstUse, install
 
     s1, s2, set_redirect = server_pair
+    proxy = _RecordingServer(
+        lambda m, p, h, b: (200, {"Content-Type": "application/json"}, b'{"ok": true}')
+    )
     prev_opener = urllib.request._opener
     try:
         monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9999")
         install()
+        assert isinstance(urllib.request._opener, _AtFirstUse)
+
+        monkeypatch.setenv("HTTP_PROXY", proxy.origin)
+        with urllib.request._opener.open("http://gw.invalid/proxy-check", timeout=5) as resp:
+            assert resp.status == 200
         opener = urllib.request._opener
         proxy_handlers = [h for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler)]
         assert proxy_handlers, f"ProxyHandler missing from {opener.handlers!r}"
-        assert proxy_handlers[0].proxies.get("http") == "http://127.0.0.1:9999"
+        assert proxy_handlers[0].proxies.get("http") == proxy.origin
         assert any(isinstance(h, SameOriginRedirect) for h in opener.handlers)
     finally:
         urllib.request.install_opener(prev_opener)
+        proxy.close()
 
     # bench/backends.py _AUTH_HTTP_OPENER (_NoRedirect) still refuses same-origin redirects
     set_redirect(302, f"{s1.origin}/new")
@@ -648,3 +658,81 @@ def test_rework2_reflected_key_in_destination_hostname_not_in_error_text(server_
     assert f"sent to {s1.origin}" in resp["detail"]
     assert INVENTED_KEY not in resp["detail"]
     assert ".invalid" not in resp["detail"]
+
+
+def test_rework2_proxy_set_after_import_used_and_guard_active():
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(SRC_DIR)
+    for var in (
+        "http_proxy",
+        "HTTP_PROXY",
+        "https_proxy",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "no_proxy",
+        "NO_PROXY",
+    ):
+        env.pop(var, None)
+
+    # 1. Plain download through proxy set AFTER import
+    proxy = _RecordingServer(
+        lambda m, p, h, b: (200, {"Content-Type": "application/json"}, b'{"ok": true}')
+    )
+    try:
+        code1 = (
+            "import os, urllib.request, swarph_cli\n"
+            f'os.environ["http_proxy"] = "http://127.0.0.1:{proxy.port}"\n'
+            'with urllib.request.urlopen("http://gw.invalid/x", timeout=5) as resp:\n'
+            "    print(resp.status)\n"
+        )
+        proc1 = subprocess.run(
+            [sys.executable, "-c", code1],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc1.returncode == 0, f"stderr={proc1.stderr} stdout={proc1.stdout}"
+        assert proc1.stdout.strip() == "200"
+        assert len(proxy.seen) == 1
+    finally:
+        proxy.close()
+
+    # 2. Proxy set AFTER import + two-hop credentialed chain through proxy
+    def chain_handler(method, path, headers, body):
+        if path.endswith("/start"):
+            return 302, {"Location": "/second"}, b""
+        if path.endswith("/second"):
+            return 302, {"Location": f"http://other.invalid/leak?t={INVENTED_KEY}"}, b""
+        return 500, {}, b""
+
+    chain_proxy = _RecordingServer(chain_handler)
+    try:
+        code2 = (
+            "import os, sys, urllib.error, urllib.request, swarph_cli\n"
+            f'os.environ["http_proxy"] = "http://127.0.0.1:{chain_proxy.port}"\n'
+            f'req = urllib.request.Request("http://gw.invalid/start", data=b\'{{"k":"\' + {INVENTED_KEY!r}.encode() + b\'"}}\', method="POST")\n'
+            "try:\n"
+            "    urllib.request.urlopen(req, timeout=5)\n"
+            "except urllib.error.URLError as exc:\n"
+            "    print(str(exc))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        )
+        proc2 = subprocess.run(
+            [sys.executable, "-c", code2],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc2.returncode == 0, f"stderr={proc2.stderr} stdout={proc2.stdout}"
+        assert len(chain_proxy.seen) == 2
+        assert "sent to http://gw.invalid:80" in proc2.stdout
+        assert INVENTED_KEY not in proc2.stdout
+        assert "other.invalid" not in proc2.stdout
+    finally:
+        chain_proxy.close()

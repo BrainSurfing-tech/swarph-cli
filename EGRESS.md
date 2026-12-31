@@ -47,3 +47,4 @@ the probe's own code. Measured on the lab host at this change: 152s.
 | src/swarph_cli/commands/version.py | urllib.request.urlopen | https://pypi.org/pypi/{name}/json | nothing (GET package metadata; name only) | opt-in (--check / version command) |
 | src/swarph_cli/bench/refresh_prices.py | urllib.request.urlopen | https://raw.githubusercontent.com/BerriAI/litellm/main (price list) | nothing (GET price table) | opt-in (bench refresh run) |
 | src/swarph_cli/bench/backends.py | urllib.request.urlopen | configured bench backend base URLs (127.0.0.1 ports) | bench prompts as JSON to local backends | opt-in (bench run) |
+| src/swarph_cli/http_redirect.py | urllib.request.urlopen | caller-selected URL (materializes package SameOriginRedirect opener at first use) | forwards caller request/body/headers with cross-origin credential redirect guard | default (global urllib opener) |
