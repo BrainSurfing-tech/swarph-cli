@@ -35,7 +35,8 @@ class PortInRange(urllib.request.BaseHandler):
 
     def http_open(self, req):
         try:
-            for place in (req.host, urllib.parse.urlsplit(req.full_url).netloc):
+            # Decoded as urllib decodes it: %3A is a colon by the time it connects.
+            for place in (req.host, urllib.parse.unquote(urllib.parse.urlsplit(req.full_url).netloc)):
                 urllib.parse.urlsplit("//" + place).port
         except ValueError:
             raise urllib.error.URLError("a port in the address or in the proxy is not between 0 and 65535") from None

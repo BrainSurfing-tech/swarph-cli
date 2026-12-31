@@ -743,19 +743,23 @@ def test_rework2_proxy_set_after_import_used_and_guard_active():
 
 
 @pytest.mark.parametrize("beyond", [65536, 2 * 65536])
-@pytest.mark.parametrize("way", ["address", "colon as %3A", "ftp", "proxy", "proxy to https", "address behind a good proxy"])
+@pytest.mark.parametrize("way", ["address", "colon as %3A", "ftp", "proxy", "proxy to https", "address behind a good proxy", "%3A behind a good proxy",
+                                 "ftp behind a good proxy", "https behind a good proxy"])
 def test_a_port_above_65535_never_reaches_another_program(server_pair, monkeypatch, beyond, way):
     """urllib hands the number on as text; 65536 more is the same port to the system."""
     s1, _, _ = server_pair
     wrong = f"http://127.0.0.1:{urllib.parse.urlsplit(s1.origin).port + beyond}"
     url = {"address": wrong, "colon as %3A": wrong.replace("1:", "1%3A"), "ftp": wrong.replace("http", "ftp"),
            "proxy": "http://gw.invalid", "proxy to https": "https://gw.invalid",
-           "address behind a good proxy": f"http://gw.invalid:{9 + beyond}"}[way] + "/x"
-    for name in ("http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"):
+           "address behind a good proxy": f"http://gw.invalid:{9 + beyond}",
+           "%3A behind a good proxy": f"http://gw.invalid%3A{9 + beyond}",
+           "ftp behind a good proxy": f"ftp://gw.invalid%3A{9 + beyond}",
+           "https behind a good proxy": f"https://gw.invalid%3A{9 + beyond}"}[way] + "/x"
+    for name in ("http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ftp_proxy"):
         monkeypatch.delenv(name, raising=False)
     if "proxy" in way:
-        monkeypatch.setenv("http_proxy", s1.origin if "good" in way else wrong)
-        monkeypatch.setenv("https_proxy", wrong)
+        for name in ("http_proxy", "https_proxy", "ftp_proxy"):
+            monkeypatch.setenv(name, s1.origin if "good" in way else wrong)
     monkeypatch.setattr(urllib.request, "_opener", None)
     http_redirect.install()
     openers = {
