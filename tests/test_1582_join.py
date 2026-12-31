@@ -137,7 +137,10 @@ def test_existing_token_is_never_overwritten_or_sent_upstream(tmp_path, gateway)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX credential storage; Windows is refused first")
-@pytest.mark.parametrize("host", ["100.63.255.255", "100.128.0.1", "evil.ts.net.example", "ts.net", "127.0.0.1", "localhost"])
+@pytest.mark.parametrize("host", [
+    "100.63.255.255", "100.128.0.1", "evil.ts.net.example", "ts.net",
+    "localhost", "0.0.0.0", "10.0.0.1", "128.0.0.1", "127.0.0.1.example.com",
+])
 def test_non_tailnet_http_refused_without_unsafe_acknowledgement(tmp_path, gateway, host):
     url, calls, _ = gateway
     port = url.rsplit(":", 1)[1]

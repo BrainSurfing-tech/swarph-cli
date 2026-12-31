@@ -91,6 +91,7 @@ swarph hooks             install Claude Code hooks as reusable artifacts
 swarph gh-route <sub>    GitHub identity router — resolve THIS cell's gh login from its
                          mesh identity and inject GH_TOKEN per call, or REFUSE (hook/show/doctor)
 swarph install-wake-hook install the silent DM-wake SessionStart hook for this cell
+swarph join <gateway> --name <peer>   device-code join on a new machine (saves 0600 token + join.json)
 swarph onboard / ratify  bring a new peer into the mesh (mechanics + witness ratification)
 swarph import <path>     port a session from another CLI into swarph-native format
 ```
@@ -818,6 +819,87 @@ swarph add swarph://skill/swarph-builtin/swarph-intro     # install a builtin sk
 **Content-addressed, not host-addressed.** A `swarph://` URI resolves *to the artifact*, not to a particular server: the CLI fetches it from any cell or registry that publishes it and hash-verifies against `#sha256`, so the same artifact can be served from anywhere — the BitTorrent-magnet property. Today the URI is copy-paste; a `swarph://` OS protocol-handler for click-to-install — the way `magnet:` opens a torrent client — is a future UX layer.
 
 **Activation.** Like hooks, freshly-installed hooks and skills are not hot-loaded into the running session — reopen `/hooks` (or restart the session) once to pick them up.
+
+### `swarph join`
+
+**Which servers support `swarph join`:** servers that expose the device-code endpoints (`/join/requests`, `/join/requests/preview`, `/join/requests/decision`, `/join/token`), such as the separate gateway deployment.
+
+**`swarph gateway serve` (the server bundled in this package) does NOT support device join yet.** Calling `swarph join` or `swarph mesh approve` against `swarph gateway serve` returns HTTP `404` and saves no credential.
+
+#### Adding a newcomer on `swarph gateway serve`
+
+Use `swarph onboard` with the operator token instead:
+
+**Step 1 (Operator)** starts the server in the operator's home (it stays running in that terminal) and saves the printed operator token (`mode 600`) inside a new private folder (`mode 700`) in a second terminal:
+
+```bash
+# Run in the operator's home (stays running in this terminal):
+swarph gateway serve --host 127.0.0.1 --port 18788
+```
+
+```bash
+# Run in a second terminal in the operator's home (paste the printed token, press Enter, then Ctrl-D):
+(umask 077; mkdir ~/swarph-operator && cat > ~/swarph-operator/token)
+```
+
+The server generates a new operator token on each start unless you pass one, so after a restart remove the old folder first with `rm -r ~/swarph-operator`.
+
+**Step 2 (Operator)** creates the operator's and newcomer's tokens in the operator's home:
+
+```bash
+# Run in the operator's home:
+swarph onboard alice --gateway http://127.0.0.1:18788 --token-file ~/swarph-operator/token
+swarph onboard bob --gateway http://127.0.0.1:18788 --token-file ~/swarph-operator/token
+```
+
+On a fresh `swarph gateway serve` (before any peer is ratified), `swarph onboard bob` writes the once-only token file `~/.config/swarph/bob.peer_token` (mode `600`) in the operator's home directory. Transfer `bob.peer_token` to the newcomer out of band. *(On an established server that already has a ratified peer and `/whoami`, `swarph onboard` defers token minting and `swarph mesh mint <name> --gateway <url> --token-file ~/swarph-operator/token --out ./<name>.peer_token` creates the handoff file instead.)*
+
+**Step 3 (Newcomer)** saves the file in the newcomer's home as `~/.config/swarph/bob.peer_token` (mode `600`) and sends a message to `alice`:
+
+```bash
+# Run in the newcomer's home:
+mkdir -p -m 700 ~/.config/swarph
+install -m 600 /path/to/bob.peer_token ~/.config/swarph/bob.peer_token
+swarph mesh send alice --as bob --gateway http://127.0.0.1:18788 --kind fyi --content "hello from bob"
+```
+
+**Step 4 (Operator)** reads `alice`'s inbox in the operator's home and answers using the `<message-id>` shown by `inbox`:
+
+```bash
+# Run in the operator's home:
+swarph mesh inbox --as alice --gateway http://127.0.0.1:18788
+swarph mesh reply <message-id> --as alice --gateway http://127.0.0.1:18788 --content "hello bob"
+```
+
+**Step 5 (Newcomer)** reads the answer in the newcomer's home:
+
+```bash
+# Run in the newcomer's home:
+swarph mesh inbox --as bob --gateway http://127.0.0.1:18788
+```
+
+For a **newcomer on another machine**, `127.0.0.1` only listens on the operator's machine, so bind a reachable private or tailnet address with `swarph gateway serve --host <tailnet-or-private-ip> --port 18788` (or sit behind HTTPS) and pass `--gateway http://<tailnet-or-private-ip>:18788` (or `--gateway https://...`). Plain HTTP belongs inside a private or encrypted network (such as a tailnet) or on local loopback, never exposed without HTTPS.
+
+#### Using `swarph join` on servers that support device join
+
+On a new machine, run `swarph join` first, then `swarph onboard`. It performs device-code onboarding without a human-mediated token handoff:
+
+```bash
+swarph join <gateway-url> --name <peer>
+swarph join <gateway-url> --name <peer> --json
+```
+
+What a newcomer sees:
+- **Immediate approval code:** the `Code: XXXX-XXXX ...` line is flushed immediately to stdout, so piped callers see it before approval polling finishes.
+- **Private credential storage:** reserves and writes `~/.config/swarph/<name>.peer_token` first and `<name>.join.json` second (mode `0600` files inside a `0700` directory).
+- **Name collisions:** when the gateway replies `409` with `name_unavailable`, `swarph join` explains that the peer name is already taken and asks you to choose another name.
+- **Clean interruption & post-save safety:** closed stdin skips interactive prompts cleanly without failing. A `SIGTERM` before the token is saved removes empty reservation files so a retry with the same name works; any failure *after* the token is saved leaves the `0600` token file untouched, reports `credential kept` with the token file path, and never prints secrets.
+- **`--json` NDJSON events:** emits only compact single-line JSON objects to stdout (`flush=True`), with no prose on stdout/stderr and no interactive prompts:
+  - `code` — emitted immediately after `POST /join/requests` succeeds (`name`, `gateway`, `user_code`, `expires_in`, `interval`, `transport`, `approve_command`)
+  - `approved` — emitted on exit `0` (`name`, `gateway`, `witness`, `registered_unratified`, `credential_kept`, `token_file`, `config_file`, `handshake_sent`, `questions`, `next_command`)
+  - `failed` — emitted on exit `1` (`name`, `gateway`, `error`, `message`, `credential_kept`, `token_file`, `config_file`), including `error: "join_unsupported"` when `/join/requests` returns HTTP `404`
+
+`peer_token` and `device_code` are never printed in text or `--json` output.
 
 ### `swarph onboard` + `swarph ratify` (Phase 5.5)
 
