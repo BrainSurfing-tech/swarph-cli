@@ -345,6 +345,20 @@ def test_command_child_that_never_answers(tmp_path, capsys):
     assert not _alive(int(pidfile.read_text(encoding="utf-8").strip()))
 
 
+@pytest.fixture(autouse=True)
+def _plain_git_settings(tmp_path_factory, monkeypatch):
+    """No git call here reads the machine's own settings, from the first one on.
+
+    With core.autocrlf=true, usual on Windows, a file is committed with other
+    line ends than it has on disk. A test that dropped the setting later saw a
+    changed file, but only when git looked into it again, so by chance (card #2245).
+    """
+    empty = tmp_path_factory.mktemp("gitsettings") / "gitconfig"
+    empty.write_bytes(b"")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
+
+
 def _git(repo: Path, *args: str, check: bool = True):
     return subprocess.run(
         ["git", "-C", str(repo), *args],
@@ -364,10 +378,10 @@ def test_hung_commit_a_clears_the_lock_and_the_child(tmp_path):
     _git(repo, "config", "user.email", "t@example.com")
     _git(repo, "config", "user.name", "t")
     _git(repo, "config", "commit.gpgsign", "false")
-    (repo / "f").write_text("x\n", encoding="utf-8")
+    (repo / "f").write_text("x\n", encoding="utf-8", newline="\n")
     _git(repo, "add", "f")
     _git(repo, "commit", "-m", "init")
-    (repo / "f").write_text("y\n", encoding="utf-8")
+    (repo / "f").write_text("y\n", encoding="utf-8", newline="\n")
     hook_dir = repo / ".git" / "hooks"
     _git(repo, "config", "core.hooksPath", str(hook_dir))
     pidfile = tmp_path / "hookpid"
@@ -376,7 +390,7 @@ def test_hung_commit_a_clears_the_lock_and_the_child(tmp_path):
         "#!/bin/sh\n"
         f"echo $$ > {sh_quote(pidfile)}\n"
         "sleep 60\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     hook.chmod(0o755)
     with pytest.raises(subprocess.TimeoutExpired):
@@ -393,7 +407,7 @@ def test_hung_commit_a_clears_the_lock_and_the_child(tmp_path):
     assert not lock.exists()
     assert pidfile.exists()
     assert not _alive(pid)
-    (repo / "g").write_text("z\n", encoding="utf-8")
+    (repo / "g").write_text("z\n", encoding="utf-8", newline="\n")
     added = _git(repo, "add", "g")
     assert added.returncode == 0
 
@@ -410,9 +424,9 @@ def test_slow_good_commit_still_lands(tmp_path):
     hook_dir = repo / ".git" / "hooks"
     _git(repo, "config", "core.hooksPath", str(hook_dir))
     hook = hook_dir / "pre-commit"
-    hook.write_text("#!/bin/sh\nsleep 0.4\n", encoding="utf-8")
+    hook.write_text("#!/bin/sh\nsleep 0.4\n", encoding="utf-8", newline="\n")
     hook.chmod(0o755)
-    (repo / "f").write_text("x\n", encoding="utf-8")
+    (repo / "f").write_text("x\n", encoding="utf-8", newline="\n")
     _git(repo, "add", "f")
     completed = proc_limit.call(
         _REAL_RUN,
@@ -830,7 +844,7 @@ def test_a_limit_on_the_reset_still_returns(tmp_path, monkeypatch):
     _git(repo, "config", "user.email", "t@example.com")
     _git(repo, "config", "user.name", "t")
     _git(repo, "config", "commit.gpgsign", "false")
-    (repo / "TIMELINE.md").write_text("base\n", encoding="utf-8")
+    (repo / "TIMELINE.md").write_text("base\n", encoding="utf-8", newline="\n")
     _git(repo, "add", "TIMELINE.md")
     _git(repo, "commit", "-m", "base")
     line = "2026-12-31T00:00Z · t · extra\n"
@@ -875,20 +889,25 @@ def test_a_push_whose_hook_hangs_does_not_say_the_line_is_missing(tmp_path, monk
     _git(repo, "config", "user.email", "t@example.com")
     _git(repo, "config", "user.name", "t")
     _git(repo, "config", "commit.gpgsign", "false")
-    (repo / ".gitattributes").write_text("TIMELINE.md merge=union\n", encoding="utf-8")
-    (repo / "TIMELINE.md").write_text("# timeline\n", encoding="utf-8")
+    (repo / ".gitattributes").write_text("TIMELINE.md merge=union\n", encoding="utf-8", newline="\n")
+    (repo / "TIMELINE.md").write_text("# timeline\n", encoding="utf-8", newline="\n")
     _git(repo, "add", ".gitattributes", "TIMELINE.md")
     _git(repo, "commit", "-m", "base")
     _git(repo, "remote", "add", "origin", str(origin))
     _git(repo, "push", "origin", "main")
     hook = origin / "hooks" / "post-receive"
-    hook.write_text("#!/bin/sh\necho $$ > \"$GIT_DIR/hook.pid\"\nexec sleep 60\n", encoding="utf-8")
+    hook.write_text("#!/bin/sh\necho $$ > \"$GIT_DIR/hook.pid\"\nexec sleep 60\n", encoding="utf-8", newline="\n")
     hook.chmod(0o755)
-    empty = tmp_path / "gitconfig"
-    empty.write_text("", encoding="utf-8")
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
-    monkeypatch.setattr(proc_limit, "GIT_NETWORK_S", 5)
+    real_git = highlight._git
+
+    def git_with_a_short_push(repo_arg, *args, check=False):
+        # The push only: on a busy machine the pull before it can take seconds.
+        with monkeypatch.context() as short:
+            if args[0] == "push":
+                short.setattr(proc_limit, "GIT_NETWORK_S", 15)
+            return real_git(repo_arg, *args, check=check)
+
+    monkeypatch.setattr(highlight, "_git", git_with_a_short_push)
     try:
         with pytest.raises(subprocess.TimeoutExpired):
             highlight.run_highlight(
@@ -938,7 +957,7 @@ def test_a_limit_on_the_diff_still_strips_the_line(tmp_path, monkeypatch):
     _git(repo, "config", "user.email", "t@example.com")
     _git(repo, "config", "user.name", "t")
     _git(repo, "config", "commit.gpgsign", "false")
-    (repo / "TIMELINE.md").write_text("base\n", encoding="utf-8")
+    (repo / "TIMELINE.md").write_text("base\n", encoding="utf-8", newline="\n")
     _git(repo, "add", "TIMELINE.md")
     _git(repo, "commit", "-m", "base")
     line = "2026-12-31T00:00Z · t · extra\n"
@@ -1423,7 +1442,7 @@ def test_an_unreadable_timeline_resets_and_returns(tmp_path, monkeypatch):
     _git(repo, "config", "user.name", "t")
     _git(repo, "config", "commit.gpgsign", "false")
     tl = repo / "TIMELINE.md"
-    tl.write_text("base\n", encoding="utf-8")
+    tl.write_text("base\n", encoding="utf-8", newline="\n")
     _git(repo, "add", "TIMELINE.md")
     _git(repo, "commit", "-m", "base")
     line = "2026-12-31T00:00Z · t · extra\n"
@@ -1468,7 +1487,7 @@ def test_a_limit_on_show_still_strips_the_line(tmp_path, monkeypatch):
     _git(repo, "config", "user.name", "t")
     _git(repo, "config", "commit.gpgsign", "false")
     tl = repo / "TIMELINE.md"
-    tl.write_text("base\n", encoding="utf-8")
+    tl.write_text("base\n", encoding="utf-8", newline="\n")
     _git(repo, "add", "TIMELINE.md")
     _git(repo, "commit", "-m", "base")
     line = "2026-12-31T00:00Z · t · extra\n"
