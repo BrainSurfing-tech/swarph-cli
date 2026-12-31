@@ -40,8 +40,8 @@ Privacy (#1410): public repos are always visible; the card project's
 the runner's OWN direct ``execute`` grant (``GET /peers/{peer}/grants``,
 exact-grantee direct row). Default False is public only (fail closed);
 print mode names withheld repos, post-safe mode is count-only — posted
-bodies carry full public rows and only locations for the project's
-allowlisted private rows. No withheld or missing repo names in the index output.
+bodies carry full public rows and only locations for the private repos that
+``card-post-allowlist.json`` names for the project. No withheld or missing repo names in the index output.
 
 Known limit, STATED not solved (#20/#1369): same-box cells share a uid
 and can open index.db directly, so this gate binds the CLI's composed view
@@ -69,6 +69,11 @@ DEFAULT_STRUCTURIZR_WS = os.path.expanduser(
 DEFAULT_FED_DOCS_DB = os.path.expanduser("~/.swarph/federation/outputs/fed-docs.db")
 DEFAULT_CARD_ALLOWLIST = os.path.expanduser(
     "~/.swarph/codegraph/card-allowlist.json"
+)
+# A post is read by everybody who may read the card, so it has a list of its own:
+# a repository on the screen list is not thereby shown in posts.
+DEFAULT_POST_ALLOWLIST = os.path.expanduser(
+    "~/.swarph/codegraph/card-post-allowlist.json"
 )
 
 MAX_AUTO_TOKENS = 8

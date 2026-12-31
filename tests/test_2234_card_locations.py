@@ -99,8 +99,8 @@ def graph(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(board, "_http_get_json", get)
     monkeypatch.setattr(board, "_post_json", post)
     monkeypatch.setenv("SWARPH_TIMELINE", str(tmp_path / "empty.md"))
-    load = de.load_card_allowlist
-    monkeypatch.setattr(de, "load_card_allowlist", lambda path: load(str(rules)))
+    monkeypatch.setattr(de, "DEFAULT_CARD_ALLOWLIST", str(rules))
+    monkeypatch.setattr(de, "DEFAULT_POST_ALLOWLIST", str(rules))
     monkeypatch.setattr(de, "read_ref_trust", lambda *a: {"trusted": False, "reason": "fixture"})
 
     def run(*targets, screen=False, machine=False, path=None):
@@ -227,6 +227,13 @@ def test_symbols_first_and_row_limit(graph):
         "lib/sun.py", "lib/tree.py"}
     assert len(graph.run("leaf", machine=True)["symbols"]) == de.ROW_LIMIT
     assert not graph.run("bas_et", machine=True)["symbols"]
+
+
+def test_the_screen_list_opens_no_post(graph, monkeypatch, tmp_path):
+    monkeypatch.setattr(de, "DEFAULT_POST_ALLOWLIST", str(tmp_path / "none.json"))
+    assert "plum-kit" in graph.run("gather", screen=True)
+    for out in (graph.run("gather"), json.dumps(graph.run("gather", machine=True))):
+        assert "plum-kit" not in out and "def gather(day):" in out
 
 
 def test_same_miss(graph):

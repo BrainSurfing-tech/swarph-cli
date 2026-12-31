@@ -1811,7 +1811,9 @@ def _run_dev_extract(args, gw, token, self_name, aj, *, snapshot=None):
         tokens=tokens, index_path=args.index,
         fed_report=args.fed_report, structurizr_ws=args.structurizr_ws,
         card=card, paths=paths, project_slug=proj_slug,
-        entitled=entitled, public_metadata_only=post_safe)
+        entitled=entitled, public_metadata_only=post_safe,
+        card_allowlist_path=(_de_mod.DEFAULT_POST_ALLOWLIST if post_safe
+                             else _de_mod.DEFAULT_CARD_ALLOWLIST))
     bibliography = None
     if card is not None:
         from swarph_cli.commands import dev_bibliography as bib
