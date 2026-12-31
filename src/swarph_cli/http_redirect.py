@@ -30,15 +30,17 @@ def _ours(req: urllib.request.Request) -> bool:
 
 
 class PortInRange(urllib.request.BaseHandler):
-    def http_request(self, req):
-        # The system cuts a port to 16 bits: 99999 would reach whatever listens on 34463.
-        try:
-            urllib.parse.urlsplit(req.full_url).port
-        except ValueError:
-            raise urllib.error.URLError("the port in the address is not between 0 and 65535") from None
-        return req
+    """The system cuts a port to 16 bits: 99999 would reach whatever listens on 34463."""
+    handler_order = 450  # after ProxyHandler has put its own address in, before the connection
 
-    https_request = http_request
+    def http_open(self, req):
+        try:
+            for place in (req.host, urllib.parse.urlsplit(req.full_url).netloc):
+                urllib.parse.urlsplit("//" + place).port
+        except ValueError:
+            raise urllib.error.URLError("a port in the address or in the proxy is not between 0 and 65535") from None
+
+    https_open = ftp_open = http_open
 
 
 class SameOriginRedirect(PortInRange, urllib.request.HTTPRedirectHandler):
