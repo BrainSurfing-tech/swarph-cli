@@ -132,7 +132,7 @@ def test_the_per_id_url_is_only_the_fallback():
     for path in root.rglob("*.py"):
         for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if "/messages/{msg_id}/read" in line or "/messages/{int(message_id)}/read" in line:
-                if "@app." in line:
+                if path.parent.name == "gateway":  # the server names its own routes
                     continue
                 hits.append((str(path), lineno, line))
     assert len(hits) == 1, hits
