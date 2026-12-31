@@ -33,6 +33,7 @@ from typing import Optional
 from swarph_cli import __version__
 from swarph_cli.caller import default_caller
 from swarph_cli.console_safe import configure_stdio, print_safe
+from swarph_cli.gateway_default import GatewayNotConfigured
 import swarph_cli.proc_limit as proc_limit
 
 
@@ -427,7 +428,11 @@ def _main_dispatch(argv: Optional[list[str]] = None) -> int:
     # If so, route the rest to that verb's handler. Otherwise fall
     # through to the one-shot path.
     if argv and argv[0] in _VERB_HANDLERS:
-        return _dispatch_verb(argv[0], argv[1:])
+        try:
+            return _dispatch_verb(argv[0], argv[1:])
+        except GatewayNotConfigured as exc:
+            print(f"swarph: {exc}", file=sys.stderr)
+            return 2
 
     # A bare identifier-shaped first token is a MISTYPED VERB, not a prompt.
     # Without this guard `swarph inbox` (the real verb is `swarph mesh inbox`)

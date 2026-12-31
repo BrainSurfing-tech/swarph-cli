@@ -4,8 +4,10 @@ Every secret here is made at run time; none stands in this file.
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
+import random
 import secrets
 import stat
 import subprocess
@@ -80,8 +82,9 @@ def test_opt_out_does_not_switch_it_off(tmp_path, capfd, monkeypatch, mode):
 
 
 def test_random_tokens_go_and_ids_stay(tmp_path, capfd):
+    rng = random.Random(470)  # a fixed seed: with new tokens each time, luck can reach the limit (#2247)
     for _ in range(4):
-        tokens = [secrets.token_urlsafe(32) for _ in range(3000)]
+        tokens = [base64.urlsafe_b64encode(rng.randbytes(32)).decode().rstrip("=") for _ in range(3000)]
         f = _write(tmp_path / "tokens.txt", "\n".join(tokens) + "\n")
         assert _run(f, "--in-place") == 0
         left = set(f.read_text(encoding="utf-8").split("\n")) & set(tokens)

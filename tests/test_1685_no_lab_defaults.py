@@ -393,11 +393,10 @@ def _written_handshake(monkeypatch, tmp_path) -> str:
     monkeypatch.setenv("MESH_GATEWAY_TOKEN", "tok")
     monkeypatch.setattr(onboard, "_post_json", fake_post)
     monkeypatch.setattr(swarph_shared, "verify_subscription_setup", lambda: True, raising=False)
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
     rc = onboard.run_onboard(["test-peer", "--gateway", "http://localhost:8788",
                               "--state-dir", str(tmp_path / "state")])
     assert rc == 0
-    return (tmp_path / "test-peer-handshake.md").read_text(encoding="utf-8")
+    return (tmp_path / "state" / "test-peer" / "test-peer-handshake.md").read_text(encoding="utf-8")
 
 
 def test_the_handshake_has_no_private_reference_and_no_default_witness(monkeypatch, tmp_path):
@@ -406,14 +405,16 @@ def test_the_handshake_has_no_private_reference_and_no_default_witness(monkeypat
     for private in (*BANNED, "Science Claude", "PLAN.md", "CLAUDE.md", "auto-memory",
                     "paper main draft"):
         assert private not in body, private
-    assert "--caller test-peer.handshake\n" in body
+    assert "swarph mesh send <witness-peer> --as test-peer --gateway http://localhost:8788 --kind fyi --content-file " in body
+    assert "--provider" not in body
     assert "witness peer. The witness" in body
 
 
 def test_the_handshake_names_the_witness_only_when_one_is_configured(monkeypatch, tmp_path):
     monkeypatch.setenv("SWARPH_WITNESS", "my-witness")  # the variable `swarph ratify` reads
     body = _written_handshake(monkeypatch, tmp_path)
-    assert "--caller test-peer.handshake.witness-my-witness\n" in body
+    assert "swarph mesh send my-witness --as test-peer --gateway http://localhost:8788 --kind fyi --content-file " in body
+    assert "--provider" not in body
     assert "witness peer (``my-witness``)" in body
 
 
