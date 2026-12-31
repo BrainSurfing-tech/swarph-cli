@@ -894,6 +894,16 @@ def _private_location(row, route):
     return loc
 
 
+def _posted_pin(pin):
+    """All but the reason of a distrust, which can quote the checkout's origin."""
+    out = {k: pin[k] for k in ("sha", "indexed_at", "report_sha", "merged_at") if k in pin}
+    trust = pin.get("ref_trust")
+    if isinstance(trust, dict):
+        out["ref_trust"] = {k: trust.get(k) for k in
+                            ("ref", "ref_sha", "merged_at", "trusted", "report_sha")}
+    return out
+
+
 def _posted_extract(ex):
     """Shared text and JSON policy. Prose sources have their own visibility rules."""
     registry = ex.get("registry", {})
@@ -903,37 +913,20 @@ def _posted_extract(ex):
     if ex.get("entitled") is True and ex.get("project_slug"):
         private = set(ex.get("visible", ())).intersection(registry) - public - hidden
 
-    # A record about the box may itself name a withheld repo, for instance a
-    # deploy group. Check structured values only; rows are judged by their repo.
-    pattern = (re.compile(r"(?<![^\W_])(?:" + "|".join(map(re.escape, hidden))
-                          + r")(?![^\W_])", re.I) if hidden else None)
-
-    def safe(value):
-        if isinstance(value, dict):
-            return all(safe(v) for v in value.values())
-        if isinstance(value, list):
-            return all(safe(v) for v in value)
-        return not (pattern and isinstance(value, str) and pattern.search(value))
-
+    # Nothing below looks at hidden names. A line that is missing only when a
+    # repo of that name exists would name it. What could name one is left out
+    # for everybody: paths of the box, the labels of deploy groups and what a
+    # checkout says about its origin.
     out = dict(ex, withheld_count=len(hidden), withheld_hits={}, missing_repos=[])
-    out["visible"] = [r for r in ex.get("visible", []) if r in public and safe(r)]
-    if not safe(ex.get("project_slug")):
-        out["project_slug"] = None
-    out["registry"] = {r: {k: v for k, v in meta.items() if k != "path" and safe(v)}
-                       for r, meta in registry.items() if r in public and safe(r)}
-    out["pins"] = {r: pin for r, pin in ex.get("pins", {}).items()
-                   if r in public and safe(r) and safe(pin)}
+    out["visible"] = [r for r in ex.get("visible", []) if r in public]
+    out["registry"] = {r: {k: v for k, v in meta.items() if k != "path"}
+                       for r, meta in registry.items() if r in public}
+    out["pins"] = {r: _posted_pin(pin) for r, pin in ex.get("pins", {}).items() if r in public}
     for key in ("index", "federation_report"):
         if key in ex:
-            out[key] = {k: v for k, v in ex[key].items() if k != "path" and safe(v)}
+            out[key] = {k: v for k, v in ex[key].items() if k != "path"}
     if "structurizr" in ex:
-        st = ex["structurizr"]
-        matched = st.get("matched", [])
-        # A local extract can combine deployment groups without attribution.
-        # The posting path asks for public groups only in the first place.
-        units = st.get("deploy_units", []) if set(matched) <= public else []
-        out["structurizr"] = dict(st, matched=[r for r in matched if r in public and safe(r)],
-                                  deploy_units=[u for u in units if safe(u)])
+        out["structurizr"] = {"status": "not shown in posts"}
 
     for section in ("symbols", "routes"):
         rows = []
@@ -943,9 +936,6 @@ def _posted_extract(ex):
                 row = _private_location(row, section == "routes")
             elif repo not in public:
                 continue
-            # No look at hidden names here: a row that vanishes only when a
-            # repo of that name exists tells that it exists. A public row is
-            # public; the post list says whose file names may be seen.
             if row:
                 rows.append(row)
         out[section] = rows

@@ -135,7 +135,7 @@ def test_private_locations_only(graph):
                        "unit-plum-kit", "unit-pear-kit", "checkout-plum-kit", "9876543"):
             assert banned not in result
         assert "def gather(day):" in result
-        assert "unit-garden" in result
+        assert "unit-garden" not in result and "not shown in posts" in result
     assert "WITHHELD: 1 repos" in text
     assert "code:plum-kit/lib/tree.py:19 — 2 callers" in text
     assert "GET /fruit [route] pear-kit code:pear-kit/api/endpoint.py:8 — 1 callers" in text
@@ -255,6 +255,10 @@ def test_repo_name_misses_are_indistinguishable(graph):
         assert "targets: (none resolved)" in graph.run(name)
 
 
+def without_clock(text):
+    return [line for line in text.splitlines() if not line.startswith("as of ")]
+
+
 def add_symbol(graph, repo, name, path):
     with closing(sqlite3.connect(graph.db)) as con, con:
         con.execute("INSERT INTO symbols(repo,name,kind,file_path,start_line,qualified_name,"
@@ -275,7 +279,7 @@ def test_a_place_does_not_tell_whether_a_repo_of_that_name_exists(graph, repo, a
                 con.execute(f"UPDATE {table} SET {column}=? WHERE {column} IN ('loaf-kit','loaf_kit')", (name,))
         data = graph.run(*symbols, path=path, machine=True)
         data.pop("bibliography")
-        seen.append((graph.run(*symbols, path=path), data))
+        seen.append((without_clock(graph.run(*symbols, path=path)), data))
     assert seen[0] == seen[1] == seen[2]
     assert [(s["repo"], s["file_path"], s["start_line"]) for s in seen[0][1]["symbols"]] == [
         (repo, "lib/loaf-kit/oven.py", 5)]
@@ -332,6 +336,29 @@ def test_freshness_and_deployment(graph, monkeypatch):
         out = str(graph.run("gather", machine=machine))
         assert "loaf-kit" not in out and "private-host" not in out and "checkout-" not in out
         assert "plum-kit" in out
+
+def test_the_rest_of_a_post_does_not_vary_with_a_hidden_name(graph, monkeypatch):
+    """Everything around the rows holds the word "loaf"; so may a hidden repo's name."""
+    monkeypatch.setattr(de, "read_ref_trust", lambda *_a: {
+        "ref": "origin/main", "ref_sha": "c" * 40, "merged_at": "2026-10-09T00:00:00Z",
+        "trusted": True, "reason": None})
+    graph.report.write_text("# generated 2026-10-10T00:00:00Z loaf\n# repo garden ccccccc now\nLayer 0: loaf\n")
+    with closing(sqlite3.connect(graph.db)) as con, con:
+        con.execute("UPDATE repos SET indexed_at='loaf' WHERE name='garden'")
+        con.execute("INSERT INTO repos VALUES('garden-loaf','fixture/x','','public','loaf','full')")
+    seen = []
+    for name in ("loaf-kit", "loaf", "orchard", "rye-kit"):
+        with closing(sqlite3.connect(graph.db)) as con, con:
+            con.execute("UPDATE repos SET name=? WHERE visibility='private' AND name NOT IN ('plum-kit','pear-kit')",
+                        (name,))
+        data = graph.run("gather", machine=True)
+        data.pop("bibliography")
+        seen.append(({k: v for k, v in data.items() if k not in ("symbols", "routes")},
+                     without_clock(graph.run("gather"))))
+    assert all(one == seen[0] for one in seen)
+    assert "garden-loaf" in seen[0][0]["registry"] and seen[0][0]["pins"]["garden"]["sha"] == "b" * 40
+    assert any("garden: fresh (" in line for line in seen[0][1])
+
 
 def test_path_and_route_details(graph):
     result = graph.run("GET /fruit", path="tree.py:19", machine=True)
