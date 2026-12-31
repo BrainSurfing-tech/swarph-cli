@@ -524,8 +524,13 @@ def _dispatch_run(os_input: str, repo: str, ref: str, command_value: str,
               f"whether it was started; see {_RUNS_LIST_URL}.", file=sys.stderr)
         return None, None
     if proc.returncode != 0:
-        blob = f"{proc.stderr or ''}\n{proc.stdout or ''}"
-        if re.search(r"HTTP\s*4\d\d", blob):
+        # The status is ONLY the '(HTTP NNN)' gh appends at the VERY END of
+        # its stderr line: an end-anchored match on stderr, so 'HTTP 403'
+        # text in the middle of the message (or '(HTTP 403)' before gh's own
+        # end) never counts as a refusal.
+        end_status = re.search(r"\(HTTP (\d{3})\)$",
+                               (proc.stderr or "").strip())
+        if end_status is not None and end_status.group(1).startswith("4"):
             # GitHub answered with a refusal (4xx): nothing started.
             print(f"swarph env run: dispatch refused; nothing was started. "
                   f"{(proc.stderr or '').strip()}".rstrip(), file=sys.stderr)
@@ -690,6 +695,19 @@ def _cmd_run_impl(args: argparse.Namespace) -> int:
 
         info = _wait_for_completion(run_id, args.timeout_minutes)
         if info is None:
+            if args.json:
+                last = _view_run(run_id)
+                if isinstance(last, dict):
+                    result = (last.get("conclusion") or last.get("status")
+                              or "unknown")
+                else:
+                    result = "unknown"
+                print(json.dumps({"run": run_id, "url": link,
+                                  "result": result, "exit_code": None,
+                                  "note": "wait limit reached for "
+                                          f"{link}; read it later with "
+                                          f"swarph env show {run_id}."},
+                                 indent=2))
             return UNKNOWN_EXIT_CODE
         conclusion = info.get("conclusion") or info.get("status") or "unknown"
         code, tail = _download_membrane_out(run_id)
