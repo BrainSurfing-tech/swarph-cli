@@ -69,12 +69,15 @@ HOW THE PIECES MOVE (no new workflow, no new permission, no new dependency —
     not 0, not 1, not argparse's 2). The printed log tail is the last 60 lines
     of membrane.log from the downloaded membrane-out artifact — never
     ``gh run view --log``.
-  * A dispatch call that fails or times out reports ``it is not known whether
-    it was started``, with the runs-list link, exit 1.
+  * A dispatch GitHub refuses (HTTP 4xx in the answer) reports ``nothing
+    was started``, exit 1; a dispatch call that fails or times out reports
+    ``it is not known whether it was started``, with the runs-list link,
+    exit 1.
 
-Poll bounds default to a 55-minute wait (one job runs at most 60 minutes);
-the SWARPH_ENV_* variables below exist so the test suite can shrink them
-without touching the code.
+Poll bounds follow the job: the wait deadline is --timeout-minutes * 60
+plus 600s for queue and check; the SWARPH_ENV_WAIT_* variables below exist
+so the test suite can shrink them without touching the code. A wait that
+reaches its limit reports the sentence with the run link and exits 125.
 """
 
 from __future__ import annotations
@@ -132,11 +135,19 @@ def _gh_timeout() -> float:
     return _env_float("SWARPH_ENV_GH_TIMEOUT", 30.0)
 
 
-def _wait_bounds() -> tuple[float, float]:
-    return (
-        _env_float("SWARPH_ENV_WAIT_INTERVAL", 15.0),
-        _env_float("SWARPH_ENV_WAIT_TIMEOUT", 3300.0),
-    )
+def _wait_bounds(timeout_minutes: int = 60) -> tuple[float, float]:
+    """Wait polling as (interval, deadline-seconds). The deadline follows the
+    job: timeout_minutes * 60 plus 600s for queue and check. An explicit
+    SWARPH_ENV_WAIT_TIMEOUT overrides the computed deadline (and
+    SWARPH_ENV_WAIT_INTERVAL the poll step) so tests can shrink them."""
+    interval = _env_float("SWARPH_ENV_WAIT_INTERVAL", 15.0)
+    override = os.environ.get("SWARPH_ENV_WAIT_TIMEOUT")
+    if override is not None:
+        try:
+            return interval, float(override)
+        except (TypeError, ValueError):
+            pass
+    return interval, float(timeout_minutes * 60 + 600)
 
 
 def _gh(argv: list[str], timeout: float | None = None) -> subprocess.CompletedProcess:
@@ -269,18 +280,18 @@ def _download_membrane_out(run_id: int | str, lines: int = 60,
             return None, None
         try:
             with open(os.path.join(tmpdir, "membrane.rc"),
-                      encoding="utf-8") as fh:
+                      encoding="utf-8", errors="replace") as fh:
                 raw_code = fh.read()
             code: int | None = int(raw_code.strip())
             if code is not None and not 0 <= code <= 255:
                 code = None
-        except (OSError, ValueError):
+        except (OSError, ValueError, UnicodeError):
             code = None
         try:
             with open(os.path.join(tmpdir, "membrane.log"),
-                      encoding="utf-8") as fh:
+                      encoding="utf-8", errors="replace") as fh:
                 tail: str | None = "\n".join(fh.read().splitlines()[-lines:])
-        except OSError:
+        except (OSError, ValueError, UnicodeError):
             tail = None
         return code, tail
     finally:
@@ -513,6 +524,12 @@ def _dispatch_run(os_input: str, repo: str, ref: str, command_value: str,
               f"whether it was started; see {_RUNS_LIST_URL}.", file=sys.stderr)
         return None, None
     if proc.returncode != 0:
+        blob = f"{proc.stderr or ''}\n{proc.stdout or ''}"
+        if re.search(r"HTTP\s*4\d\d", blob):
+            # GitHub answered with a refusal (4xx): nothing started.
+            print(f"swarph env run: dispatch refused; nothing was started. "
+                  f"{(proc.stderr or '').strip()}".rstrip(), file=sys.stderr)
+            return None, None
         print(f"swarph env run: dispatch failed; it is not known whether it "
               f"was started; see {_RUNS_LIST_URL}. "
               f"{(proc.stderr or '').strip()}".rstrip(), file=sys.stderr)
@@ -546,7 +563,8 @@ class _Interrupted(Exception):
         self.run_id = run_id
 
 
-def _wait_for_completion(run_id: int) -> dict | None:
+def _wait_for_completion(run_id: int, timeout_minutes: int = 60,
+                         ) -> dict | None:
     """Poll until the run completes. Ctrl-C prints the link, exit via raise.
 
     Returns the completed run info, or None past the wait limit (the caller
@@ -555,7 +573,7 @@ def _wait_for_completion(run_id: int) -> dict | None:
     """
     import time
 
-    interval, limit = _wait_bounds()
+    interval, limit = _wait_bounds(timeout_minutes)
     deadline = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=limit)
     try:
         while True:
@@ -670,9 +688,9 @@ def _cmd_run_impl(args: argparse.Namespace) -> int:
             print(link)
             return 0
 
-        info = _wait_for_completion(run_id)
+        info = _wait_for_completion(run_id, args.timeout_minutes)
         if info is None:
-            return 1
+            return UNKNOWN_EXIT_CODE
         conclusion = info.get("conclusion") or info.get("status") or "unknown"
         code, tail = _download_membrane_out(run_id)
         if code is None:
@@ -744,6 +762,15 @@ def run_env(argv: list[str]) -> int:
     if args.subcommand is None:
         p.print_help()
         return 0
+    # The subparsers each carry their own --json (default False), which
+    # overwrites an outer ``swarph env --json`` on the shared namespace:
+    # OR the outer value back so both positions spell JSON.
+    try:
+        sub_at = argv.index(args.subcommand)
+    except ValueError:
+        sub_at = len(argv)
+    if "--json" in argv[:sub_at]:
+        args.json = True
     if args.subcommand == "list":
         return _cmd_list_impl(args)
     if args.subcommand == "run":

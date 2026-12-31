@@ -325,7 +325,7 @@ def test_interrupt_while_waiting_prints_run_link(monkeypatch, capsys):
     """Point 7: Ctrl-C with the run id known -> run link, 130."""
     _STATE["dispatch_run_id"] = 204
     _STATE["views"] = {"204": _completed(204)}
-    def interrupted(run_id):
+    def interrupted(run_id, timeout_minutes=60):
         raise KeyboardInterrupt
     monkeypatch.setattr(env_mod, "_wait_for_completion", interrupted)
     rc = run_env(["run", "--os", "linux", "--repo", "octocat/Hello-World",
@@ -560,3 +560,138 @@ def test_run_wait_limit_reached(monkeypatch, capsys):
     err = capsys.readouterr().err
     assert rc != 0
     assert "limit reached" in err
+
+
+@pytest.mark.parametrize("code", [0, 3])
+def test_non_utf8_log_tail_is_replaced(code, capsys, monkeypatch):
+    """Rework 2 point 1: byte 0xE9 in membrane.log (an accent from a Windows
+    program) never escapes as a traceback: run, show and --json read it with
+    errors="replace" and return the command's own code."""
+    raw_log = b"caf\xe9 au lait\nsecond line\n"
+    real_gh = env_mod._gh
+
+    def gh_with_raw_bytes(argv, timeout=None):
+        if argv[:2] == ["run", "download"]:
+            run_id = argv[2] if len(argv) > 2 else "221"
+            dest = argv[argv.index("--dir") + 1]
+            import os as _os
+            _os.makedirs(dest, exist_ok=True)
+            with open(_os.path.join(dest, "membrane.rc"), "w",
+                       encoding="utf-8") as fh:
+                fh.write(str(code) + "\n")
+            with open(_os.path.join(dest, "membrane.log"), "wb") as fh:
+                fh.write(raw_log)
+            return _ok(argv)
+        return real_gh(argv, timeout)
+
+    monkeypatch.setattr(env_mod, "_gh", gh_with_raw_bytes)
+    _STATE["dispatch_run_id"] = 221
+    _STATE["views"] = {"221": _completed(221)}
+
+    rc = run_env(["run", "--os", "windows", "--repo", "octocat/Hello-World",
+                  "--", "python", "-c", "print(chr(233))"])
+    captured = capsys.readouterr()
+    assert rc == code
+    assert "Traceback" not in captured.out + captured.err
+    assert "�" in captured.out
+
+    rc = run_env(["run", "--os", "windows", "--repo", "octocat/Hello-World",
+                  "--json", "--", "python", "-c", "print(chr(233))"])
+    captured = capsys.readouterr()
+    assert rc == code
+    assert "Traceback" not in captured.out + captured.err
+    assert json.loads(captured.out)["exit_code"] == code
+
+    rc = run_env(["show", "221"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "Traceback" not in captured.out + captured.err
+    assert f"exit_code: {code}" in captured.out
+
+    rc = run_env(["show", "221", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "Traceback" not in captured.out + captured.err
+    assert json.loads(captured.out)["exit_code"] == code
+
+
+def test_json_flag_works_in_both_positions(capsys):
+    """Rework 2 point 2: --json before or after the subcommand gives JSON."""
+    rows = [_row(12, "membrane ubuntu x/y", _old_iso(), "failure")]
+    _STATE["lists"] = [rows]
+    for argv in (["--json", "list"], ["list", "--json"]):
+        rc = run_env(argv)
+        payload = json.loads(capsys.readouterr().out)
+        assert rc == 0
+        assert [s["system"] for s in payload["systems"]] == [
+            "windows", "linux", "macos", "membrane (all three)"]
+
+    _STATE["dispatch_run_id"] = 222
+    _STATE["views"] = {"222": _completed(222)}
+    _STATE["rc"] = {"222": 0}
+    _STATE["logs"] = {"222": "ok\n"}
+    run_base = ["run", "--os", "linux", "--repo", "octocat/Hello-World",
+                "--", "echo", "hi"]
+    run_outer = ["--json"] + run_base
+    run_inner = ["run", "--os", "linux", "--repo", "octocat/Hello-World",
+                 "--json", "--", "echo", "hi"]
+    for argv in (run_outer, run_inner):
+        rc = run_env(argv)
+        payload = json.loads(capsys.readouterr().out)
+        assert rc == 0
+        assert payload["exit_code"] == 0
+
+    for argv in (["--json", "show", "222"], ["show", "222", "--json"]):
+        rc = run_env(argv)
+        payload = json.loads(capsys.readouterr().out)
+        assert rc == 0
+        assert payload["exit_code"] == 0
+
+
+def test_wait_deadline_follows_timeout_minutes(monkeypatch, capsys):
+    """Rework 2 point 3: the wait bound is timeout-minutes * 60 + 600s, and
+    reaching it reports the sentence with the run link and exits 125."""
+    monkeypatch.delenv("SWARPH_ENV_WAIT_TIMEOUT", raising=False)
+    assert env_mod._wait_bounds()[1] == 60 * 60 + 600
+    assert env_mod._wait_bounds(2)[1] == 2 * 60 + 600
+
+    monkeypatch.setenv("SWARPH_ENV_WAIT_TIMEOUT", "0.2")
+    _STATE["dispatch_run_id"] = 223
+    pending = _row(223, "membrane ubuntu octocat/Hello-World", _now_iso(),
+                   conclusion="", status="in_progress")
+    pending["conclusion"] = None
+    _STATE["views"] = {"223": pending}
+    rc = run_env(["run", "--os", "linux", "--repo", "octocat/Hello-World",
+                  "--", "echo", "hi"])
+    captured = capsys.readouterr()
+    assert rc == 125
+    assert "limit reached" in captured.err
+    assert f"https://github.com/{OWNER_REPO}/actions/runs/223" in captured.err
+
+
+def test_dispatch_http_refusal_says_nothing_started(capsys, monkeypatch):
+    """Rework 2 point 4: an HTTP 4xx dispatch answer means nothing was
+    started; 5xx stays 'it is not known'. Both exit non-zero (1)."""
+    real_gh = env_mod._gh
+    refusal = {"text": "HTTP 403: Resource not accessible by integration"}
+
+    def gh_refused(argv, timeout=None):
+        if argv[0] == "api" and len(argv) > 1 and argv[1] == "-X":
+            return _fail(argv, err=refusal["text"])
+        return real_gh(argv, timeout)
+
+    monkeypatch.setattr(env_mod, "_gh", gh_refused)
+    rc = run_env(["run", "--os", "linux", "--repo", "octocat/Hello-World",
+                  "--", "echo", "hi"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "nothing was started" in err
+    assert "it is not known" not in err
+
+    refusal["text"] = "HTTP 500: Internal Server Error"
+    rc = run_env(["run", "--os", "linux", "--repo", "octocat/Hello-World",
+                  "--", "echo", "hi"])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "it is not known whether it was started" in err
+    assert RUNS_LIST_URL in err

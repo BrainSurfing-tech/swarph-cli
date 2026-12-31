@@ -471,11 +471,15 @@ Exit codes: the command's own exit code comes back when its `membrane.rc`
 downloads. A run that has not finished reports `not finished yet` (`env show`
 still exits 0 -- it answered); a finished run whose `membrane.rc` cannot be
 read reports `the command did not run, or its code cannot be read` and exits
-125. Ctrl-C after the start prints the run link (or the runs-list link when no
-run id is known yet) and exits 130 with no traceback; a dispatch that fails
-to start reports `it is not known whether it was started` with the runs-list
-link and exits 1; a start whose answer carries no run id reports `the start
-is unclear` with the runs-list link and exits 1.
+125. A wait that reaches its limit (the job's minutes plus 10 for queue and
+check) reports `wait limit reached` with the run link and exits 125; read it
+later with `swarph env show RUN`. Ctrl-C after the start prints the run link
+(or the runs-list link when no run id is known yet) and exits 130 with no
+traceback; a dispatch GitHub refused (HTTP 4xx) reports `nothing was
+started` and exits 1, while a dispatch that fails or times out reports `it
+is not known whether it was started` with the runs-list link and exits 1; a
+start whose answer carries no run id reports `the start is unclear` with the
+runs-list link and exits 1.
 
 What it is not: not a door into a private repository (a private or missing one
 is refused before anything starts), not a place for a secret (nothing secret
