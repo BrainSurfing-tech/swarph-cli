@@ -552,7 +552,10 @@ def _make_pair_pattern(u2: str, h2: str) -> "re.Pattern[str]":
         # The second address is consumed, not looked at: sub() replaces only
         # what the match spans, so a lookahead would leave the original
         # second address behind the new markers.
-        rf"(?<![A-Za-z0-9/._\-:])(?!(?<=\[){_AFTER_BRACKET})"
+        # No pair starts right behind a marker or any other bracket: the
+        # inside of `[REDACTED:HUNTER]` is no user, and a finished marker
+        # needs no pair. The single pass still cuts what it always cut.
+        rf"(?<![A-Za-z0-9/._\-:])(?<!\[)(?!(?<=\[){_AFTER_BRACKET})"
         rf"(?P<u1>{_SCHEMELESS_USER})(?P<p1>[^@\s:/]{{2,}})(?P<h1>{_SCHEMELESS_HOST})"
         rf"(?P<u2>{u2})(?P<p2>[^@\s:/]{{2,}})(?P<h2>{h2})\b"
     )
@@ -607,8 +610,6 @@ _GLUED_AWS_PAIR_RE = re.compile(
 _RUN_URLSAFE_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
 )
-
-
 def _pair_in_urlsafe_run(text: str, start: int, end: int) -> bool:
     """True if a glued pair sits in a run the urlsafe pass cuts (card #2222)."""
     s, e = start, end
@@ -617,6 +618,95 @@ def _pair_in_urlsafe_run(text: str, start: int, end: int) -> bool:
     while e < len(text) and text[e] in _RUN_URLSAFE_CHARS:
         e += 1
     return 43 <= e - s <= 63 and _holds_urlsafe_token(text[s:e])
+
+
+# A 43 to 63 character urlsafe run directly before a glued AWS pair,
+# glued with `=`: `run=AKIA....AKIA....`. The urlsafe pass cuts the run
+# through the `=A`, but only while the pair still stands behind the `=`.
+# The provider pass cuts the second key first (so the single pass cuts the
+# first), and then the `=` stands before a marker and the run is stranded.
+# The run is cut here, before the provider pass, exactly as the urlsafe
+# pass would cut it: same length bounds, same left edge, same holds check,
+# same marker. A shorter run, or one that holds no token, still waits for
+# the later passes like before.
+_LEFT_RUN_BEFORE_PAIR_RE = re.compile(
+    r"(?<![A-Za-z0-9/+\-_/.])([A-Za-z0-9_-]{43,63})="
+    r"(?=(?:AKIA|ASIA)[0-9A-Z]{16}(?:(?:AKIA|ASIA)[0-9A-Z]{16})+\b)"
+)
+
+
+def _cut_runs_before_pairs(text: str) -> str:
+    if "AKIA" not in text and "ASIA" not in text:
+        return text
+    parts: list[str] = []
+    copied_until = 0
+    for m in _LEFT_RUN_BEFORE_PAIR_RE.finditer(text):
+        if not _holds_urlsafe_token(m.group(1)):
+            continue
+        parts.extend((text[copied_until:m.start(1)], _marker_for(m.group(1)) + "="))
+        copied_until = m.end(1) + 1
+    if not parts:
+        return text
+    parts.append(text[copied_until:])
+    return "".join(parts)
+
+
+def _left_secret_tail(text: str, start: int, floor: int) -> tuple[int, str] | None:
+    """A secrety tail glued to the left of a pair, if any.
+
+    A tail the standalone or urlsafe pass would cut once the pair is gone
+    (``[`` behind it instead of a letter) is cut here, in the same run:
+    otherwise the second run cuts it and the filter is not idempotent.
+    Only what the later passes would cut on their own is taken, so no new
+    text is cut that a second run would keep. The tail never reaches back
+    into an earlier cut (``floor``).
+    """
+    # The span starts at `floor`, so it can never reach back into an
+    # earlier cut; left of `floor` the later passes see a fresh marker,
+    # whose `]` satisfies the lookbehind exactly like the string start.
+    tail = text[floor:start] + "]"
+    for pattern, holds in (
+        (_STANDALONE_CANDIDATE_RE, _is_standalone_secret),
+        (_URLSAFE_RUN_RE, _holds_urlsafe_token),
+    ):
+        for m in pattern.finditer(tail):
+            if m.end(1) != len(tail) - 1:
+                continue
+            if holds(m.group(1)):
+                return floor + m.start(1), _marker_for(m.group(1))
+            break
+    return None
+
+
+def _right_secret_tail(text: str, end: int, stop: int) -> tuple[int, str] | None:
+    """A secrety tail glued to the right of a pair, if any.
+
+    A tail the standalone or urlsafe pass would cut once the pair is gone
+    (``]`` behind it instead of a letter) is cut here, in the same run:
+    otherwise the second run cuts it and the filter is not idempotent.
+    Only what the later passes would cut on their own is taken, so no new
+    text is cut that a second run would keep. The tail never reaches into
+    the next pair (``stop``).
+    """
+    truncated = stop < len(text)
+    tail = "]" + text[end:stop]
+    for pattern, holds in (
+        (_STANDALONE_CANDIDATE_RE, _is_standalone_secret),
+        (_URLSAFE_RUN_RE, _holds_urlsafe_token),
+    ):
+        # The `]` stands for the fresh marker: the later passes scan the
+        # same tail behind the same boundary, so their leftmost match is
+        # this one. (`match` cannot be used: group 1 starts behind `]`.)
+        m = next(pattern.finditer(tail), None)
+        if m is None or m.start(1) != 1:
+            continue
+        if truncated and m.end(1) - 1 == len(tail) - 1:
+            # The candidate runs up to `stop`: it may continue behind it,
+            # so the right edge the later passes would see is unknown.
+            return None
+        if holds(m.group(1)):
+            return end + m.end(1) - 1, _marker_for(m.group(1))
+    return None
 
 
 def _replace_glued_keys(text: str) -> str:
@@ -629,15 +719,42 @@ def _replace_glued_keys(text: str) -> str:
     HIGH_ENTROPY cut, so that cut stays exactly as before. The single-key
     pass runs again last: behind a cut neighbour a leftover key gains the
     boundary it missed, so glued triples finish in one run as well.
+
+    Cutting the pair frees both neighbours' boundaries, so a secrety run
+    glued to either side is cut with it (on its own merits, exactly as the
+    later passes would cut it). A run before the pair joined with ``=`` is
+    cut even earlier, before the provider pass, because only the still
+    standing pair lets the urlsafe pass see it.
     """
+    text = _cut_runs_before_pairs(text)
     text = _replace_glued_provider_keys(text)
     if "AKIA" in text or "ASIA" in text:
-        def _one(m: re.Match) -> str:
+        matches = list(_GLUED_AWS_PAIR_RE.finditer(text))
+        parts: list[str] = []
+        copied_until = 0
+        for i, m in enumerate(matches):
+            if m.start(1) < copied_until:
+                continue
             if _pair_in_urlsafe_run(text, m.start(1), m.end(1)):
-                return m.group(1)
-            return _MARKERS["AWS_KEY"] * (len(m.group(1)) // 20)
-
-        text = _GLUED_AWS_PAIR_RE.sub(_one, text)
+                continue
+            start, end = m.start(1), m.end(1)
+            prefix = ""
+            left = _left_secret_tail(text, start, copied_until)
+            if left is not None:
+                start, prefix = left
+            suffix = ""
+            stop = matches[i + 1].start(1) if i + 1 < len(matches) else len(text)
+            right = _right_secret_tail(text, end, stop)
+            if right is not None:
+                end, suffix = right
+            parts.extend((
+                text[copied_until:start],
+                prefix + _MARKERS["AWS_KEY"] * (len(m.group(1)) // 20) + suffix,
+            ))
+            copied_until = end
+        if parts:
+            parts.append(text[copied_until:])
+            text = "".join(parts)
         text = _AWS_KEY_RE.sub(_MARKERS["AWS_KEY"], text)
     return text
 
