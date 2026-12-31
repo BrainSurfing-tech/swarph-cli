@@ -1,0 +1,287 @@
+"""Card locations on a synthetic codegraph. All board reads and writes are local fixtures."""
+
+import json
+import sqlite3
+from contextlib import closing
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+
+import pytest
+
+from swarph_cli.commands import board, dev_extract as de
+
+
+@pytest.fixture
+def graph(tmp_path, monkeypatch, capsys):
+    db = tmp_path / "graph.db"
+    report = tmp_path / "report"
+    workspace = tmp_path / "model.json"
+    rules = tmp_path / "allow.json"
+    allowed = {"orchard": ["plum-kit", "pear-kit"], "bakery": ["loaf-kit"]}
+    rules.write_text(json.dumps(allowed))
+    names = ("garden", "plum-kit", "pear-kit", "loaf-kit")
+    with closing(sqlite3.connect(db)) as con, con:
+        con.executescript("""
+            CREATE TABLE repos(name PRIMARY KEY, slug, path, visibility, indexed_at, mode);
+            CREATE TABLE symbols(id INTEGER PRIMARY KEY, repo, name, kind, file_path,
+                                 start_line, qualified_name, docstring, signature, name_search);
+            CREATE TABLE edges(src_symbol, dst_symbol, edge_type, repo);
+        """)
+        for name in names:
+            checkout = tmp_path / ("checkout-" + name)
+            pin = checkout / ".codegraph" / "indexed_origin_main"
+            pin.parent.mkdir(parents=True)
+            pin.write_text("b" * 40)
+            con.execute("INSERT INTO repos VALUES(?,?,?,?,?,?)",
+                        (name, "fixture/" + name, str(checkout),
+                         "public" if name == "garden" else "private", "stamp", "full"))
+
+        def symbol(i, repo, name, kind, path, line, signature=""):
+            con.execute("INSERT INTO symbols VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (i, repo, name, kind, path, line, "scope." + name,
+                         "doc canary" if repo != "garden" else "", signature, name))
+
+        symbol(1, "garden", "gather", "function", "lib/sun.py", 2, "def gather(day):")
+        symbol(2, "plum-kit", "gather", "function", "lib/tree.py", 19,
+               "def gather(seed='canary'): # private note")
+        symbol(3, "pear-kit", "GET /fruit", "route", "api/endpoint.py", 8, "kind=canary")
+        symbol(4, "loaf-kit", "gather", "function", "lib/flour.py", 7, "def gather(flour):")
+        symbol(5, "loaf-kit", "knead", "function", "private/dough.py", 6)
+        symbol(6, "pear-kit", "flavor", "variable", "lib/seed.py", 1, "flavor = 'canary'")
+        symbol(7, "plum-kit", "cut", "method", "src/basket.py", 4)
+        symbol(8, "plum-kit", "basket.py", "file", "src/basket.py", 1)
+        symbol(9, "pear-kit", "sort_fruit", "function", "tools/basket.py", 11)
+        symbol(10, "pear-kit", "pick", "function", "tools/basket.py", 7)
+        symbol(11, "loaf-kit", "basket", "function", "hidden/shadow.py", 1)
+        symbol(12, "garden", "gather.py", "file", "lib/gather.py", 1)
+        symbol(13, "garden", "basket.old.py", "file", "lib/basket.old.py", 1)
+        symbol(14, "garden", "alias", "function", "loaf-kit/bread.py", 1)
+        for i in range(12):
+            symbol(20 + i, "garden", "leaf.py", "file", f"d{i}/leaf.py", 1)
+        for src, dst in ((1, 2), (6, 2), (4, 2), (2, 3)):
+            con.execute("INSERT INTO edges VALUES(?,?,'calls','fixture')", (src, dst))
+
+    report.write_text("# generated 2026-10-10T00:00:00Z\n# repo loaf-kit 1234567 now\n"
+                      "# repo plum-kit 9876543 now\nLayer 0:\n")
+    containers = [{"name": n, "group": "unit-" + n} for n in names]
+    workspace.write_text(json.dumps({"model": {"softwareSystems": [{"containers": containers}]}}))
+    card = dict(id=45, title="Example", body="", project_id=8, assignee="reader",
+                thread_uuid="th", body_version=1)
+    grant = dict(grant_type="board", target="orchard", level="execute", direct=True)
+    env = SimpleNamespace(card=card, grant=grant, db=db, rules=rules, allowed=allowed,
+                          report=report, workspace=workspace, project_status=200)
+    posted = []
+
+    def get(url, *args, **kwargs):
+        path = urlsplit(url).path
+        if path == "/board/cards/45":
+            return 200, card.copy()
+        if path == "/board/projects":
+            return env.project_status, {"projects": [{"id": 8, "slug": "orchard"},
+                                                      {"id": 9, "slug": "bakery"}]}
+        if path == "/peers/writer/grants":
+            return 200, {"grants": [grant]}
+        if path == "/board/cards/45/thread":
+            return 200, {"messages": []}
+        if path == "/board/cards":
+            return 200, {"cards": []}
+        raise AssertionError(path)
+
+    def post(url, payload, *args, **kwargs):
+        assert urlsplit(url).path == "/board/cards/45/posts"
+        assert payload["expected_project_id"] == card["project_id"]
+        posted.append(payload["content"])
+        return 200, {"id": 1}
+
+    monkeypatch.setattr(board, "_resolve_self_name", lambda *_a, **_kw: "writer")
+    monkeypatch.setattr(board, "_resolve_self_with_source", lambda *_a, **_kw: ("writer", "--as"))
+    monkeypatch.setattr(board, "_resolve_token", lambda *_a, **_kw: "fixture")
+    monkeypatch.setattr(board, "_http_get_json", get)
+    monkeypatch.setattr(board, "_post_json", post)
+    monkeypatch.setenv("SWARPH_TIMELINE", str(tmp_path / "empty.md"))
+    load = de.load_card_allowlist
+    monkeypatch.setattr(de, "load_card_allowlist", lambda path: load(str(rules)))
+    monkeypatch.setattr(de, "read_ref_trust", lambda *a: {"trusted": False, "reason": "fixture"})
+
+    def run(*targets, screen=False, machine=False, path=None):
+        args = ["cards", "dev-extract", "--card", "45", "--index", str(db),
+                "--fed-report", str(report), "--structurizr-ws", str(workspace)]
+        if screen:
+            args.append("--print-only")
+        if machine:
+            args.append("--json")
+        if path:
+            args.extend(["--path", path])
+        for token in targets:
+            args.extend(["--symbol", token])
+        assert board.run_board(args) == 0
+        out = capsys.readouterr().out
+        if machine or screen:
+            assert not posted
+            return json.loads(out) if machine else out
+        return posted.pop()
+
+    env.run = run
+    env.posted = posted
+    return env
+
+
+def test_private_locations_only(graph):
+    args = ("gather", "fruit", "flavor", "loaf-kit", "alias")
+    text = graph.run(*args, path="loaf-kit/bread.py")
+    data = graph.run(*args, machine=True, path="loaf-kit/bread.py")
+    for result in (text, json.dumps(data)):
+        for banned in ("loaf-kit", "flour.py", "bread.py", "canary", "private note",
+                       "unit-plum-kit", "unit-pear-kit", "checkout-plum-kit", "9876543"):
+            assert banned not in result
+        assert "def gather(day):" in result
+        assert "unit-garden" in result
+    assert "WITHHELD: 1 repos" in text
+    assert "code:plum-kit/lib/tree.py:19 — 2 callers" in text
+    assert "GET /fruit [route] pear-kit code:pear-kit/api/endpoint.py:8 — 1 callers" in text
+    assert "params:" not in text
+    assert "code:pear-kit/lib/seed.py:1" in text
+    assert "code:garden/lib/sun.py:2@" + "b" * 40 in text
+    assert data["withheld_count"] == 1 and not data["withheld_hits"]
+    assert "path" not in data["registry"]["garden"]
+    assert set(data["pins"]) == set(data["registry"]) == {"garden"}
+    rows = [r for r in data["symbols"] + data["routes"] if r["repo"] != "garden"]
+    assert rows == [
+        dict(repo="plum-kit", name="gather", kind="function", file_path="lib/tree.py",
+             start_line=19, callers=2),
+        dict(repo="pear-kit", name="flavor", kind="variable", file_path="lib/seed.py",
+             start_line=1, callers=0),
+        dict(repo="pear-kit", name="GET /fruit", kind="route", file_path="api/endpoint.py",
+             start_line=8, callers=1),
+    ]
+
+
+def test_screen_retains_detail(graph):
+    for machine in (False, True):
+        result = graph.run("gather", "fruit", "flavor", screen=True, machine=machine)
+        if machine:
+            assert result["withheld_hits"]["gather"] == {"loaf-kit": False}
+            assert result["registry"]["plum-kit"]["visibility"] == "private"
+            result = json.dumps(result)
+        for shown in ("loaf-kit", "seed='canary'", "kind=canary", "unit-plum-kit", "flavor = 'canary'"):
+            assert shown in result
+        assert "flour.py" not in result
+
+
+@pytest.mark.parametrize("reason", ["missing", "unreadable", "invalid", "no grant", "group",
+                                    "other grant", "other list", "neither", "no project", "no projects",
+                                    "unknown project", "conflict"])
+def test_public_only(graph, reason):
+    if reason == "missing":
+        graph.rules.unlink()
+    elif reason == "unreadable":
+        graph.rules.unlink()
+        graph.rules.mkdir()
+    elif reason == "invalid":
+        graph.rules.write_text("{")
+    elif reason == "no grant":
+        graph.grant["level"] = "read"
+    elif reason == "group":
+        graph.grant["direct"] = False
+    elif reason == "other grant":
+        graph.grant["target"] = "bakery"
+    elif reason == "other list":
+        graph.rules.write_text(json.dumps({"bakery": ["plum-kit"]}))
+    elif reason == "no project":
+        graph.card["project_id"] = None
+    elif reason == "unknown project":
+        graph.card.update(project_id=99, project_slug="orchard")
+    elif reason == "conflict":
+        graph.card.update(project_id=9, slug="orchard")
+    elif reason == "neither":
+        graph.rules.unlink()
+        graph.grant["direct"] = False
+    elif reason == "no projects":
+        graph.project_status = 503
+    for machine in (True, False):
+        out = graph.run("gather", "fruit", machine=machine, path="tree.py")
+        if machine:
+            assert out["withheld_count"] == 3
+            out = json.dumps(out)
+        else:
+            assert "WITHHELD: 3 repos" in out
+        assert "def gather(day):" in out
+        assert all(word not in out for word in ("plum-kit", "pear-kit", "loaf-kit", "canary"))
+
+
+@pytest.mark.parametrize("target", ["basket", "basket.py"])
+def test_file_locations(graph, target):
+    rows = graph.run(target, machine=True)["symbols"]
+    assert [(r["file_path"], r["start_line"]) for r in rows] == [
+        ("tools/basket.py", 7), ("src/basket.py", 1),
+    ]
+    text = graph.run(target)
+    assert "tools/basket.py:7" in text and "src/basket.py:1" in text
+    assert "shadow.py" not in text and "basket.old.py" not in text
+
+
+def test_symbols_first_and_row_limit(graph):
+    assert {r["file_path"] for r in graph.run("gather", machine=True)["symbols"]} == {
+        "lib/sun.py", "lib/tree.py"}
+    assert len(graph.run("leaf", machine=True)["symbols"]) == de.ROW_LIMIT
+    assert not graph.run("bas_et", machine=True)["symbols"]
+
+
+def test_same_miss(graph):
+    # The same target, first present only in a different project, then absent.
+    before = graph.run("knead", machine=True)
+    assert "no symbol resolved" in graph.run("knead")
+    with closing(sqlite3.connect(graph.db)) as con, con:
+        con.execute("DELETE FROM symbols WHERE name='knead'")
+    after = graph.run("knead", machine=True)
+    assert "no symbol resolved" in graph.run("knead")
+    for result in (before, after):
+        result.pop("bibliography")
+    assert before == after
+
+def test_repo_name_misses_are_indistinguishable(graph):
+    for name in ("loaf-kit", "absent-kit"):
+        data = graph.run(name, machine=True)
+        assert not data["tokens"] and not data["symbols"] and not data["routes"]
+        assert "targets: (none resolved)" in graph.run(name)
+
+
+def test_freshness_and_deployment(graph, monkeypatch):
+    def trust(path, slug):
+        assert slug == "fixture/garden"
+        return {"trusted": False, "reason": "origin points to fixture/loaf-kit.git"}
+
+    monkeypatch.setattr(de, "read_ref_trust", trust)
+    graph.workspace.write_text(json.dumps({"model": {"softwareSystems": [{"containers": [
+        {"name": "garden", "group": "unit-loaf-kit"},
+        {"name": "plum-kit", "group": "private-host"},
+    ]}]}}))
+    for machine in (True, False):
+        out = str(graph.run("gather", machine=machine))
+        assert "loaf-kit" not in out and "private-host" not in out and "checkout-" not in out
+        assert "plum-kit" in out
+
+def test_path_and_route_details(graph):
+    result = graph.run("GET /fruit", path="tree.py:19", machine=True)
+    assert result["paths"] == ["tree.py:19"]
+    assert result["routes"] and result["symbols"]
+    for row in result["routes"] + result["symbols"]:
+        assert set(row) == {"repo", "name", "kind", "file_path", "start_line", "callers"}
+    for secret in ("canary", "private note", "scope.", "checkout-", "loaf-kit"):
+        assert secret not in json.dumps(result)
+
+
+def test_auto_from_committed_snapshot(graph, monkeypatch):
+    build = de.build_extract
+
+    def local(**kwargs):
+        kwargs.update(index_path=str(graph.db), fed_report=str(graph.report),
+                      structurizr_ws=str(graph.workspace))
+        return build(**kwargs)
+
+    monkeypatch.setattr(de, "build_extract", local)
+    graph.card["body"] = "Fix `gather` in `basket`"
+    board._auto_bibliography(graph.card, "https://example.invalid", "fixture", "writer")
+    body, = graph.posted
+    assert "plum-kit/lib/tree.py:19" in body and "pear-kit/tools/basket.py:7" in body
+    assert "canary" not in body and "loaf-kit" not in body

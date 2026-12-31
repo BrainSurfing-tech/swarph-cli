@@ -40,7 +40,8 @@ Privacy (#1410): public repos are always visible; the card project's
 the runner's OWN direct ``execute`` grant (``GET /peers/{peer}/grants``,
 exact-grantee direct row). Default False is public only (fail closed);
 print mode names withheld repos, post-safe mode is count-only — posted
-bodies carry public rows only and name no withheld or missing repo.
+bodies carry full public rows and only locations for the project's
+allowlisted private rows. No withheld or missing repo names in the index output.
 
 Known limit, STATED not solved (#20/#1369): same-box cells share a uid
 and can open index.db directly, so this gate binds the CLI's composed view
@@ -254,6 +255,24 @@ def card_project_slug(card: dict | None, projects: list | None = None) -> str | 
     return None
 
 
+def posted_project_slug(card: dict, projects: list) -> str | None:
+    """Bind the audience to the same project ID used by the guarded POST."""
+    pid = card.get("project_id")
+    if type(pid) is not int or not isinstance(projects, list):
+        return None
+    matches = [r for r in projects if isinstance(r, dict) and str(r.get("id")) == str(pid)]
+    if len(matches) != 1:
+        return None
+    slug = matches[0].get("slug")
+    if not isinstance(slug, str) or not slug.strip():
+        return None
+    slug = slug.strip()
+    for key in ("project", "project_slug", "slug"):
+        if card.get(key) is not None and card[key] != slug:
+            return None
+    return slug
+
+
 # Whole `swarph-...` tokens in card prose are repo references; anything
 # else hyphenated (prose, peer names) is never a repo claim.
 _SWARPH_REPO_RE = re.compile(
@@ -275,11 +294,9 @@ def split_visible(registry: dict, project_slug: str | None = None,
                   card_allowlist: dict | None = None,
                   entitled: bool = False) -> tuple:
     """Public repos + the card project's allowlisted repos are visible."""
-    if entitled and isinstance(card_allowlist, dict) and project_slug:
-        allowed = {r for r in card_allowlist.get(project_slug) or ()
-                   if isinstance(r, str) and r}
-    else:
-        allowed = set()
+    entries = (card_allowlist.get(project_slug)
+               if entitled and isinstance(card_allowlist, dict) and project_slug else None)
+    allowed = {r for r in entries if isinstance(r, str) and r} if isinstance(entries, list) else set()
     visible = sorted(n for n, m in registry.items()
                      if m.get("visibility") == "public" or n in allowed)
     withheld = sorted(n for n in registry if n not in visible)
@@ -294,7 +311,7 @@ def find_symbols(con, token: str, visible: list, limit: int = ROW_LIMIT) -> list
     try:
         rows = con.execute(
             "SELECT id, repo, name, kind, file_path, start_line, qualified_name,"
-            " signature FROM symbols WHERE name = ? AND kind != 'import'"
+            " signature FROM symbols WHERE name = ? AND kind NOT IN ('import', 'file')"
             f" AND repo IN ({qmarks}) LIMIT ?",
             [token, *visible, limit],
         ).fetchall()
@@ -366,6 +383,37 @@ def find_symbols_by_path(con, path_arg: str, visible: list,
             for sid, repo, name, kind, fp, ln, qual, sig in rows]
 
 
+def find_files(con, token: str, visible: list, limit: int = ROW_LIMIT) -> list:
+    """One location per visible file. Prefer its file row over a definition."""
+    if not visible or not token or "/" in token or "\\" in token:
+        return []
+
+    def matches(path):
+        base = (path or "").replace("\\", "/").rsplit("/", 1)[-1]
+        return token == base or token == os.path.splitext(base)[0]
+
+    marks = ",".join("?" * len(visible))
+    # LIKE only narrows the scan. Match the literal basename or stem before
+    # ranking, so prefixes, wildcard characters and repeated rows cost no slots.
+    try:
+        con.create_function("matches_filename", 1, matches)
+        rows = con.execute(
+            "SELECT id, repo, name, kind, file_path, start_line, qualified_name, signature FROM ("
+            " SELECT id, repo, name, kind, file_path, start_line, qualified_name, signature,"
+            " ROW_NUMBER() OVER (PARTITION BY repo, file_path"
+            " ORDER BY (kind='file') DESC, start_line, id) AS pos"
+            f" FROM symbols WHERE repo IN ({marks}) AND kind != 'import'"
+            " AND file_path LIKE ? ESCAPE '\\' AND matches_filename(file_path)"
+            ") WHERE pos=1 ORDER BY repo, file_path LIMIT ?",
+            [*visible, "%" + _escape_like(token) + "%", limit],
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    return [{"id": sid, "repo": repo, "name": name, "kind": kind, "file_path": fp,
+             "start_line": ln, "qualified_name": qual or "", "signature": sig or ""}
+            for sid, repo, name, kind, fp, ln, qual, sig in rows]
+
+
 def _path_withholds(file_path: str | None, withheld) -> bool:
     """True when a WITHHELD repo name appears as a path component."""
     if not file_path or not withheld:
@@ -392,7 +440,7 @@ def find_routes(con, token: str, visible: list, limit: int = ROW_LIMIT) -> list:
     like = f"%{tok}%"
     try:
         rows = con.execute(
-            "SELECT repo, name, file_path, start_line, signature FROM symbols"
+            "SELECT id, repo, name, file_path, start_line, signature FROM symbols"
             " WHERE kind = 'route' AND name LIKE ?"
             f" AND repo IN ({qmarks}) LIMIT ?",
             [like, *visible, limit],
@@ -400,8 +448,8 @@ def find_routes(con, token: str, visible: list, limit: int = ROW_LIMIT) -> list:
     except sqlite3.Error:
         return []
     return [
-        {"repo": r, "name": n, "file_path": fp, "start_line": ln, "signature": s or ""}
-        for r, n, fp, ln, s in rows
+        {"id": sid, "repo": r, "name": n, "file_path": fp, "start_line": ln, "signature": s or ""}
+        for sid, r, n, fp, ln, s in rows
     ]
 
 
@@ -805,20 +853,110 @@ WITHHOLD_REASON = ("not public and not listed for this card's project in card-al
 POST_SAFE_WITHHOLD_TAIL = "names not shown in posted extracts"
 
 
+_LOCATION_FIELDS = ("repo", "file_path", "start_line", "name", "kind", "callers")
+
+
+def _private_location(row, route):
+    """Project by inclusion. Reject malformed locations rather than printing raw fields."""
+    loc = {key: row.get(key) for key in _LOCATION_FIELDS}
+    if route:
+        loc["kind"] = "route"
+    path, name, kind = loc["file_path"], loc["name"], loc["kind"]
+    if (not all(isinstance(s, str) and s and s.isprintable()
+                for s in (loc["repo"], path, name, kind))
+            or type(loc["start_line"]) is not int or loc["start_line"] < 0
+            or (loc["callers"] is not None and type(loc["callers"]) is not int)
+            or re.match(r"^(?:[\\/]|[A-Za-z]:)", path)
+            or ".." in re.split(r"[\\/]", path)
+            or not re.fullmatch(r"[\w-]+", kind)):
+        return None
+    if kind == "route":
+        if not re.fullmatch(r"(?:[A-Z]+ )?/[\w./{}:~-]*", name):
+            return None
+    elif kind == "file":
+        loc["name"] = re.split(r"[\\/]", path)[-1]
+    elif not re.fullmatch(r"[\w.$-]+", name):
+        return None
+    return loc
+
+
+def _posted_extract(ex):
+    """Shared text and JSON policy. Prose sources have their own visibility rules."""
+    registry = ex.get("registry", {})
+    hidden = set(ex.get("withheld", ()))
+    public = {n for n, meta in registry.items() if meta.get("visibility") == "public"}
+    private = set()
+    if ex.get("entitled") is True and ex.get("project_slug"):
+        private = set(ex.get("visible", ())).intersection(registry) - public - hidden
+
+    # A visible record may itself reference a withheld repo, for instance in
+    # a path, public signature or deploy group. Check structured values only.
+    pattern = (re.compile(r"(?<![^\W_])(?:" + "|".join(map(re.escape, hidden))
+                          + r")(?![^\W_])", re.I) if hidden else None)
+
+    def safe(value):
+        if isinstance(value, dict):
+            return all(safe(v) for v in value.values())
+        if isinstance(value, list):
+            return all(safe(v) for v in value)
+        return not (pattern and isinstance(value, str) and pattern.search(value))
+
+    out = dict(ex, withheld_count=len(hidden), withheld_hits={}, missing_repos=[])
+    out["visible"] = [r for r in ex.get("visible", []) if r in public and safe(r)]
+    if not safe(ex.get("project_slug")):
+        out["project_slug"] = None
+    out["registry"] = {r: {k: v for k, v in meta.items() if k != "path" and safe(v)}
+                       for r, meta in registry.items() if r in public and safe(r)}
+    out["pins"] = {r: pin for r, pin in ex.get("pins", {}).items()
+                   if r in public and safe(r) and safe(pin)}
+    for key in ("index", "federation_report"):
+        if key in ex:
+            out[key] = {k: v for k, v in ex[key].items() if k != "path" and safe(v)}
+    if "structurizr" in ex:
+        st = ex["structurizr"]
+        matched = st.get("matched", [])
+        # A local extract can combine deployment groups without attribution.
+        # The posting path asks for public groups only in the first place.
+        units = st.get("deploy_units", []) if set(matched) <= public else []
+        out["structurizr"] = dict(st, matched=[r for r in matched if r in public and safe(r)],
+                                  deploy_units=[u for u in units if safe(u)])
+
+    for section in ("symbols", "routes"):
+        rows = []
+        for row in ex.get(section, []):
+            repo = row["repo"]
+            if repo in private:
+                row = _private_location(row, section == "routes")
+            elif repo not in public:
+                continue
+            if row and safe(row):
+                rows.append(row)
+        out[section] = rows
+    # Echo only resolved targets. Suppressing a guessed repo name only
+    # when it exists would distinguish a hidden repository from a miss.
+    hits = out["symbols"] + out["routes"]
+    out["repos_hit"] = sorted({row["repo"] for row in hits})
+    names = {row["name"] for row in hits}
+    paths = set()
+    for row in hits:
+        path = row.get("file_path") or ""
+        base = path.replace("\\", "/").rsplit("/", 1)[-1]
+        names.update((base, os.path.splitext(base)[0]))
+        paths.update((path, f"{path}:{row['start_line']}"))
+    out["tokens"] = [v for v in ex.get("tokens", []) if v in names and safe(v)]
+    out["paths"] = [v for v in ex.get("paths", []) if safe(v)
+                    and any(p == v or p.endswith("/" + v) for p in paths)]
+    return out
+
+
 def redact_for_json(ex: dict, post_safe: bool = False) -> dict:
     """A `--json`-safe copy of the extract (never mutates the input)."""
     out = dict(ex)
     withheld = set(ex.get("withheld") or [])
     if post_safe:
-        # Post-safe strips every withheld/missing name; missing cannot even
-        # keep a count (card-text dependent), unlike the withheld set.
-        out["registry"] = {n: m for n, m in (ex.get("registry") or {}).items()
-                           if n not in withheld}
-        out["withheld"] = []
-        out["withheld_count"] = len(withheld)
-        out["withheld_hits"] = {}
-        out["missing_repos"] = []
-        return out
+        return dict(_posted_extract(ex), withheld=[])
+    if "routes" in ex:
+        out["routes"] = [{k: v for k, v in r.items() if k != "callers"} for r in ex["routes"]]
     out["registry"] = {
         n: ({"name": n, "visibility": (m or {}).get("visibility"),
              "reason": WITHHOLD_REASON} if n in withheld else m)
@@ -844,7 +982,8 @@ def build_extract(*, tokens: list, index_path: str | None = None,
                   project_slug: str | None = None,
                   card_allowlist: dict | None = None,
                   card_allowlist_path: str | None = DEFAULT_CARD_ALLOWLIST,
-                  entitled: bool = False) -> dict:
+                  entitled: bool = False,
+                  public_metadata_only: bool = False) -> dict:
     """Assemble the extract dict. Never raises on bad sources (unavailable)."""
     # Expand at call time. DEFAULT_INDEX is fixed when this module is
     # imported, so a later HOME (a temp dir in tests, a different box
@@ -855,7 +994,7 @@ def build_extract(*, tokens: list, index_path: str | None = None,
     tokens = [_normalize_token(t) for t in (tokens or [])]
     tokens = [t for t in tokens if t and is_lookup_token(t)]
     fed_docs = fed_docs_state(fed_docs_db)
-    if project_slug is None and card:
+    if project_slug is None and card and not public_metadata_only:
         project_slug = card_project_slug(card)
     if card_allowlist is None:
         card_allowlist = load_card_allowlist(card_allowlist_path)
@@ -898,14 +1037,19 @@ def build_extract(*, tokens: list, index_path: str | None = None,
                 syms.append(s)
 
         for tok in tokens[:MAX_AUTO_TOKENS]:
-            for s in find_symbols(con, tok, visible):
+            for s in find_symbols(con, tok, visible) or find_files(con, tok, visible):
                 _add_sym(s)
-            for repo, test_only in withheld_symbol_repos(
-                    con, tok, withheld).items():
-                withheld_hits.setdefault(tok, {})[repo] = test_only
-            routes.extend(r for r in find_routes(con, tok, visible)
-                          if r["name"] not in {x["name"] for x in routes}
-                          and not _path_withholds(r.get("file_path"), withheld))
+            if not public_metadata_only:
+                for repo, test_only in withheld_symbol_repos(con, tok, withheld).items():
+                    withheld_hits.setdefault(tok, {})[repo] = test_only
+            for r in find_routes(con, tok, visible):
+                if (r["name"] in {x["name"] for x in routes}
+                        or _path_withholds(r.get("file_path"), withheld)):
+                    continue
+                sid = r.pop("id")
+                if registry[r["repo"]]["visibility"] != "public":
+                    r["callers"] = caller_count(con, sid, visible)
+                routes.append(r)
         for parg in (paths or [])[:MAX_AUTO_TOKENS]:
             for s in find_symbols_by_path(con, parg, visible):
                 _add_sym(s)
@@ -916,11 +1060,14 @@ def build_extract(*, tokens: list, index_path: str | None = None,
         except Exception:
             pass
     # Shape-only federation half: header stamp + `Layer N:` lines only.
-    struct = read_structurizr(structurizr_ws, repos_hit)
+    # Do not open private checkouts or read their deployment metadata to post.
+    metadata_repos = [r for r in repos_hit
+                      if not public_metadata_only or registry[r]["visibility"] == "public"]
+    struct = read_structurizr(structurizr_ws, metadata_repos)
     fed = read_fed_report(fed_report)
     report_commits = fed.get("repo_commits") or {}
     pins = {}
-    for repo in repos_hit:
+    for repo in metadata_repos:
         reg = registry.get(repo) or {}
         path = reg.get("path")
         described = report_commits.get(repo)
@@ -999,12 +1146,25 @@ def render(ex: dict, max_lines: int = DEFAULT_MAX_LINES,
            as_of: str | None = None) -> str:
     """Render the extract text; post-safe mode names no withheld/missing repo."""
     cut_notes: list = []
+    if post_safe:
+        ex = _posted_extract(ex)
     pins = ex.get("pins", {})
+
+    def private(row):
+        return post_safe and row["repo"] not in ex["registry"]
+
+    def caller_label(row):
+        n = row.get("callers")
+        return (FLOOR_CALLERS if n == 0 else
+                f"{n} callers" if isinstance(n, int) else
+                "callers unavailable: count query failed")
 
     def location(row):
         loc = f"{row['file_path']}:{row['start_line']}"
         if not citations:
             return loc
+        if private(row):
+            return f"code:{row['repo']}/{loc}"
         sha = (pins.get(row["repo"]) or {}).get("sha")
         return f"code:{row['repo']}/{loc}@{sha or 'unpinned'}"
 
@@ -1051,16 +1211,13 @@ def render(ex: dict, max_lines: int = DEFAULT_MAX_LINES,
         shown_routes = routes[:route_room]
         if citations:
             unpinned = sum(not (pins.get(row["repo"]) or {}).get("sha")
-                           for row in [*shown_symbols, *shown_routes])
+                           for row in [*shown_symbols, *shown_routes] if not private(row))
             if unpinned:
                 head.append(f"unpinned code entries: {unpinned} "
                             "(no indexed SHA; before output clipping)")
         for s in shown_symbols:
             loc = location(s)
-            n = s.get("callers")
-            callers = (FLOOR_CALLERS if n == 0 else
-                       f"{n} callers" if isinstance(n, int) else
-                       "callers unavailable: count query failed")
+            callers = caller_label(s)
             head.append(f"- {s['name']} [{s['kind']}] {s['repo']} {loc} — {callers}")
             if s.get("signature"):
                 head.append(f"  sig: {s['signature'][:120]}")
@@ -1088,8 +1245,12 @@ def render(ex: dict, max_lines: int = DEFAULT_MAX_LINES,
                                  "the deployed copy may differ")
         head.append("")
         if routes:
-            head.append("routes + params:")
+            head.append("routes:" if post_safe and all(private(r) for r in shown_routes)
+                        else "routes + params:")
             for r in shown_routes:
+                if private(r):
+                    head.append(f"- {r['name']} [route] {r['repo']} {location(r)} — {caller_label(r)}")
+                    continue
                 head.append(f"- {r['name']} {r['repo']} "
                              f"{location(r)}"
                              + (f" params: {r['signature'][:100]}" if r.get("signature") else ""))
