@@ -64,6 +64,23 @@ def test_jsonl_under_correct_dir_and_holder_dead_clears_and_allows(tmp_path, mon
     assert manifest.read_manifest("droplet")["head"]["live_pin_holder"] is None
 
 
+def test_unknown_liveness_keeps_the_pin(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    cwd = tmp_path / "right"
+    cwd.mkdir()
+    monkeypatch.setattr(verify, "_resolve_cell", lambda role: _cell(cwd))
+    monkeypatch.setattr(verify, "_read_pin", lambda role: ("uuid-1", str(cwd)))
+    good = Path(".claude/projects") / verify.expected_project_dir(cwd) / "uuid-1.jsonl"
+    monkeypatch.setattr(verify, "locate_session_jsonl", lambda u: [good])
+    manifest.write_manifest("droplet", recipe="r", pin="p", service="s",
+                            lineage="l", session_id="uuid-1", live_pin_holder="droplet")
+    monkeypatch.setattr(verify, "probe_holder_liveness", lambda h: None)
+    r = verify.verify_cell("droplet")
+    assert not r.ok and r.code == 4
+    assert "unknown" in r.reason
+    assert manifest.read_manifest("droplet")["head"]["live_pin_holder"] == "droplet"
+
+
 def test_holder_alive_refuses_double_resume(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     cwd = tmp_path / "right"

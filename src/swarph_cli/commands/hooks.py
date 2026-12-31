@@ -50,6 +50,7 @@ from pathlib import Path
 
 from swarph_cli import identity
 from swarph_cli import __version__ as _SWARPH_CLI_VERSION
+import swarph_cli.proc_limit as proc_limit
 
 # Placeholder substituted at install time into generated scripts (#830).
 _BUNDLE_VERSION_PLACEHOLDER = "__SWARPH_CLI_VERSION__"
@@ -679,7 +680,7 @@ def _probe_path_handler_events() -> frozenset | None:
     negotiation.
     """
     try:
-        proc = subprocess.run(
+        proc = proc_limit.call(subprocess.run, 
             ["swarph", "codegraph-hook", "--supported-events"],
             capture_output=True,
             text=True,
@@ -687,7 +688,7 @@ def _probe_path_handler_events() -> frozenset | None:
             errors="replace",
             timeout=30,
             stdin=subprocess.DEVNULL,
-        )
+         role="command", site="hooks.682")
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
         return None
     if proc.returncode != 0:

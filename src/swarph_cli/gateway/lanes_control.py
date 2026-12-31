@@ -9,6 +9,7 @@ import json, logging, os, re, shutil, sqlite3, subprocess, sys, time
 from dataclasses import dataclass
 
 from . import services_control as _svc   # reuse _wrapper_trusted + FLEETCTL
+import swarph_cli.proc_limit as proc_limit
 
 _log = logging.getLogger("mesh-gateway")
 
@@ -235,8 +236,8 @@ def _fleet(action: str, unit: str, *, actor: str = "commander", lane: str = "") 
     if not _svc._wrapper_trusted():
         raise LaneError(503, "fleet control disabled: wrapper integrity check failed")
     try:
-        p = subprocess.run(["sudo", "-n", _svc.FLEETCTL, action, unit],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+        p = proc_limit.call(subprocess.run, ["sudo", "-n", _svc.FLEETCTL, action, unit],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, role="command", site="lanes_control.238")
     except subprocess.TimeoutExpired:
         _audit(actor, lane, action, unit, "timeout")
         raise LaneError(504, "fleetctl timeout")

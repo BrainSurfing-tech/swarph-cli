@@ -35,6 +35,7 @@ from swarph_cli import identity
 from swarph_cli.commands.mesh import _post_json, _resolve_token
 from swarph_cli.redact import redact_text
 from swarph_cli.timeline_paths import timeline_dir
+import swarph_cli.proc_limit as proc_limit
 
 _PUSH_RETRIES = 8
 
@@ -245,9 +246,23 @@ def _now_ts() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
 
 
+_GIT_NETWORK = {"push", "pull", "fetch", "clone", "ls-remote"}
+
+
 def _git(repo: Path, *args: str, check: bool = False):
-    return subprocess.run(["git", "-C", str(repo), *args],
-                          capture_output=True, text=True, encoding="utf-8", errors="replace", check=check)
+    """A limit is not an answer. It leaves this function still raised.
+
+    rev-parse, remote get-url and push must not be read as "not a repo",
+    "no origin", or a reason to try the push again.
+    """
+    kind = args[0] if args else ""
+    timeout = proc_limit.GIT_NETWORK_S if kind in _GIT_NETWORK else proc_limit.GIT_LOCAL_S
+    return proc_limit.call(
+        subprocess.run,
+        ["git", "-C", str(repo), *args],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        check=check, timeout=timeout, role="command", site="highlight.git",
+    )
 
 
 def _resolve_dir(arg) -> Path:
@@ -308,6 +323,14 @@ def _has_remote(repo: Path) -> bool:
     return _git(repo, "remote", "get-url", "origin").returncode == 0
 
 
+def _abort_rebase(repo: Path) -> None:
+    """The pull already missed. A limit on the abort means go on."""
+    try:
+        _git(repo, "rebase", "--abort")
+    except subprocess.TimeoutExpired:
+        return
+
+
 def _revert_append(repo: Path, line: str) -> None:
     """Undo our failed add/commit without deleting another writer's bytes (#65).
 
@@ -316,24 +339,37 @@ def _revert_append(repo: Path, line: str) -> None:
     already end with it. Then ``git reset -q -- TIMELINE.md``. Not
     checkout/restore: those are rc 128 under index.lock (the add-failure case).
     """
-    if _git(repo, "diff", "--quiet", "HEAD", "--", "TIMELINE.md").returncode == 0:
+    try:
+        diff = _git(repo, "diff", "--quiet", "HEAD", "--", "TIMELINE.md")
+    except subprocess.TimeoutExpired:
+        diff = None
+    if diff is not None and diff.returncode == 0:
         return
     our = line if line.endswith("\n") else line + "\n"
     tl = repo / "TIMELINE.md"
     try:
         body = tl.read_text(encoding="utf-8")
     except OSError:
-        _git(repo, "reset", "-q", "--", "TIMELINE.md")
+        try:
+            _git(repo, "reset", "-q", "--", "TIMELINE.md")
+        except subprocess.TimeoutExpired:
+            return
         return
     if body.endswith(our):
-        head = _git(repo, "show", "HEAD:TIMELINE.md")
-        head_txt = head.stdout if head.returncode == 0 else ""
+        try:
+            head = _git(repo, "show", "HEAD:TIMELINE.md")
+        except subprocess.TimeoutExpired:
+            head = None
+        head_txt = "" if head is None or head.returncode != 0 else (head.stdout or "")
         if not head_txt.endswith(our):
             try:
                 tl.write_text(body[: -len(our)], encoding="utf-8")
             except OSError:
                 pass
-    _git(repo, "reset", "-q", "--", "TIMELINE.md")
+    try:
+        _git(repo, "reset", "-q", "--", "TIMELINE.md")
+    except subprocess.TimeoutExpired:
+        return
 
 
 def _current_branch(repo: Path) -> str:
@@ -406,8 +442,13 @@ def run_highlight(argv: list) -> int:
 
     # Converge on a clean tree first (shared timeline).
     if pushing:
-        if _git(repo, "pull", "--rebase", "origin", branch).returncode != 0:
-            _git(repo, "rebase", "--abort")
+        try:
+            pulled = _git(repo, "pull", "--rebase", "origin", branch)
+        except subprocess.TimeoutExpired:
+            _abort_rebase(repo)
+            raise
+        if pulled.returncode != 0:
+            _abort_rebase(repo)
             print("swarph highlight: pull --rebase failed (dirty tree / non-union "
                   "conflict) — NOT logged", file=sys.stderr)
             return 1
@@ -416,12 +457,20 @@ def run_highlight(argv: list) -> int:
     entry = _format_line(ts, cell, highlight, memory, opt_out=no_redact) + "\n"
     with tl.open("a", encoding="utf-8") as f:
         f.write(entry)
-    add = _git(repo, "add", "TIMELINE.md")
+    try:
+        add = _git(repo, "add", "TIMELINE.md")
+    except subprocess.TimeoutExpired:
+        _revert_append(repo, entry)
+        raise
     if add.returncode != 0:
         _revert_append(repo, entry)
         print(f"swarph highlight: git add failed: {add.stderr.strip()}", file=sys.stderr)
         return 1
-    commit = _git(repo, "commit", "-m", f"highlight({cell}): {highlight[:60]}")
+    try:
+        commit = _git(repo, "commit", "-m", f"highlight({cell}): {highlight[:60]}")
+    except subprocess.TimeoutExpired:
+        _revert_append(repo, entry)
+        raise
     if commit.returncode != 0:
         _revert_append(repo, entry)
         print(f"swarph highlight: commit failed: {commit.stderr.strip()}", file=sys.stderr)
@@ -447,11 +496,25 @@ def run_highlight(argv: list) -> int:
 
     # Push, retrying the union-auto-merging rebase on a non-ff race.
     for _ in range(_PUSH_RETRIES):
-        if _git(repo, "push", "origin", branch).returncode == 0:
+        try:
+            pushed = _git(repo, "push", "origin", branch)
+        except subprocess.TimeoutExpired:
+            print("swarph highlight: committed locally; the push did not finish in time, "
+                  "it may or may not have reached the remote",
+                  file=sys.stderr)
+            raise
+        if pushed.returncode == 0:
             print(done)
             return 0
-        if _git(repo, "pull", "--rebase", "origin", branch).returncode != 0:
-            _git(repo, "rebase", "--abort")
+        try:
+            pulled = _git(repo, "pull", "--rebase", "origin", branch)
+        except subprocess.TimeoutExpired:
+            _abort_rebase(repo)
+            print("swarph highlight: rebase failed — committed locally, NOT pushed",
+                  file=sys.stderr)
+            raise
+        if pulled.returncode != 0:
+            _abort_rebase(repo)
             print("swarph highlight: rebase failed — committed locally, NOT pushed",
                   file=sys.stderr)
             return 1

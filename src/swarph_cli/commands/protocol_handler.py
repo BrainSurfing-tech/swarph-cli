@@ -41,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+import swarph_cli.proc_limit as proc_limit
 
 
 _DESKTOP_FILENAME = "swarph-url-handler.desktop"
@@ -212,10 +213,10 @@ def _register_scheme(apps_dir: Path, out) -> None:
     ``.desktop`` file written — the install never fails on registration.
     """
     try:
-        subprocess.run(
+        proc_limit.call(subprocess.run, 
             ["xdg-mime", "default", _DESKTOP_FILENAME, _SCHEME],
             check=True,
-        )
+         timeout=proc_limit.COMMAND_S, role="command", site="protocol_handler.215")
     except FileNotFoundError:
         out(
             "note: xdg-mime not found — .desktop written but scheme not "
@@ -223,19 +224,30 @@ def _register_scheme(apps_dir: Path, out) -> None:
             f"{_DESKTOP_FILENAME} {_SCHEME}` manually."
         )
         return
+    except subprocess.TimeoutExpired:
+        out(
+            "note: xdg-mime default did not answer in time (unknown); "
+            ".desktop written anyway."
+        )
+        return
     except subprocess.CalledProcessError as exc:
         out(f"note: xdg-mime default failed ({exc}); .desktop written anyway.")
         return
 
     try:
-        subprocess.run(
+        proc_limit.call(subprocess.run, 
             ["update-desktop-database", str(apps_dir)],
             check=True,
-        )
+         timeout=proc_limit.COMMAND_S, role="command", site="protocol_handler.231")
     except FileNotFoundError:
         out(
             "note: update-desktop-database not found — registration may need a "
             "re-login to take effect."
+        )
+    except subprocess.TimeoutExpired:
+        out(
+            "note: update-desktop-database did not answer in time (unknown); "
+            "continuing."
         )
     except subprocess.CalledProcessError as exc:
         out(f"note: update-desktop-database failed ({exc}); continuing.")
@@ -259,14 +271,16 @@ def status_protocol_handler(
 
     if plat == "Linux":
         try:
-            res = subprocess.run(
+            res = proc_limit.call(subprocess.run, 
                 ["xdg-mime", "query", "default", _SCHEME],
                 check=True,
                 capture_output=True,
                 text=True, encoding="utf-8", errors="replace",
-            )
+             timeout=proc_limit.COMMAND_S, role="command", site="protocol_handler.262")
             current = res.stdout.strip()
             out(f"xdg-mime default for {_SCHEME}: {current or '(none)'}")
+        except subprocess.TimeoutExpired:
+            out(f"xdg-mime query for {_SCHEME}: did not answer in time (unknown)")
         except (FileNotFoundError, subprocess.CalledProcessError):
             out(f"xdg-mime query for {_SCHEME}: unavailable")
 
@@ -297,10 +311,12 @@ def remove_protocol_handler(
         # Best-effort refresh of the desktop database so the dangling
         # association is dropped. Missing tools are silently fine.
         try:
-            subprocess.run(
+            proc_limit.call(subprocess.run, 
                 ["update-desktop-database", str(apps_dir)],
                 check=True,
-            )
+             timeout=proc_limit.COMMAND_S, role="command", site="protocol_handler.300")
+        except subprocess.TimeoutExpired:
+            out("note: update-desktop-database did not answer in time (unknown).")
         except (FileNotFoundError, subprocess.CalledProcessError):
             pass
 

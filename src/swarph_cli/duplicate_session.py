@@ -51,6 +51,7 @@ from swarph_cli import escalation
 from swarph_cli.redact import encode_outbound_json
 
 from swarph_cli.console_safe import print_safe
+import swarph_cli.proc_limit as proc_limit
 
 # Card #513 — the card that names the gap. The alarm row lands on it.
 CARD = 513
@@ -278,9 +279,9 @@ def ps_entries(proc_root: "str | os.PathLike | None" = _USE_DEFAULT_PROC) -> lis
     if from_proc is not None:
         return from_proc
     try:
-        proc = subprocess.run(
+        proc = proc_limit.call(subprocess.run, 
             ["ps", "-eo", "pid,args"], capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=10)
+            encoding="utf-8", errors="replace", timeout=10, role="command", site="duplicate_session.281")
     except (OSError, subprocess.SubprocessError):
         return []
     entries = []
