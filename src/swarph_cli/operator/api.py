@@ -292,13 +292,19 @@ def present(result: Any, place: str, *secrets: str) -> tuple[str, str] | None:
 
 
 def write_line(line: str, stream: Any | None = None) -> None:
-    """Print one line. A terminal that cannot encode it still gets a line."""
+    """One line on a stream. A terminal that cannot encode it still gets a line.
+
+    No ``print`` call: the daemon's import closure reaches this module, and a
+    bare print there is an unguarded console write.
+    """
     out = stream if stream is not None else sys.stdout
+    text = line if line.endswith("\n") else line + "\n"
     try:
-        print(line, file=out)
+        out.write(text)
+        out.flush()
     except UnicodeEncodeError:
         enc = getattr(out, "encoding", None) or "ascii"
-        safe = (line + "\n").encode(enc, errors="replace").decode(enc, errors="replace")
+        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
         out.write(safe)
         try:
             out.flush()
