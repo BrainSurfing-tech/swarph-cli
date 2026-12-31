@@ -24,6 +24,7 @@ from swarph_cli.checkpoints import (
 )
 from swarph_cli.commands.spawn import MEMBRANES
 from swarph_cli.redact import redact_text_forced
+import swarph_cli.proc_limit as proc_limit
 
 
 def get_memory_repo_path(cell: Cell) -> Path:
@@ -58,6 +59,7 @@ def _clone_if_missing(repo_url: str, repo_dir: Path) -> bool:
         if "://" not in repo_url and "@" not in repo_url:
             repo_url = f"git@github.com:{repo_url}.git"
         try:
+            # lasting: a first clone has no bound; a later pull is bounded
             subprocess.run(["git", "clone", repo_url, str(repo_dir)], check=True)
         except subprocess.CalledProcessError as exc:
             print(f"swarph: git clone failed: {exc}", file=sys.stderr)
@@ -83,7 +85,11 @@ def perform_restore(cell: Cell) -> Optional[str]:
 
     # pull --ff-only
     try:
-        subprocess.run(["git", "-C", str(repo_dir), "pull", "--ff-only", "origin", "main"], check=True, capture_output=True)
+        proc_limit.call(subprocess.run, ["git", "-C", str(repo_dir), "pull", "--ff-only", "origin", "main"], check=True, capture_output=True, timeout=proc_limit.GIT_NETWORK_S, role="command", site="memory_sync.86")
+    except subprocess.TimeoutExpired as exc:
+        # Spawn catches this and goes on. Say the limit here; main() never sees it.
+        print(proc_limit.command_sentence(exc.cmd, exc.timeout), file=sys.stderr)
+        return None
     except subprocess.CalledProcessError as exc:
         print(f"swarph: memory pull --ff-only failed (diverged/offline?): {exc}", file=sys.stderr)
         return None
@@ -173,6 +179,44 @@ def _run_checkpoint_maintenance(cell: Cell) -> None:
         print(f"swarph memory-sync: checkpoints rotation skipped: {exc}", file=sys.stderr)
 
 
+def _commits_ahead(repo_dir: Path) -> Optional[int]:
+    """Commits on HEAD that origin does not have.
+
+    None means the count was not read. That is not zero. The caller still
+    tries the push. A limit leaves this function still raised.
+    """
+    proc = proc_limit.call(
+        subprocess.run,
+        ["git", "-C", str(repo_dir), "rev-list", "--count",
+         "HEAD", "--not", "--remotes=origin"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=proc_limit.GIT_LOCAL_S, role="command", site="memory_sync.ahead",
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        return int((proc.stdout or "0").strip() or "0")
+    except ValueError:
+        return None
+
+
+def _push_main(repo_dir: Path) -> None:
+    """Push, or name an open push and let main() return the limit code."""
+    try:
+        proc_limit.call(
+            subprocess.run,
+            ["git", "-C", str(repo_dir), "push", "origin", "main"],
+            check=True, capture_output=True,
+            timeout=proc_limit.GIT_NETWORK_S, role="command", site="memory_sync.push",
+        )
+    except subprocess.TimeoutExpired:
+        print("swarph memory-sync: push is still open", file=sys.stderr)
+        raise
+    except subprocess.CalledProcessError as exc:
+        print(f"swarph memory-sync: push is still open: {exc}", file=sys.stderr)
+        raise
+
+
 def run_memory_sync(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="swarph memory-sync")
     parser.add_argument("cell_yaml", help="Path to cell.yaml")
@@ -201,10 +245,12 @@ def run_memory_sync(argv: list[str]) -> int:
     gitignore_path = repo_dir / ".gitignore"
     if not gitignore_path.exists():
         gitignore_path.write_text("secrets/\n.*creds*\n*.token\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(repo_dir), "add", ".gitignore"], check=True)
+        proc_limit.call(subprocess.run, ["git", "-C", str(repo_dir), "add", ".gitignore"], check=True, timeout=proc_limit.GIT_LOCAL_S, role="command", site="memory_sync.204")
 
     try:
-        subprocess.run(["git", "-C", str(repo_dir), "pull", "--ff-only", "origin", "main"], check=True, capture_output=True)
+        proc_limit.call(subprocess.run, ["git", "-C", str(repo_dir), "pull", "--ff-only", "origin", "main"], check=True, capture_output=True, timeout=proc_limit.GIT_NETWORK_S, role="command", site="memory_sync.207")
+    except subprocess.TimeoutExpired:
+        raise
     except subprocess.CalledProcessError:
         pass
 
@@ -266,7 +312,7 @@ def run_memory_sync(argv: list[str]) -> int:
             # The input was decoded from bytes; its line endings are already
             # present. A second Windows newline translation makes CRLF CRCRLF.
             dest.write_text(redacted, encoding="utf-8", newline="")
-            subprocess.run(["git", "-C", str(repo_dir), "add", str(dest)], check=True)
+            proc_limit.call(subprocess.run, ["git", "-C", str(repo_dir), "add", str(dest)], check=True, timeout=proc_limit.GIT_LOCAL_S, role="command", site="memory_sync.269")
         except OSError as exc:
             if is_cp:
                 print(f"swarph memory-sync: checkpoints sync skipped ({abs_path}): {exc}", file=sys.stderr)
@@ -282,21 +328,35 @@ def run_memory_sync(argv: list[str]) -> int:
                 and list_checkpoint_archives(cell.cwd)  # defence in depth: only git-rm after local rotation
                 and repo_checkpoints_contained_in_archives(cell.cwd, repo_dir)
             ):
-                subprocess.run(
+                proc_limit.call(subprocess.run, 
                     ["git", "-C", str(repo_dir), "rm", "-f", "--ignore-unmatch", "checkpoints.md"],
                     check=True,
                     capture_output=True,
-                )
+                 timeout=proc_limit.GIT_LOCAL_S, role="command", site="memory_sync.285")
         except OSError as exc:
             print(f"swarph memory-sync: checkpoints git-rm check skipped: {exc}", file=sys.stderr)
 
-    diff_check = subprocess.run(["git", "-C", str(repo_dir), "diff", "--cached", "--quiet"])
+    diff_check = proc_limit.call(subprocess.run, ["git", "-C", str(repo_dir), "diff", "--cached", "--quiet"], timeout=proc_limit.GIT_LOCAL_S, role="command", site="memory_sync.293")
     if diff_check.returncode != 0:
         ts = datetime.datetime.now(datetime.timezone.utc).strftime('%FT%TZ')
-        subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", f"auto-snapshot {ts}"], check=True, capture_output=True)
         try:
-            subprocess.run(["git", "-C", str(repo_dir), "push", "origin", "main"], check=True, capture_output=True)
-        except subprocess.CalledProcessError as exc:
-            print(f"swarph memory-sync: push failed: {exc}", file=sys.stderr)
+            proc_limit.call(subprocess.run, ["git", "-C", str(repo_dir), "commit", "-m", f"auto-snapshot {ts}"], check=True, capture_output=True, timeout=proc_limit.GIT_LOCAL_S, role="command", site="memory_sync.296")
+        except subprocess.TimeoutExpired:
+            raise
+        try:
+            _push_main(repo_dir)
+        except subprocess.CalledProcessError:
+            return 1
+    else:
+        ahead = _commits_ahead(repo_dir)
+        if ahead is None or ahead:
+            if ahead is None:
+                print("swarph memory-sync: the unpushed count is unknown", file=sys.stderr)
+            else:
+                print("swarph memory-sync: commits are not pushed", file=sys.stderr)
+            try:
+                _push_main(repo_dir)
+            except subprocess.CalledProcessError:
+                return 1
 
     return 0

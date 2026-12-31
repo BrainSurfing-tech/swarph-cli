@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .peer_executor import PeerExecutorError
+import swarph_cli.proc_limit as proc_limit
 
 
 @dataclass(frozen=True)
@@ -25,12 +26,12 @@ class WindowsPeerServiceManifest:
 
 def current_windows_sid() -> str:
     """Return the current principal SID using Windows' machine-readable form."""
-    result = subprocess.run(
+    result = proc_limit.call(subprocess.run, 
         ["whoami", "/user", "/fo", "csv", "/nh"],
         check=True,
         capture_output=True,
         text=True, encoding="utf-8", errors="replace",
-    )
+     timeout=proc_limit.COMMAND_S, role="command", site="peer_executor_windows.28")
     rows = list(csv.reader(io.StringIO(result.stdout)))
     if len(rows) != 1 or len(rows[0]) != 2 or not rows[0][1].startswith("S-"):
         raise PeerExecutorError("could not determine current Windows service SID")

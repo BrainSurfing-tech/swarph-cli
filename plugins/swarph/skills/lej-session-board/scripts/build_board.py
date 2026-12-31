@@ -334,7 +334,8 @@ def fill_template(template: str, board: dict) -> str:
     if start < 0 or end < 0:
         raise SystemExit("template has no board-data script")
     open_end = template.find(">", start) + 1
-    payload = json.dumps(board, indent=2, ensure_ascii=False)
+    # A title may hold "</script>": keep every "<" from ending the data block.
+    payload = json.dumps(board, indent=2, ensure_ascii=False).replace("<", "\\u003c")
     return template[:open_end] + "\n" + payload + "\n" + template[end:]
 
 

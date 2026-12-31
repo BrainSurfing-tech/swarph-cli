@@ -249,7 +249,8 @@ summary .done-mark { color: var(--ok); margin-left: 8px; font-weight: 500; }
     var grp = el('div', 'group'); grp.appendChild(el('h3', null, esc(g.title)));
     var ul = el('ul', 'items');
     g.items.forEach(function (it) {
-      var li = el('li', null, it.text);
+      // Titles in here come from other agents: only <b> and <code> survive.
+      var li = el('li', null, esc(it.text).replace(/&lt;(\/?(?:b|code))&gt;/g, '<$1>'));
       if (it.starter) {
         var st = it.starter; var key = 'starter:' + st.title.split(' ')[0];
         var det = el('details'); var sum = el('summary', null, esc(st.title));

@@ -37,6 +37,7 @@ from pathlib import Path
 
 from swarph_cli.redact import encode_outbound_json
 from swarph_cli.session_header import add_session_header
+import swarph_cli.proc_limit as proc_limit
 
 # card #1061 role vocabulary — mirrors the gateway's _ROSTER_ROLES. A role
 # the gateway does not know is refused here (exit 2) before its 400; when the
@@ -289,9 +290,9 @@ def _local_tmux_peers() -> list:
     """Session names on this box. [] when tmux is missing — sync then covers
     only --peer/--service-log peers instead of failing the whole pass."""
     try:
-        out = subprocess.run(["tmux", "list-sessions", "-F", "#{session_name}"],
+        out = proc_limit.call(subprocess.run, ["tmux", "list-sessions", "-F", "#{session_name}"],
                              capture_output=True, timeout=10, text=True,
-                             encoding="utf-8", errors="replace")
+                             encoding="utf-8", errors="replace", role="command", site="roster.292")
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         return []
     if out.returncode != 0:
@@ -308,10 +309,10 @@ def _capture_peer_pane(peer: str):
     Never sends keys (ruling 6); None on any failure — the peer reads unknown.
     """
     try:
-        out = subprocess.run(
+        out = proc_limit.call(subprocess.run, 
             ["tmux", "capture-pane", "-p", "-S", "-", "-t", peer],
             capture_output=True, timeout=10, text=True,
-            encoding="utf-8", errors="replace")
+            encoding="utf-8", errors="replace", role="command", site="roster.311")
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         return None
     if out.returncode != 0:

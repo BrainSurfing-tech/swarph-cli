@@ -21,6 +21,7 @@ import re
 import subprocess
 import sys
 from datetime import datetime, timezone
+import swarph_cli.proc_limit as proc_limit
 
 _STUCK_H = 48
 _RESEND_H = 24
@@ -514,12 +515,12 @@ def _gh_prs(repo):
     None when gh is unusable (that repo's findings are skipped, not
     invented)."""
     try:
-        p = subprocess.run(
+        p = proc_limit.call(subprocess.run, 
             ["gh", "pr", "list", "--repo", repo, "--state", "open",
              "--limit", "100", "--json",
              "number,title,createdAt,reviewDecision,url,author"],
             capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=60)
+            errors="replace", timeout=60, role="command", site="sweep.517")
     except (OSError, subprocess.SubprocessError):
         return None
     if p.returncode != 0:

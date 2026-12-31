@@ -81,6 +81,7 @@ from swarph_cli import identity
 from swarph_cli.gateway_default import env_gateway
 
 from swarph_cli.commands.mesh import _post_json
+import swarph_cli.proc_limit as proc_limit
 
 
 _DEFAULT_THRESHOLD_SEC = 1800  # 30 minutes
@@ -708,11 +709,11 @@ def _ppid(cur: int) -> int:
     except OSError:
         if sys.platform != "darwin":
             raise
-        r = subprocess.run(
+        r = proc_limit.call(subprocess.run, 
             ["ps", "-o", "ppid=", "-p", str(cur)],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=5,
-        )
+         role="loop", site="watchdog.711")
         if r.returncode != 0 or not r.stdout.strip():
             raise OSError(f"ps could not read ppid of {cur}")
         return int(r.stdout.strip())
@@ -747,10 +748,10 @@ def _process_alive(tmux_session: str, process_name: str = "claude") -> bool:
     (assume alive) on detection error so a broken detector never false-fires A2.
     """
     try:
-        panes = subprocess.run(
+        panes = proc_limit.call(subprocess.run, 
             ["tmux", "list-panes", "-t", tmux_session, "-F", "#{pane_pid}"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
-        )
+         role="loop", site="watchdog.750")
         if panes.returncode != 0:
             # list-panes fails for TWO very different reasons:
             #   (a) the tmux server is reachable but this session is genuinely
@@ -760,10 +761,10 @@ def _process_alive(tmux_session: str, process_name: str = "claude") -> bool:
             #       /tmp/tmux-1000 socket) → we simply CAN'T determine liveness
             #       via tmux → must NOT false-fire A2.
             # Distinguish by probing the server itself.
-            server = subprocess.run(
+            server = proc_limit.call(subprocess.run, 
                 ["tmux", "list-sessions"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
-            )
+             role="loop", site="watchdog.763")
             if server.returncode != 0:
                 return True  # no reachable tmux server here → can't tell → assume alive
             return False     # server reachable, session absent → genuinely dead
@@ -771,10 +772,10 @@ def _process_alive(tmux_session: str, process_name: str = "claude") -> bool:
         if not pane_pids:
             return True  # ambiguous (session with no pane pids) → don't false-fire
 
-        pg = subprocess.run(
+        pg = proc_limit.call(subprocess.run, 
             ["pgrep", "-f", process_name],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
-        )
+         role="loop", site="watchdog.774")
         if pg.returncode != 0:
             return False  # no matching process anywhere on the host
         matched_pids = [int(p) for p in pg.stdout.split() if p.strip().isdigit()]
@@ -792,22 +793,25 @@ def _liveness_via_cmd(cmd: str) -> bool:
     false-fire the destructive A2 respawn (same fail-safe as _process_alive).
     """
     try:
-        result = subprocess.run(
+        result = proc_limit.call(subprocess.run, 
             cmd, shell=True, capture_output=True, timeout=5,
-        )
+         role="loop", site="watchdog.795")
         return result.returncode == 0
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         return True
 
 
-def _tmux_session_exists(name: str) -> bool:
+def _tmux_session_exists(name: str) -> Optional[bool]:
+    """True, False, or None when has-session hit its limit."""
     try:
-        result = subprocess.run(
+        result = proc_limit.call(subprocess.run, 
             ["tmux", "has-session", "-t", name],
             capture_output=True, timeout=5,
-        )
+         role="loop", site="watchdog.805")
         return result.returncode == 0
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+    except subprocess.TimeoutExpired:
+        return None
+    except (FileNotFoundError, OSError):
         return False
 
 
@@ -822,11 +826,11 @@ def _resolve_send_target(name: str, process_name: str = "claude") -> str:
     unavailable, the listing fails, or no pane matches.
     """
     try:
-        result = subprocess.run(
+        result = proc_limit.call(subprocess.run, 
             ["tmux", "list-panes", "-t", name, "-F",
              "#{pane_id} #{pane_current_command}"],
             capture_output=True, timeout=5, text=True, encoding="utf-8", errors="replace",
-        )
+         role="loop", site="watchdog.825")
         if result.returncode != 0:
             return name
         panes = [ln.split() for ln in result.stdout.splitlines()]
@@ -890,11 +894,11 @@ def _composer_still_holds(target: str, text: str) -> Optional[bool]:
     Callers fail closed on None.
     """
     try:
-        result = subprocess.run(
+        result = proc_limit.call(subprocess.run, 
             ["tmux", "capture-pane", "-p", "-t", target],
             capture_output=True, timeout=5, text=True,
             encoding="utf-8", errors="replace",
-        )
+         role="loop", site="watchdog.893")
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         return None
     if result.returncode != 0:
@@ -928,10 +932,10 @@ def _tmux_send_keys(
     target = _resolve_send_target(name, process_name)
     keys = ["C-u", text, "Enter"] if clear_input else [text, "Enter"]
     try:
-        result = subprocess.run(
+        result = proc_limit.call(subprocess.run, 
             ["tmux", "send-keys", "-t", target, *keys],
             capture_output=True, timeout=5,
-        )
+         role="loop", site="watchdog.931")
         if result.returncode != 0:
             return False
         time.sleep(_SUBMIT_SETTLE_S)
@@ -991,11 +995,11 @@ def _pane_activity_age_sec(name: str) -> Optional[int]:
     session absent), so the caller falls through to the legacy AND-gate.
     """
     try:
-        result = subprocess.run(
+        result = proc_limit.call(subprocess.run, 
             ["tmux", "display", "-p", "-t", name,
              "#{pane_activity}|#{window_activity}|#{session_activity}"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
-        )
+         role="loop", site="watchdog.994")
         if result.returncode != 0:
             return None
         epochs = []
@@ -1010,25 +1014,35 @@ def _pane_activity_age_sec(name: str) -> Optional[int]:
         return None
 
 
-def _tmux_kill_session(name: str) -> bool:
+def _tmux_kill_session(name: str) -> Optional[bool]:
+    """True when the session is gone, False when it is not, None on a limit."""
     try:
-        result = subprocess.run(
+        result = proc_limit.call(subprocess.run, 
             ["tmux", "kill-session", "-t", name],
             capture_output=True, timeout=5,
-        )
+         role="loop", site="watchdog.1015")
         return result.returncode == 0
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+    except subprocess.TimeoutExpired:
+        return None
+    except (FileNotFoundError, OSError):
         return False
 
 
-def _spawn_via_swarph(role: str, tmux_session: str) -> bool:
+def _spawn_via_swarph(role: str, tmux_session: str) -> Optional[bool]:
     """A2 escalation: kill stale tmux + respawn via `swarph spawn`.
 
     Reuses sidecar UUID (R5 fix) so fresh sibling takes over the same
     /resume picker slot. Cell-yaml-driven cwd, starter prompt, etc.
+    Unknown is not "no session": do not start another one.
     """
-    if _tmux_session_exists(tmux_session):
-        _tmux_kill_session(tmux_session)
+    exists = _tmux_session_exists(tmux_session)
+    if exists is None:
+        print("timeout: tmux has-session; this tick given up", file=sys.stderr)
+        return None
+    if exists:
+        if _tmux_kill_session(tmux_session) is None:
+            print("timeout: tmux kill-session; this tick given up", file=sys.stderr)
+            return None
 
     swarph_bin = os.environ.get("SWARPH_BIN", "swarph")
     spawn_cmd = (
@@ -1036,10 +1050,10 @@ def _spawn_via_swarph(role: str, tmux_session: str) -> bool:
         f"{shlex.quote(swarph_bin)} spawn {shlex.quote(role)}"
     )
     try:
-        result = subprocess.run(
+        result = proc_limit.call(subprocess.run, 
             spawn_cmd, shell=True,
             capture_output=True, timeout=15,
-        )
+         role="loop", site="watchdog.1039")
         return result.returncode == 0
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         return False
@@ -1294,8 +1308,9 @@ def _escalate_a2(
         )
         _log_event(log_path, "a2_circuit_open", diag, verbose)
         return 6
-    _append_event(respawn_hist, now, recent)
     spawn_ok = _spawn_via_swarph(role, tmux_session)
+    if spawn_ok is not None:
+        _append_event(respawn_hist, now, recent)
     diag["spawn_ok"] = spawn_ok
     _notify_peer_event(
         args, role, "a2_respawn",
@@ -1630,7 +1645,13 @@ def _run_local_check(args: argparse.Namespace) -> int:
         _log_event(log_path, "noop", diag, verbose)
         return 0
 
-    if not _tmux_session_exists(tmux_session):
+    session_state = _tmux_session_exists(tmux_session)
+    if session_state is None:
+        diag["decision"] = "noop_tmux_unknown"
+        print("timeout: tmux has-session; this tick given up", file=sys.stderr)
+        _log_event(log_path, "noop", diag, verbose)
+        return 7
+    if not session_state:
         # Process alive somewhere but tmux session gone — partial state.
         # Treat as A2 case: respawn fresh sibling.
         _clear_a1_marker(marker)
@@ -2101,11 +2122,17 @@ def run_install_service(args: argparse.Namespace) -> int:
         return 5
 
     try:
-        subprocess.run(["systemctl", "daemon-reload"], check=True)
-        subprocess.run(
+        proc_limit.call(subprocess.run, ["systemctl", "daemon-reload"], check=True, timeout=proc_limit.COMMAND_S, role="command", site="watchdog.2104")
+        proc_limit.call(subprocess.run, 
             ["systemctl", "enable", "--now", timer_name],
             check=True,
+         timeout=proc_limit.COMMAND_S, role="command", site="watchdog.2105")
+    except subprocess.TimeoutExpired:
+        print(
+            "ERROR: systemctl did not answer in time (unknown); the unit files are written",
+            file=sys.stderr,
         )
+        return 5
     except (subprocess.CalledProcessError, FileNotFoundError) as exc:
         print(f"ERROR: systemctl failed: {exc}", file=sys.stderr)
         return 5
