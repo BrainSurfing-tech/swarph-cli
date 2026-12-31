@@ -932,8 +932,10 @@ def _posted_extract(ex):
             if row and safe(row):
                 rows.append(row)
         out[section] = rows
-    # Echo only resolved targets. Suppressing a guessed repo name only
-    # when it exists would distinguish a hidden repository from a miss.
+    # Echo the card's own words, found or not: its readers have them already.
+    # Of what the runner typed, echo only what resolved: suppressing a guessed
+    # repo name only when it exists would tell a hidden repository from a miss.
+    own = set(out.pop("card_tokens", ()))
     hits = out["symbols"] + out["routes"]
     out["repos_hit"] = sorted({row["repo"] for row in hits})
     names = {row["name"] for row in hits}
@@ -943,7 +945,7 @@ def _posted_extract(ex):
         base = path.replace("\\", "/").rsplit("/", 1)[-1]
         names.update((base, os.path.splitext(base)[0]))
         paths.update((path, f"{path}:{row['start_line']}"))
-    out["tokens"] = [v for v in ex.get("tokens", []) if v in names and safe(v)]
+    out["tokens"] = [v for v in ex.get("tokens", []) if v in own or (v in names and safe(v))]
     out["paths"] = [v for v in ex.get("paths", []) if safe(v)
                     and any(p == v or p.endswith("/" + v) for p in paths)]
     return out
@@ -1103,6 +1105,7 @@ def build_extract(*, tokens: list, index_path: str | None = None,
         "pins": pins,
         "card": ({"id": card.get("id"), "title": card.get("title")}
                  if card else None),
+        **({"card_tokens": extract_card_tokens(card)} if card and public_metadata_only else {}),
     }
 
 

@@ -170,7 +170,7 @@ def test_screen_retains_detail(graph):
 
 @pytest.mark.parametrize("reason", ["missing", "unreadable", "invalid", "no grant", "group",
                                     "other grant", "other list", "neither", "no project", "no projects",
-                                    "unknown project", "conflict"])
+                                    "unknown project", "conflict", "foreign slug"])
 def test_public_only(graph, reason):
     if reason == "missing":
         graph.rules.unlink()
@@ -193,6 +193,8 @@ def test_public_only(graph, reason):
         graph.card.update(project_id=99, project_slug="orchard")
     elif reason == "conflict":
         graph.card.update(project_id=9, slug="orchard")
+    elif reason == "foreign slug":
+        graph.card["slug"] = "bakery"
     elif reason == "neither":
         graph.rules.unlink()
         graph.grant["direct"] = False
@@ -244,6 +246,15 @@ def test_repo_name_misses_are_indistinguishable(graph):
         data = graph.run(name, machine=True)
         assert not data["tokens"] and not data["symbols"] and not data["routes"]
         assert "targets: (none resolved)" in graph.run(name)
+
+
+def test_words_of_the_card_are_echoed_found_or_not(graph):
+    graph.card["body"] = "Fix `gather` and `loaf_kit_x` and `absent_name`"
+    text = graph.run()
+    data = graph.run(machine=True)
+    assert "targets: gather, loaf_kit_x, absent_name" in text
+    assert data["tokens"] == ["gather", "loaf_kit_x", "absent_name"]
+    assert "card_tokens" not in data
 
 
 def test_freshness_and_deployment(graph, monkeypatch):
