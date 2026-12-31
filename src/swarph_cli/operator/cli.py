@@ -136,9 +136,9 @@ def _api(
     if shown is not None:
         stream, line = shown
         if stream == "stderr":
-            print("swarph-me: " + line, file=sys.stderr)
+            operator_api.write_line("swarph-me: " + line, sys.stderr)
         else:
-            print(line)
+            operator_api.write_line(line)
         raise SystemExit(1)
     return result
 

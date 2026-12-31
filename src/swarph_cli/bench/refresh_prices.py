@@ -151,7 +151,7 @@ def _say_price(url: str, problem: object) -> None:
             return
         stream, line = shown
         if stream == "stdout":
-            print(line)
+            operator_api.write_line(line)
         else:
             print("swarph bench prices: " + line, file=sys.stderr)
         return

@@ -515,7 +515,7 @@ def _as_pair(result: object) -> tuple[int, dict]:
         return result.status, {}
     if isinstance(result, dict):
         return 200, result
-    return 200, {}
+    raise _ShownRefusal(operator_api._refusal(200, None, (), unusable=True))
 
 
 def _post_json(
@@ -546,7 +546,7 @@ def _get_json(url: str, token: str) -> tuple[int, dict]:
         return result.status, {}
     if isinstance(result, dict):
         return 200, result
-    return 200, {}
+    return 0, {}
 
 
 def _registry_is_bootstrap_window(status: int, payload: dict) -> bool:
@@ -982,6 +982,16 @@ def run_onboard(argv: list[str]) -> int:
             "swarph onboard: "
             + operator_api.asked_place(args.gateway)
             + f" {status}",
+            file=sys.stderr,
+        )
+        return 2
+    if "registered_unratified" not in body:
+        # The register call promises this field. An object without it is
+        # not that answer, so no "registered" line and no state is written.
+        print_safe(
+            "swarph onboard: "
+            + operator_api.asked_clause(
+                args.gateway, "the answer was not usable", token),
             file=sys.stderr,
         )
         return 2

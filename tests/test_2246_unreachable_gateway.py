@@ -287,7 +287,12 @@ def test_every_broken_connection_is_said(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("MESH_GATEWAY_TOKEN", raising=False)
     # The same bytes are a bad status line, a hang-up, or "cannot be reached",
     # depending on the OS. Each of those is our sentence. The raw line is not.
-    ours = ("the answer was not HTTP", "the connection closed", "cannot be reached")
+    ours = (
+        "the answer was not HTTP",
+        "the connection closed",
+        "cannot be reached",
+        "the connection failed",
+    )
     sock, gateway = _garbage(b"CANARY_GARBAGE_STATUS\r\n\r\n")
     try:
         rc = _me(tmp_path, gateway, ["channels"])
@@ -482,7 +487,10 @@ def _quiet(rc: int, err, word: str, label: str, calls: dict) -> None:
     assert KEY not in err.err and KEY not in err.out
 
 
-def _run_surface(tmp_path, monkeypatch, capsys, gateway: str, argv_note: str, calls: dict):
+def _run_surface(
+    tmp_path, monkeypatch, capsys, gateway: str, argv_note: str, calls: dict,
+    *, sentence: str | None = None, state=None,
+):
     """One pass of the eighteen verbs, onboard, and both price commands."""
     from swarph_cli.bench import prices as prices_mod
     from swarph_cli.commands.bench import run_bench
@@ -499,14 +507,31 @@ def _run_surface(tmp_path, monkeypatch, capsys, gateway: str, argv_note: str, ca
         _quiet(rc, caught, WORD, " ".join(argv), calls)
         if _Table.status not in (400, 404, 409, 422):
             assert WORD not in caught.out, argv
+        if sentence:
+            blob = caught.err + caught.out
+            assert sentence in caught.err, (argv, caught.err, caught.out)
+            assert "#None" not in caught.out
+            assert "not a usable address" not in caught.err
+            assert "RecursionError" not in blob and "ValueError" not in blob
+            assert "Traceback" not in blob
     token = tmp_path / "operator.token"
     token.write_text(KEY + "\n", encoding="utf-8")
     calls["n"] = 0
-    rc = run_onboard(["alice", "--gateway", gateway, "--token-file", str(token)])
+    onboard_argv = ["alice", "--gateway", gateway, "--token-file", str(token)]
+    if state is not None:
+        onboard_argv.extend(["--state-dir", str(state)])
+    rc = run_onboard(onboard_argv)
     caught = capsys.readouterr()
     _quiet(rc, caught, WORD, "onboard", calls)
     if _Table.status not in (400, 404, 409, 422):
         assert WORD not in caught.out
+    if sentence:
+        assert sentence in caught.err, ("onboard", caught.err, caught.out)
+        assert "registered_unratified=true" not in caught.out
+        assert "ok (registered" not in caught.out
+        assert "#None" not in caught.out
+        if state is not None:
+            assert not (state / "alice").exists()
     cache = tmp_path / "no-table.json"
     monkeypatch.setattr(prices_mod, "_CACHE_PATH", str(cache))
     monkeypatch.setattr(prices_mod, "_MAP", None)
@@ -522,6 +547,9 @@ def _run_surface(tmp_path, monkeypatch, capsys, gateway: str, argv_note: str, ca
         _quiet(rc, caught, WORD, "prices " + " ".join(extra), calls)
         if _Table.status not in (400, 404, 409, 422):
             assert WORD not in caught.out
+        if sentence:
+            assert sentence in caught.err, ("prices", extra, caught.err, caught.out)
+            assert "not a usable address" not in caught.err
 
 
 def test_every_status_and_every_verb_keeps_the_server_quiet(tmp_path, monkeypatch, capsys):
@@ -550,7 +578,7 @@ def test_every_status_and_every_verb_keeps_the_server_quiet(tmp_path, monkeypatc
 
 
 def test_unusable_answers_and_broken_refusals_are_named(tmp_path, monkeypatch, capsys):
-    """A 2xx that is not an object-or-list, and a refusal whose body cannot
+    """A 2xx that is not an object, and a refusal whose body cannot
     be read, are still that outcome. The server's word is not on stderr."""
     monkeypatch.delenv("SWARPH_SELF", raising=False)
     calls = _count_calls(monkeypatch)
@@ -727,3 +755,318 @@ def test_prices_without_a_table_are_not_zero(tmp_path, monkeypatch, capsys):
     assert "not a usable address" in err.err
     assert WORD not in err.err and "ftp://" not in err.err
     assert "Traceback" not in err.err
+
+
+_UNUSABLE = "the answer was not usable"
+
+
+def test_no_body_list_null_brackets_and_a_long_number_are_not_usable(
+    tmp_path, monkeypatch, capsys,
+):
+    """200 and 204 with no body, a list, null, 200000 brackets, 6000 digits.
+
+    Each of these is the unusable sentence on every verb, onboard, and
+    prices. A 204 that carries an object is the same sentence, and it does
+    not format as a move.
+    """
+    monkeypatch.delenv("SWARPH_SELF", raising=False)
+    monkeypatch.delenv("MESH_GATEWAY_TOKEN", raising=False)
+    calls = _count_calls(monkeypatch)
+    server = _serve(_Table)
+    try:
+        gateway = f"http://127.0.0.1:{server.server_address[1]}"
+        _Table.mode = "full"
+        _Table.location = None
+        _Table.reason = "OK"
+        rows = (
+            (200, b"", "empty-200"),
+            (204, b"", "empty-204"),
+            (200, b"[]", "list"),
+            (200, b"null", "null"),
+            (204, json.dumps({
+                "id": 1, "stage": "ready", "registered_unratified": True,
+            }).encode(), "object-204"),
+            (200, b"[" * 200_000, "brackets"),
+            (200, b"9" * 6000, "digits"),
+        )
+        for status, raw, label in rows:
+            _Table.status = status
+            _Table.raw = raw
+            _run_surface(
+                tmp_path, monkeypatch, capsys, gateway, label, calls,
+                sentence=_UNUSABLE, state=tmp_path / label,
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_unknown_protocol_is_the_connection_failed(tmp_path, monkeypatch, capsys):
+    """Status line HTTP/SERVER-X is the catch-all, before any answer."""
+    from swarph_cli.bench import prices as prices_mod
+    from swarph_cli.commands.bench import run_bench
+    from swarph_cli.commands.onboard import run_onboard
+
+    monkeypatch.delenv("SWARPH_SELF", raising=False)
+    monkeypatch.delenv("MESH_GATEWAY_TOKEN", raising=False)
+    payload = b"HTTP/SERVER-X 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+    sock, gateway = _garbage(payload)
+    try:
+        rc = _me(tmp_path, gateway, ["channels"])
+        err = capsys.readouterr()
+        assert rc != 0
+        _assert_said(err.err, err.out, _host(gateway), "the connection failed")
+        assert "SERVER-X" not in err.err + err.out
+        assert "UnknownProtocol" not in err.err
+
+        token = tmp_path / "operator.token"
+        token.write_text(KEY + "\n", encoding="utf-8")
+        state = tmp_path / "srv-state"
+        rc = run_onboard([
+            "alice", "--gateway", gateway, "--token-file", str(token),
+            "--state-dir", str(state),
+        ])
+        err = capsys.readouterr()
+        assert rc != 0
+        _assert_said(err.err, err.out, _host(gateway), "the connection failed")
+        assert "SERVER-X" not in err.err + err.out
+        assert "registered_unratified=true" not in err.out
+        assert not (state / "alice").exists()
+
+        cache = tmp_path / "no-table.json"
+        monkeypatch.setattr(prices_mod, "_CACHE_PATH", str(cache))
+        monkeypatch.setattr(prices_mod, "_MAP", None)
+        monkeypatch.setenv("SWARPH_BENCH_PRICE_URL", gateway + "/prices.json")
+        prices_mod._reach_problem = None
+        rc = run_bench(["prices"])
+        err = capsys.readouterr()
+        assert rc != 0
+        _assert_said(err.err, err.out, _host(gateway), "the connection failed")
+        assert "SERVER-X" not in err.err + err.out
+        assert "not a usable address" not in err.err
+    finally:
+        sock.close()
+
+
+def test_shown_words_drop_controls_surrogates_and_the_price_key(
+    tmp_path, monkeypatch, capsys,
+):
+    """404 words lose Cc, Cs, and a key that rode in on the price address."""
+    import io
+    import sys
+    import unicodedata
+    from swarph_cli.bench import prices as prices_mod
+    from swarph_cli.commands.bench import run_bench
+
+    monkeypatch.delenv("SWARPH_SELF", raising=False)
+    controls = "".join(chr(n) for n in range(0x80, 0xA0))
+    detail = "keep" + controls + "\ud800" + "word"
+    _Table.mode = "full"
+    _Table.location = None
+    _Table.reason = "missing"
+    _Table.status = 404
+    _Table.raw = json.dumps({"detail": detail}).encode()
+    server = _serve(_Table)
+    try:
+        gateway = f"http://127.0.0.1:{server.server_address[1]}"
+        rc = _me(tmp_path, gateway, ["show", "1"])
+        err = capsys.readouterr()
+        assert rc != 0
+        assert err.out.strip() == "keepword"
+        assert "\ud800" not in err.out and "\u009b" not in err.out
+        assert all(
+            unicodedata.category(ch) not in ("Cc", "Cs") for ch in err.out.strip()
+        )
+        assert "Traceback" not in err.err + err.out
+
+        _Table.raw = json.dumps({"detail": f"missing {KEY} item"}).encode()
+        cache = tmp_path / "prices.json"
+        monkeypatch.setattr(prices_mod, "_CACHE_PATH", str(cache))
+        monkeypatch.setattr(prices_mod, "_MAP", None)
+        monkeypatch.setenv(
+            "SWARPH_BENCH_PRICE_URL",
+            gateway + "/prices.json?token=" + KEY,
+        )
+        prices_mod._reach_problem = None
+        rc = run_bench(["prices"])
+        err = capsys.readouterr()
+        assert rc != 0
+        assert KEY not in err.out and KEY not in err.err
+        assert "missing" in err.out and "item" in err.out
+        assert "Traceback" not in err.err
+        from swarph_cli.operator.api import _one_line, _secrets_of
+        carried = _secrets_of(f"http://userpart:{KEY}@127.0.0.1/prices.json", "")
+        assert "userpart" in carried and KEY in carried
+        assert _one_line(f"missing {KEY} item", carried) == "missing item"
+
+        _Table.raw = json.dumps({"detail": "caf\u00e9"}).encode()
+        buf = io.BytesIO()
+        ascii_out = io.TextIOWrapper(buf, encoding="ascii", errors="strict")
+        monkeypatch.setattr(sys, "stdout", ascii_out)
+        rc = _me(tmp_path, gateway, ["show", "1"])
+        ascii_out.flush()
+        shown = buf.getvalue().decode("ascii")
+        err = capsys.readouterr()
+        assert rc != 0
+        assert "caf" in shown
+        assert "Traceback" not in err.err
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_an_invented_exception_in_the_block_is_the_sentence(
+    tmp_path, monkeypatch, capsys,
+):
+    """An exception of our own invention, raised in the parse, is the sentence."""
+    import swarph_cli.operator.api as api
+
+    class _Invented(Exception):
+        pass
+
+    real_loads = api.json.loads
+
+    def _boom(text, *args, **kwargs):
+        if text == '{"channels": []}':
+            raise _Invented(WORD)
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(api.json, "loads", _boom)
+    monkeypatch.delenv("SWARPH_SELF", raising=False)
+    _Table.mode = "full"
+    _Table.location = None
+    _Table.reason = "OK"
+    _Table.status = 200
+    _Table.raw = b'{"channels": []}'
+    server = _serve(_Table)
+    try:
+        gateway = f"http://127.0.0.1:{server.server_address[1]}"
+        rc = _me(tmp_path, gateway, ["channels"])
+        err = capsys.readouterr()
+        assert rc != 0
+        _assert_said(err.err, err.out, _host(gateway), _UNUSABLE)
+        assert WORD not in err.err + err.out
+        assert "_Invented" not in err.err + err.out
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_list_is_an_answer_only_when_the_call_names_it(tmp_path, monkeypatch, capsys):
+    """shape='list' opts in. The verbs do not, so a list stays unusable."""
+    from swarph_cli.operator.api import _Refusal, request_json
+
+    monkeypatch.delenv("SWARPH_SELF", raising=False)
+    calls = _count_calls(monkeypatch)
+    _Table.mode = "full"
+    _Table.location = None
+    _Table.reason = "OK"
+    _Table.status = 200
+    _Table.raw = b"[1, 2]"
+    server = _serve(_Table)
+    try:
+        gateway = f"http://127.0.0.1:{server.server_address[1]}"
+        calls["n"] = 0
+        rc = _me(tmp_path, gateway, ["channels"])
+        err = capsys.readouterr()
+        _quiet(rc, err, WORD, "channels list", calls)
+        assert _UNUSABLE in err.err
+
+        opted = request_json("GET", gateway + "/channels", KEY, shape="list")
+        assert opted == [1, 2]
+        refused = request_json("GET", gateway + "/channels", KEY)
+        assert isinstance(refused, _Refusal)
+        assert refused.sentence == _UNUSABLE
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_unparsed_ipv6_is_a_sentence(tmp_path, monkeypatch, capsys):
+    """http://[::1 is an address nobody can use. The catch-all owns it."""
+    from swarph_cli.commands.onboard import run_onboard
+
+    monkeypatch.delenv("SWARPH_SELF", raising=False)
+    monkeypatch.delenv("MESH_GATEWAY_TOKEN", raising=False)
+    rc = _me(tmp_path, "http://[::1", ["channels"])
+    err = capsys.readouterr()
+    assert rc != 0
+    _assert_said(err.err, err.out, "the gateway", "the connection failed")
+    assert "Invalid IPv6" not in err.err + err.out
+    assert "Traceback" not in err.err
+
+    token = tmp_path / "operator.token"
+    token.write_text(KEY + "\n", encoding="utf-8")
+    state = tmp_path / "ipv6-state"
+    rc = run_onboard([
+        "alice", "--gateway", "http://[::1", "--token-file", str(token),
+        "--state-dir", str(state),
+    ])
+    err = capsys.readouterr()
+    assert rc != 0
+    _assert_said(err.err, err.out, "the gateway", "the connection failed")
+    assert "Invalid IPv6" not in err.err + err.out
+    assert "registered_unratified=true" not in err.out
+    assert not (state / "alice").exists()
+
+def test_register_needs_the_promise_and_a_real_object_still_registers(
+    tmp_path, monkeypatch, capsys,
+):
+    """200 {} does not register. 201 with the promised field does."""
+    from swarph_cli.commands.onboard import run_onboard
+
+    monkeypatch.delenv("SWARPH_SELF", raising=False)
+    monkeypatch.delenv("MESH_GATEWAY_TOKEN", raising=False)
+    token = tmp_path / "operator.token"
+    token.write_text(KEY + "\n", encoding="utf-8")
+
+    _Table.mode = "full"
+    _Table.location = None
+    _Table.reason = "OK"
+    _Table.status = 200
+    _Table.raw = b"{}"
+    server = _serve(_Table)
+    try:
+        gateway = f"http://127.0.0.1:{server.server_address[1]}"
+        rc = _me(tmp_path, gateway, ["channels"])
+        err = capsys.readouterr()
+        assert rc == 0, (rc, err.err, err.out)
+        assert "swarph-me:" not in err.err
+        state = tmp_path / "empty-object"
+        rc = run_onboard([
+            "alice", "--gateway", gateway, "--token-file", str(token),
+            "--state-dir", str(state),
+        ])
+        err = capsys.readouterr()
+        assert rc != 0
+        assert _UNUSABLE in err.err
+        assert "registered_unratified=true" not in err.out
+        assert "ok (registered" not in err.out
+        assert not (state / "alice").exists()
+        assert "Traceback" not in err.err
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    _Table.status = 201
+    _Table.raw = json.dumps({
+        "status": "registered",
+        "registered_unratified": True,
+        "token_status": "existing",
+    }).encode()
+    server = _serve(_Table)
+    try:
+        gateway = f"http://127.0.0.1:{server.server_address[1]}"
+        state = tmp_path / "promised"
+        rc = run_onboard([
+            "alice", "--gateway", gateway, "--token-file", str(token),
+            "--state-dir", str(state),
+        ])
+        err = capsys.readouterr()
+        assert rc == 0, (rc, err.err)
+        assert "registered" in err.out
+        assert (state / "alice" / "inbox.log").is_file()
+        assert "Traceback" not in err.err
+    finally:
+        server.shutdown()
+        server.server_close()
