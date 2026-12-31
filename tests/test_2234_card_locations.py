@@ -127,11 +127,11 @@ def graph(tmp_path, monkeypatch, capsys):
 
 
 def test_private_locations_only(graph):
-    args = ("gather", "fruit", "flavor", "loaf-kit", "alias")
-    text = graph.run(*args, path="loaf-kit/bread.py")
-    data = graph.run(*args, machine=True, path="loaf-kit/bread.py")
+    args = ("gather", "fruit", "flavor", "loaf-kit")
+    text = graph.run(*args)
+    data = graph.run(*args, machine=True)
     for result in (text, json.dumps(data)):
-        for banned in ("loaf-kit", "flour.py", "bread.py", "canary", "private note",
+        for banned in ("loaf-kit", "flour.py", "canary", "private note",
                        "unit-plum-kit", "unit-pear-kit", "checkout-plum-kit", "9876543"):
             assert banned not in result
         assert "def gather(day):" in result
@@ -253,6 +253,60 @@ def test_repo_name_misses_are_indistinguishable(graph):
         data = graph.run(name, machine=True)
         assert not data["tokens"] and not data["symbols"] and not data["routes"]
         assert "targets: (none resolved)" in graph.run(name)
+
+
+def add_symbol(graph, repo, name, path):
+    with closing(sqlite3.connect(graph.db)) as con, con:
+        con.execute("INSERT INTO symbols(repo,name,kind,file_path,start_line,qualified_name,"
+                    "docstring,signature,name_search) VALUES(?,?,'function',?,5,?,'','',?)",
+                    (repo, name, path, name, name))
+
+
+@pytest.mark.parametrize("repo", ["plum-kit", "garden"])
+@pytest.mark.parametrize("ask", ["symbol", "path"])
+def test_a_place_does_not_tell_whether_a_repo_of_that_name_exists(graph, repo, ask):
+    """Only the name of the foreign repo changes, the count of hidden ones stays."""
+    add_symbol(graph, repo, "loaf_kit", "lib/loaf-kit/oven.py")
+    symbols, path = {"symbol": (["loaf_kit"], None), "path": ([], "lib/loaf-kit/oven.py")}[ask]
+    seen = []
+    for name in ("loaf-kit", "loaf_kit", "rye-kit"):
+        with closing(sqlite3.connect(graph.db)) as con, con:
+            for table, column in (("repos", "name"), ("symbols", "repo")):
+                con.execute(f"UPDATE {table} SET {column}=? WHERE {column} IN ('loaf-kit','loaf_kit')", (name,))
+        data = graph.run(*symbols, path=path, machine=True)
+        data.pop("bibliography")
+        seen.append((graph.run(*symbols, path=path), data))
+    assert seen[0] == seen[1] == seen[2]
+    assert [(s["repo"], s["file_path"], s["start_line"]) for s in seen[0][1]["symbols"]] == [
+        (repo, "lib/loaf-kit/oven.py", 5)]
+
+
+def test_a_public_place_is_posted_whatever_its_folder_is_called(graph):
+    data = graph.run("alias", machine=True, path="loaf-kit/bread.py")
+    assert [s["file_path"] for s in data["symbols"]] == ["loaf-kit/bread.py"]
+    # On screen, where the hidden repos are named, the copy stays left out.
+    assert "loaf-kit/bread.py" not in graph.run("alias", screen=True)
+
+
+def test_a_repo_far_down_the_list_is_hidden(graph):
+    with closing(sqlite3.connect(graph.db)) as con, con:
+        con.execute("DELETE FROM repos WHERE name='loaf-kit'")
+        con.executemany("INSERT INTO repos(name,visibility) VALUES(?,'public')",
+                        [(f"filler-{i}",) for i in range(200)])
+        con.execute("INSERT INTO repos(name,visibility) VALUES('loaf-kit','private')")
+    data = graph.run("knead", machine=True)
+    assert not data["symbols"] and data["withheld_count"] == 1
+    assert "no symbol resolved" in graph.run("knead")
+
+
+def test_a_list_cut_short_shows_nothing(graph):
+    assert graph.run("cut", machine=True)["symbols"]
+    with closing(sqlite3.connect(graph.db)) as con, con:
+        con.executemany("INSERT INTO repos(name,visibility) VALUES(?,'public')",
+                        [(f"filler-{i}",) for i in range(5000)])
+    for target in ("cut", "gather"):
+        data = graph.run(target, machine=True)
+        assert not data["symbols"] and not data["registry"]
 
 
 def test_words_of_the_card_are_echoed_found_or_not(graph):

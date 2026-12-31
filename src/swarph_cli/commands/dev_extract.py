@@ -42,6 +42,9 @@ exact-grantee direct row). Default False is public only (fail closed);
 print mode names withheld repos, post-safe mode is count-only — posted
 bodies carry full public rows and only locations for the private repos that
 ``card-post-allowlist.json`` names for the project. No withheld or missing repo names in the index output.
+A posted row never depends on whether a hidden repo has the name in question.
+So the file names of a repo on that list are shown as they are: do not list a
+repo whose file names must stay unseen, or that holds a copy of a foreign one.
 
 Known limit, STATED not solved (#20/#1369): same-box cells share a uid
 and can open index.db directly, so this gate binds the CLI's composed view
@@ -194,18 +197,24 @@ def probe_index(con) -> str | None:
 
 
 def repo_registry(con) -> dict:
-    """{repo: {visibility, indexed_at, path}} — one bounded row query."""
+    """{repo: {visibility, indexed_at, path}} — one bounded row query.
+
+    A repo that is missing here is not hidden from posts, so a list that may
+    be cut short counts as no list: nothing is visible then.
+    """
     out = {}
     try:
         rows = con.execute(
-            "SELECT name, visibility, indexed_at FROM repos LIMIT 100"
+            "SELECT name, visibility, indexed_at FROM repos LIMIT 5001"
         ).fetchall()
     except sqlite3.Error:
+        return {}
+    if len(rows) > 5000:
         return {}
     for name, vis, indexed_at in rows:
         out[name] = {"visibility": vis, "indexed_at": indexed_at}
     try:
-        paths = dict(con.execute("SELECT name, path FROM repos LIMIT 100").fetchall())
+        paths = dict(con.execute("SELECT name, path FROM repos LIMIT 5001").fetchall())
     except sqlite3.Error:
         paths = {}
     for name, p in paths.items():
@@ -213,7 +222,7 @@ def repo_registry(con) -> dict:
             out[name]["path"] = p
     try:
         slugs = dict(con.execute(
-            "SELECT name, slug FROM repos LIMIT 100").fetchall())
+            "SELECT name, slug FROM repos LIMIT 5001").fetchall())
     except sqlite3.Error:
         slugs = {}
     for name, slug in slugs.items():
@@ -894,8 +903,8 @@ def _posted_extract(ex):
     if ex.get("entitled") is True and ex.get("project_slug"):
         private = set(ex.get("visible", ())).intersection(registry) - public - hidden
 
-    # A visible record may itself reference a withheld repo, for instance in
-    # a path, public signature or deploy group. Check structured values only.
+    # A record about the box may itself name a withheld repo, for instance a
+    # deploy group. Check structured values only; rows are judged by their repo.
     pattern = (re.compile(r"(?<![^\W_])(?:" + "|".join(map(re.escape, hidden))
                           + r")(?![^\W_])", re.I) if hidden else None)
 
@@ -934,7 +943,10 @@ def _posted_extract(ex):
                 row = _private_location(row, section == "routes")
             elif repo not in public:
                 continue
-            if row and safe(row):
+            # No look at hidden names here: a row that vanishes only when a
+            # repo of that name exists tells that it exists. A public row is
+            # public; the post list says whose file names may be seen.
+            if row:
                 rows.append(row)
         out[section] = rows
     # Echo the card's own words, found or not: its readers have them already.
@@ -950,9 +962,9 @@ def _posted_extract(ex):
         base = path.replace("\\", "/").rsplit("/", 1)[-1]
         names.update((base, os.path.splitext(base)[0]))
         paths.update((path, f"{path}:{row['start_line']}"))
-    out["tokens"] = [v for v in ex.get("tokens", []) if v in own or (v in names and safe(v))]
-    out["paths"] = [v for v in ex.get("paths", []) if safe(v)
-                    and any(p == v or p.endswith("/" + v) for p in paths)]
+    out["tokens"] = [v for v in ex.get("tokens", []) if v in own or v in names]
+    out["paths"] = [v for v in ex.get("paths", [])
+                    if any(p == v or p.endswith("/" + v) for p in paths)]
     return out
 
 
@@ -1036,8 +1048,13 @@ def build_extract(*, tokens: list, index_path: str | None = None,
         syms, routes = [], []
         withheld_hits: dict = {}
 
+        # On screen the withheld repos are named, so a place inside a copy of
+        # one is left out. In a post the gap itself would name the repo.
+        def _copied(row):
+            return not public_metadata_only and _path_withholds(row.get("file_path"), withheld)
+
         def _add_sym(s: dict):
-            if _path_withholds(s.get("file_path"), withheld):
+            if _copied(s):
                 return
             if s["id"] not in {x["id"] for x in syms}:
                 s["callers"] = caller_count(con, s["id"], visible)
@@ -1050,8 +1067,7 @@ def build_extract(*, tokens: list, index_path: str | None = None,
                 for repo, test_only in withheld_symbol_repos(con, tok, withheld).items():
                     withheld_hits.setdefault(tok, {})[repo] = test_only
             for r in find_routes(con, tok, visible):
-                if (r["name"] in {x["name"] for x in routes}
-                        or _path_withholds(r.get("file_path"), withheld)):
+                if r["name"] in {x["name"] for x in routes} or _copied(r):
                     continue
                 sid = r.pop("id")
                 if registry[r["repo"]]["visibility"] != "public":
