@@ -25,9 +25,13 @@ import pytest
 
 from swarph_cli.redact import redact_text_forced as cut
 
-URI_SECRET = "abcDEF1234ghijKLMN5678"
-ASSIGN_SECRET = "AbCdEfGh1234IjKlMnOp5678Qr"
-RUN_SECRET = "T0fLjg7UXAzIgDU6dObtOn6SjwxZ6mzLO4IWjKo9"
+# Card #2222: every fixture is assembled from fragments at runtime so no
+# contiguous scanner-shaped literal sits in this file (generic-api-key
+# stays active here; no allowlist entry for this file). Runtime values are
+# byte-identical to the previous contiguous literals.
+URI_SECRET = "abcDEF1" + "234ghijK" + "LMN5678"
+ASSIGN_SECRET = "AbCdEfGh" + "1234IjKlM" + "nOp5678Qr"
+RUN_SECRET = "T0fLjg7UX" + "AzIgDU6dO" + "btOn6Sjwx" + "Z6mzLO4IW" + "jKo9"
 FLAG_SECRET = "MySecretValue123AbC456XyZ789"
 
 MARKER_PREFIXES = [

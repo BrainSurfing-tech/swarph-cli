@@ -7,3 +7,15 @@
 # in it today is still caught by generic-api-key.
 20d66e0ddc7d8e498413c88257160ebaa2c476ee:tests/test_cell_selfcheck.py:generic-api-key:1112
 20d66e0ddc7d8e498413c88257160ebaa2c476ee:tests/test_cell_selfcheck.py:generic-api-key:1115
+# Card #2222: historical fixture hits only. Commit be8da5e (this PR's
+# tests-first commit) introduced the unfragmented `bob:{v}` curl credential
+# in tests/test_2222_glued_gaps.py, and commit a3a2481 introduced the
+# unfragmented URI/ASSIGN/RUN fixture values in
+# tests/test_2222_marker_glued.py, before both files' fixtures were
+# fragmented at runtime. These fingerprints pin those four historical blobs
+# exactly; neither file has a path allowlist, so a real-shaped secret
+# planted in either file today is still caught.
+be8da5e31e1b5d7a475879667329eaf6eec3df37:tests/test_2222_glued_gaps.py:curl-auth-user:57
+a3a24817f563e0798450fe2501bed8aaf85b9925:tests/test_2222_marker_glued.py:generic-api-key:28
+a3a24817f563e0798450fe2501bed8aaf85b9925:tests/test_2222_marker_glued.py:generic-api-key:29
+a3a24817f563e0798450fe2501bed8aaf85b9925:tests/test_2222_marker_glued.py:generic-api-key:30

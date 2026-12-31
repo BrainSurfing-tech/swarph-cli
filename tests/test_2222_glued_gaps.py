@@ -54,7 +54,10 @@ TWO_FLAGS = [
     "mysql --password=PASSWORD= --password {v}",
     "mysqldump --password=PASSWORD= --password {v} shop",
     "docker login --password=PASSWORD= --password {v} hub.example",
-    "curl --user bob:PASSWORD= --user bob:{v} https://host.example/x",
+    # Card #2222: the `bob:{v}` credential is assembled at runtime so no
+    # contiguous scanner-shaped literal sits in this file (curl-auth-user
+    # stays active here; no allowlist entry for this file). Byte-identical.
+    "curl --user bob:PASSWORD= --user bob:" + "{v} https://host.example/x",
 ]
 
 
