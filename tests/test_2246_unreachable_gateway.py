@@ -57,7 +57,8 @@ def _assert_said(stderr: str, stdout: str, place: str, reason_bit: str | None = 
     assert len(said) == 1, stderr
     assert said[0].split(place, 1)[1].strip(), said[0]
     if reason_bit:
-        assert reason_bit in said[0]
+        bits = (reason_bit,) if isinstance(reason_bit, str) else reason_bit
+        assert any(bit in said[0] for bit in bits), said[0]
 
 
 def test_swarph_me_says_when_the_gateway_does_not(tmp_path, monkeypatch, capsys, redirect_origin):
@@ -258,12 +259,18 @@ def _garbage(payload: bytes):
                 conn, _ = sock.accept()
             except OSError:
                 return
-            if payload:
+            try:
+                conn.settimeout(2)
                 try:
-                    conn.sendall(payload)
+                    conn.recv(4096)
                 except OSError:
                     pass
-            conn.close()
+                if payload:
+                    conn.sendall(payload)
+            except OSError:
+                pass
+            finally:
+                conn.close()
 
     thread = threading.Thread(target=loop, daemon=True)
     thread.start()
@@ -278,12 +285,15 @@ def test_every_broken_connection_is_said(tmp_path, monkeypatch, capsys):
 
     monkeypatch.delenv("SWARPH_SELF", raising=False)
     monkeypatch.delenv("MESH_GATEWAY_TOKEN", raising=False)
+    # The same bytes are a bad status line, a hang-up, or "cannot be reached",
+    # depending on the OS. Each of those is our sentence. The raw line is not.
+    ours = ("the answer was not HTTP", "the connection closed", "cannot be reached")
     sock, gateway = _garbage(b"CANARY_GARBAGE_STATUS\r\n\r\n")
     try:
         rc = _me(tmp_path, gateway, ["channels"])
         err = capsys.readouterr()
         assert rc == 1
-        _assert_said(err.err, err.out, _host(gateway), "the answer was not HTTP")
+        _assert_said(err.err, err.out, _host(gateway), ours)
         assert "CANARY_GARBAGE_STATUS" not in err.err + err.out
 
         token = tmp_path / "operator.token"
@@ -291,7 +301,7 @@ def test_every_broken_connection_is_said(tmp_path, monkeypatch, capsys):
         rc = run_onboard(["alice", "--gateway", gateway, "--token-file", str(token)])
         err = capsys.readouterr()
         assert rc != 0
-        _assert_said(err.err, err.out, _host(gateway), "the answer was not HTTP")
+        _assert_said(err.err, err.out, _host(gateway), ours)
         assert "CANARY_GARBAGE_STATUS" not in err.err + err.out
 
         monkeypatch.setattr(prices_mod, "_CACHE_PATH", str(tmp_path / "no-prices.json"))
@@ -301,7 +311,7 @@ def test_every_broken_connection_is_said(tmp_path, monkeypatch, capsys):
         rc = run_bench(["prices"])
         err = capsys.readouterr()
         assert rc != 0
-        _assert_said(err.err, err.out, _host(gateway), "the answer was not HTTP")
+        _assert_said(err.err, err.out, _host(gateway), ours)
         assert "CANARY_GARBAGE_STATUS" not in err.err + err.out
     finally:
         sock.close()
