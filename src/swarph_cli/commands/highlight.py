@@ -499,7 +499,8 @@ def run_highlight(argv: list) -> int:
         try:
             pushed = _git(repo, "push", "origin", branch)
         except subprocess.TimeoutExpired:
-            print("swarph highlight: push failed after retries — committed locally, NOT pushed",
+            print("swarph highlight: committed locally; the push did not finish in time, "
+                  "it may or may not have reached the remote",
                   file=sys.stderr)
             raise
         if pushed.returncode == 0:
@@ -509,6 +510,8 @@ def run_highlight(argv: list) -> int:
             pulled = _git(repo, "pull", "--rebase", "origin", branch)
         except subprocess.TimeoutExpired:
             _abort_rebase(repo)
+            print("swarph highlight: rebase failed — committed locally, NOT pushed",
+                  file=sys.stderr)
             raise
         if pulled.returncode != 0:
             _abort_rebase(repo)

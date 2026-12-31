@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import textwrap
@@ -598,7 +599,10 @@ def test_highlight_push_limit_is_not_retried(tmp_path, monkeypatch, capsys):
         highlight.run_highlight(
             ["--local", "--cell", "t", "--timeline-dir", str(repo), "a note"])
     assert [c for c in calls if c and c[0] == "push"] == [("push", "origin", "main")]
-    assert "committed locally, NOT pushed" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "may or may not have reached the remote" in err
+    assert "NOT pushed" not in err
+    assert "after retries" not in err
 
 
 def test_memory_sync_names_unpushed_commits(tmp_path, monkeypatch, capsys):
@@ -678,7 +682,7 @@ def test_systemctl_probe_limit_does_not_crash(monkeypatch):
         raise subprocess.TimeoutExpired(argv, 30)
 
     monkeypatch.setattr(monitor.subprocess, "run", boom)
-    monkeypatch.setattr(monitor, "_partition_units", lambda name: (["u.service"], ["other.service"]))
+    monkeypatch.setattr(monitor, "_partition_units", lambda name: (["u.service"], []))
     cause = monitor._classify_drain_failure("cell", "absent", hb={"pid": 1})
     assert cause == "unknown"
 
@@ -853,6 +857,72 @@ def test_a_hanging_pull_in_the_push_retry_aborts_once(tmp_path, monkeypatch):
     with pytest.raises(subprocess.TimeoutExpired):
         highlight.run_highlight(
             ["--local", "--cell", "t", "--timeline-dir", str(tmp_path / "timeline"), "a note"])
+    assert calls.count(("rebase", "--abort")) == 1
+    assert calls.count(("push", "origin", "main")) == 1
+
+
+def test_a_push_whose_hook_hangs_does_not_say_the_line_is_missing(tmp_path, monkeypatch, capsys):
+    """The remote already has the commit while post-receive has not returned."""
+    import swarph_cli.commands.highlight as highlight
+
+    if shutil.which("git") is None:
+        pytest.skip("git is not on PATH")
+    origin = tmp_path / "origin.git"
+    repo = tmp_path / "timeline"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "config", "commit.gpgsign", "false")
+    (repo / ".gitattributes").write_text("TIMELINE.md merge=union\n", encoding="utf-8")
+    (repo / "TIMELINE.md").write_text("# timeline\n", encoding="utf-8")
+    _git(repo, "add", ".gitattributes", "TIMELINE.md")
+    _git(repo, "commit", "-m", "base")
+    _git(repo, "remote", "add", "origin", str(origin))
+    _git(repo, "push", "origin", "main")
+    hook = origin / "hooks" / "post-receive"
+    hook.write_text("#!/bin/sh\necho $$ > \"$GIT_DIR/hook.pid\"\nexec sleep 60\n", encoding="utf-8")
+    hook.chmod(0o755)
+    empty = tmp_path / "gitconfig"
+    empty.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
+    monkeypatch.setattr(proc_limit, "GIT_NETWORK_S", 5)
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            highlight.run_highlight(
+                ["--local", "--cell", "t", "--timeline-dir", str(repo), "HANGMARKER"])
+        err = capsys.readouterr().err
+        assert "may or may not have reached the remote" in err
+        assert "NOT pushed" not in err
+        assert "after retries" not in err
+    finally:
+        pidfile = origin / "hook.pid"
+        if pidfile.exists():
+            try:
+                os.kill(int(pidfile.read_text(encoding="utf-8").strip()), signal.SIGTERM)
+            except (OSError, ValueError):
+                pass
+    shown = subprocess.run(
+        ["git", "--git-dir", str(origin), "show", "refs/heads/main:TIMELINE.md"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+    )
+    assert shown.returncode == 0, shown.stderr
+    assert "HANGMARKER" in shown.stdout
+
+
+def test_a_hanging_second_pull_says_the_commit_stands(tmp_path, monkeypatch, capsys):
+    import swarph_cli.commands.highlight as highlight
+
+    calls = []
+    monkeypatch.setattr(
+        highlight, "_git", _highlight_git(calls, pull="retry", push="miss", abort="ok"))
+    with pytest.raises(subprocess.TimeoutExpired):
+        highlight.run_highlight(
+            ["--local", "--cell", "t", "--timeline-dir", str(tmp_path / "timeline"), "a note"])
+    err = capsys.readouterr().err
+    assert "rebase failed — committed locally, NOT pushed" in err
     assert calls.count(("rebase", "--abort")) == 1
     assert calls.count(("push", "origin", "main")) == 1
 
@@ -1152,7 +1222,7 @@ def test_install_service_limit_returns_5(tmp_path, monkeypatch, capsys):
     default_dir.mkdir()
     monkeypatch.setattr(watchdog, "_SYSTEMD_UNIT_DIR", unit_dir)
     monkeypatch.setattr(watchdog, "_SYSTEMD_DEFAULT_DIR", default_dir)
-    monkeypatch.setattr(watchdog.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(watchdog.os, "geteuid", lambda: 0, raising=False)
     monkeypatch.delenv("MESH_GATEWAY_TOKEN", raising=False)
 
     def boom(runner, argv, **kwargs):
@@ -1257,6 +1327,8 @@ def test_index_check_runs_by_path_without_the_package(tmp_path):
         "HOME": str(tmp_path),
         "PYTHONDONTWRITEBYTECODE": "1",
     }
+    if sys.platform == "win32":
+        env["USERPROFILE"] = str(tmp_path)
     proc = subprocess.run(
         [sys.executable, "-S", str(script), f"--mem-dir={mem}"],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
