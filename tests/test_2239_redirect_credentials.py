@@ -744,7 +744,8 @@ def test_rework2_proxy_set_after_import_used_and_guard_active():
 
 @pytest.mark.parametrize("beyond", [65536, 2 * 65536])
 @pytest.mark.parametrize("way", ["address", "colon as %3A", "ftp", "proxy", "proxy to https", "address behind a good proxy", "%3A behind a good proxy",
-                                 "ftp behind a good proxy", "https behind a good proxy"])
+                                 "ftp behind a good proxy", "https behind a good proxy",
+                                 "slash in the name", "slash in the name behind a good proxy"])
 def test_a_port_above_65535_never_reaches_another_program(server_pair, monkeypatch, beyond, way):
     """urllib hands the number on as text; 65536 more is the same port to the system."""
     s1, _, _ = server_pair
@@ -754,7 +755,9 @@ def test_a_port_above_65535_never_reaches_another_program(server_pair, monkeypat
            "address behind a good proxy": f"http://gw.invalid:{9 + beyond}",
            "%3A behind a good proxy": f"http://gw.invalid%3A{9 + beyond}",
            "ftp behind a good proxy": f"ftp://gw.invalid%3A{9 + beyond}",
-           "https behind a good proxy": f"https://gw.invalid%3A{9 + beyond}"}[way] + "/x"
+           "https behind a good proxy": f"https://gw.invalid%3A{9 + beyond}",
+           "slash in the name": wrong.replace("http://", "ftp://u%2F@"),
+           "slash in the name behind a good proxy": f"http://u%2F@gw.invalid:{9 + beyond}"}[way] + "/x"
     for name in ("http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ftp_proxy"):
         monkeypatch.delenv(name, raising=False)
     if "proxy" in way:
@@ -777,3 +780,11 @@ def test_a_port_above_65535_never_reaches_another_program(server_pair, monkeypat
             call(req)
         assert "between 0 and 65535" in str(said.value), name
         assert INVENTED_KEY not in str(said.value) and s1.seen == [], name
+
+
+def test_the_port_is_read_as_the_connection_reads_it():
+    good = ("h", "h:", "h:0", "h:80", "h:00080", "h:65535", "[::1]", "[::1]:80", "u:p@h", "u:p@h:80", "a@b@[::1]:80")
+    bad = ("h:65536", "h:99999", "h:-1", "h:+80", "h: 80", "h:8_0", "h:80\t", "h:\u0668\u0660", "h:no", "h:" + "9" * 5000,
+           "[::1]:99999", "u:p@h:99999", "u/@h:99999", "u?@h:99999", "u#@h:99999")
+    assert [p for p in good if not http_redirect._port_is_real(p)] == []
+    assert [p[:20] for p in bad if http_redirect._port_is_real(p)] == []
