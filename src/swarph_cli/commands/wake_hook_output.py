@@ -48,6 +48,7 @@ from swarph_cli.cell import (
     discover_cell_in_cwd,
     load_cell,
 )
+import swarph_cli.proc_limit as proc_limit
 
 _ARM_HARNESSES = ("claude", "codex", "muse", "opencode", "grok")
 _INJECT_HARNESSES = ("antigravity",)
@@ -151,11 +152,11 @@ def _tmux_session_cell() -> Optional[tuple[str, str]]:
     if not os.environ.get("TMUX"):
         return None
     try:
-        proc = subprocess.run(
+        proc = proc_limit.call(subprocess.run, 
             ["tmux", "display-message", "-p", "#S"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=5,
-        )
+         role="loop", site="wake_hook_output.154")
     except Exception:
         return None
     session = proc.stdout.strip()
@@ -381,7 +382,7 @@ def _verify_report(cell_name: Optional[str], source: str = "unresolved") -> str:
         else f" (identity from {source})"
     )
     try:
-        proc = subprocess.run(
+        proc = proc_limit.call(subprocess.run, 
             [
                 sys.executable,
                 "-m",
@@ -397,7 +398,7 @@ def _verify_report(cell_name: Optional[str], source: str = "unresolved") -> str:
             encoding="utf-8",
             errors="replace",
             timeout=15,
-        )
+         role="loop", site="wake_hook_output.384")
     except Exception as exc:
         return (
             f"[swarph silent-wake] CANNOT VERIFY the DM wake for "
@@ -550,14 +551,14 @@ def _wait_process_running(cell: str) -> bool:
         return False
 
     try:
-        proc = subprocess.run(
+        proc = proc_limit.call(subprocess.run, 
             ["ps", "-eo", "pid=,args="],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=5,
-        )
+         role="loop", site="wake_hook_output.553")
     except Exception:
         return False
     if proc.returncode != 0:

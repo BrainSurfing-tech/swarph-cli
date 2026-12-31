@@ -1333,6 +1333,7 @@ def _default_pip_runner(args: list) -> int:
     Uses ``sys.executable`` so the lib lands in the SAME environment swarph-cli
     runs in. Tests inject a fake callable instead of shelling out.
     """
+    # lasting: pip runs until the install finishes; cutting it leaves a half-installed environment
     completed = subprocess.run(
         [sys.executable, "-m", "pip", *args],
         stdout=subprocess.PIPE,

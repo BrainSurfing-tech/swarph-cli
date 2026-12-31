@@ -11,6 +11,7 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
+import swarph_cli.proc_limit as proc_limit
 
 
 def hook_interpreter() -> str:
@@ -19,11 +20,11 @@ def hook_interpreter() -> str:
 
 
 def interpreter_can_import(interpreter: str) -> bool:
-    proc = subprocess.run(
+    proc = proc_limit.call(subprocess.run, 
         [interpreter, "-c", "import swarph_cli"],
         stdin=subprocess.DEVNULL,
         capture_output=True,
-    )
+     timeout=proc_limit.COMMAND_S, role="command", site="hook_interpreter.22")
     return proc.returncode == 0
 
 

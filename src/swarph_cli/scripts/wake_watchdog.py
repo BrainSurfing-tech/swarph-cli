@@ -37,6 +37,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Callable, Iterable
+import swarph_cli.proc_limit as proc_limit
 
 try:
     import fcntl
@@ -903,6 +904,10 @@ class PeersUnreadable(Exception):
     """Card #2050: /peers gave no trustworthy membership; the pass is skipped."""
 
 
+class ListingUnknown(Exception):
+    """A timer or process listing hit its limit. The pass is skipped."""
+
+
 def enabled_peer_names(gateway: str, token: str) -> set[str] | None:
     """Registered, enabled peer names; None only when no gateway is configured.
 
@@ -1034,9 +1039,9 @@ def _row_from_this_outage(row: dict, rec: dict) -> bool:
 
 def _run_board(argv: list[str], label: str, *, log_ok: bool = True) -> subprocess.CompletedProcess:
     try:
-        proc = subprocess.run(
+        proc = proc_limit.call(subprocess.run, 
             argv, capture_output=True, text=True, encoding="utf-8",
-            errors="replace", check=False, timeout=SUBPROCESS_TIMEOUT)
+            errors="replace", check=False, timeout=SUBPROCESS_TIMEOUT, role="loop", site="wake_watchdog.1037")
     except subprocess.TimeoutExpired:
         print(
             f"wake_watchdog: {label} timed out after {SUBPROCESS_TIMEOUT}s",
@@ -1064,9 +1069,9 @@ def _list_open_dead_wake_rows(swarph: str, sender: str, token_file: str) -> list
     if token_file:
         argv.extend(["--token-file", token_file])
     try:
-        listed = subprocess.run(
+        listed = proc_limit.call(subprocess.run, 
             argv, capture_output=True, text=True, encoding="utf-8",
-            errors="replace", check=False, timeout=SUBPROCESS_TIMEOUT)
+            errors="replace", check=False, timeout=SUBPROCESS_TIMEOUT, role="loop", site="wake_watchdog.1067")
     except subprocess.TimeoutExpired:
         print(
             f"wake_watchdog: obligations list timed out after {SUBPROCESS_TIMEOUT}s",
@@ -1437,11 +1442,13 @@ def save_state(path: Path, state: dict) -> None:
 def _listing(argv: list[str]) -> str:
     """A missing binary is an empty listing, which is also a host with no timers."""
     try:
-        listed = subprocess.run(
+        listed = proc_limit.call(subprocess.run, 
             argv, capture_output=True, text=True,
             encoding="utf-8", errors="replace", check=False,
-            timeout=SUBPROCESS_TIMEOUT)
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            timeout=SUBPROCESS_TIMEOUT, role="loop", site="wake_watchdog.1440")
+    except subprocess.TimeoutExpired as exc:
+        raise ListingUnknown(argv[0] if argv else "listing") from exc
+    except (FileNotFoundError, OSError):
         return ""
     return listed.stdout or ""
 
@@ -1502,7 +1509,7 @@ def mesh_send(swarph: str, to: str, sender: str, content: str,
     if token_file:
         argv.extend(["--token-file", token_file])
     try:
-        proc = subprocess.run(argv, check=False, timeout=SUBPROCESS_TIMEOUT)
+        proc = proc_limit.call(subprocess.run, argv, check=False, timeout=SUBPROCESS_TIMEOUT, role="loop", site="wake_watchdog.1505")
     except subprocess.TimeoutExpired:
         print(
             f"wake_watchdog: mesh send to {to} timed out after {SUBPROCESS_TIMEOUT}s",
@@ -1747,9 +1754,9 @@ def _names_cell(unit: str, cell: str) -> bool:
 def _systemctl_user_restart(unit: str) -> bool:
     """The ONLY process this leg starts: systemctl --user restart <unit>."""
     try:
-        proc = subprocess.run(["systemctl", "--user", "restart", unit],
+        proc = proc_limit.call(subprocess.run, ["systemctl", "--user", "restart", unit],
                               capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", check=False, timeout=SUBPROCESS_TIMEOUT)
+                              errors="replace", check=False, timeout=SUBPROCESS_TIMEOUT, role="loop", site="wake_watchdog.1750")
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"wake_watchdog: restart {unit} failed: {exc}", file=sys.stderr, flush=True)
         return False
@@ -1901,9 +1908,15 @@ def main(argv: list[str] | None = None) -> int:
         os.path.expanduser("~/.local/state/wake-watchdog.json")))
     import time
     proc_root = _resolve_proc_root(None)
-    snapshot = _snapshot_cmdlines(_process_cmdlines(proc_root))
-    timers = _timer_lines()
-    crontab = _crontab()
+    try:
+        snapshot = _snapshot_cmdlines(_process_cmdlines(proc_root))
+        timers = _timer_lines()
+        crontab = _crontab()
+    except ListingUnknown:
+        # Same shape as peers unreadable: no scan and no state write. A missing
+        # binary stays an empty listing; only a limit skips the pass.
+        print("wake_watchdog: listing unreadable; pass skipped", flush=True)
+        return 0
     cells = cells_under(root)
     state = load_state(state_path)
     now = _clock()
@@ -1935,10 +1948,10 @@ def main(argv: list[str] | None = None) -> int:
 
     def _status(name: str, _sw: str = swarph) -> int:
         try:
-            proc = subprocess.run(
+            proc = proc_limit.call(subprocess.run, 
                 [_sw, "monitor", "status", "--as", name],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
-                check=False, timeout=SUBPROCESS_TIMEOUT)
+                check=False, timeout=SUBPROCESS_TIMEOUT, role="loop", site="wake_watchdog.1938")
         except (subprocess.TimeoutExpired, OSError):
             return 1
         return proc.returncode

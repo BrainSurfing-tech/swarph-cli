@@ -40,6 +40,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from typing import Optional
+import swarph_cli.proc_limit as proc_limit
 
 # >>> READINESS IS THE `move_ready` FLAG AND A REAL STAGE — NOT AN INVENTED ONE. <<<
 # The first version gated on stage == "peer-green". MEASURED AFTER WRITING IT:
@@ -249,7 +250,7 @@ def fetch_pr_state(repo: str, number: str) -> dict:
     """
     def gh(*args):
         try:
-            p = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+            p = proc_limit.call(subprocess.run, ["gh", *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, role="command", site="board_merge_check.252")
             return p.stdout if p.returncode == 0 else None
         except (OSError, subprocess.SubprocessError):
             return None

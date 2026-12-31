@@ -1,6 +1,6 @@
 ﻿"""Entry point. Emits a diff and a report; applies NOTHING (GC1)."""
 from __future__ import annotations
-import argparse, json, sys
+import argparse, json, subprocess, sys
 from pathlib import Path
 from swarph_cli.dreaming.clone import clone_corpus
 from swarph_cli.dreaming.verify import verify
@@ -40,7 +40,14 @@ def main(argv=None) -> int:
     proposals = []
     enrich_note = None
     if not a.verify_only:
-        organized = organize(out)
+        try:
+            organized = organize(out)
+        except subprocess.TimeoutExpired:
+            # Exit 1 means findings. A limit is an instrument failure, the same
+            # class as a notify that did not send, so it is 4 and not 124.
+            print("dreaming: instrument failure — the index check did not finish",
+                  file=sys.stderr)
+            return 4
         from swarph_cli.dreaming.enrich import (
             ENRICH_SKIPPED_NO_SLM, enrich, slm_client_available,
         )

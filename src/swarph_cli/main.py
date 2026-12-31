@@ -25,13 +25,15 @@ import asyncio
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Optional
 
 from swarph_cli import __version__
 from swarph_cli.caller import default_caller
-from swarph_cli.console_safe import configure_stdio
+from swarph_cli.console_safe import configure_stdio, print_safe
+import swarph_cli.proc_limit as proc_limit
 
 
 _BANNER = """\
@@ -397,9 +399,27 @@ def _reject_unknown_verb(token: str) -> int:
     return 2
 
 
+def _limit_status(exc: subprocess.TimeoutExpired) -> int:
+    """One sentence, then 124. No traceback. Dreaming does not use this code."""
+    sentence = proc_limit.command_sentence(exc.cmd, exc.timeout)
+    if sys.platform == "win32" and proc_limit.command_is_git(exc.cmd):
+        sentence += (
+            " On Windows the end is a hard kill, so index.lock may still be there."
+        )
+    print_safe(sentence, file=sys.stderr, flush=True)
+    return proc_limit.LIMIT_RC
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     # Windows cp1252/IBM437 consoles raise on non-ASCII print otherwise (#125/#725).
     configure_stdio()
+    try:
+        return _main_dispatch(argv)
+    except subprocess.TimeoutExpired as exc:
+        return _limit_status(exc)
+
+
+def _main_dispatch(argv: Optional[list[str]] = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
 
