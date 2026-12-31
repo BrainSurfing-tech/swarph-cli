@@ -16,6 +16,10 @@ The architecture splits CLI from substrate so:
 
 from __future__ import annotations
 
+from swarph_cli.http_redirect import install_redirect_handler
+
+install_redirect_handler()
+
 __version__ = "0.89.26"
 
 __all__ = ["__version__"]
