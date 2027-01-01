@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import importlib
 import json
+import re
 import sys
 import unicodedata
 import urllib.error
@@ -51,32 +52,62 @@ _BROKEN = _Broken()
 _NO_BODY = _NoBody()
 
 
-def asked_place(url: str) -> str:
-    """``scheme://host:port`` with an IPv6 host in brackets.
+# A host is kept only when every character is a letter, a digit, or one of
+# these. ``\w`` is the letters (an umlaut included) and the underscore.
+_HOST_OK = re.compile(r"[\w.:%-]+\Z")
 
-    No user, path, or query. A port outside 0-65535 is still named, and
-    this function does not raise for it.
+
+def _ascii_port(parts: urllib.parse.SplitResult) -> str | None:
+    """The port when it is ASCII digits, including one outside 0-65535.
+
+    A token that is not digits is left out. It is not printed and it is
+    not cleaned afterwards.
+    """
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    else:
+        return None if port is None else str(port)
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[1]
+    if netloc.startswith("["):
+        end = netloc.find("]")
+        rest = netloc[end + 1:] if end >= 0 else ""
+        token = rest[1:] if rest.startswith(":") else ""
+    elif ":" in netloc:
+        token = netloc.rsplit(":", 1)[1]
+    else:
+        token = ""
+    if token.isascii() and token.isdigit():
+        return token
+    return None
+
+
+def asked_place(url: str, *, fallback: str = "the gateway") -> str:
+    """``scheme://host:port`` built from clean parts.
+
+    The host is the hostname, and only when it matches ``_HOST_OK``. The
+    port is kept only when it is ASCII digits. The scheme is kept only for
+    http and https. Anything else is ``fallback``. A price address passes
+    ``the price source``. Nothing is taken out afterwards.
     """
     try:
         parts = urllib.parse.urlsplit(url or "")
     except ValueError:
-        return "the gateway"
-    if parts.scheme == "file":
-        return "file"
-    netloc = parts.netloc
-    if "@" in netloc:
-        netloc = netloc.rsplit("@", 1)[1]
-    if not (parts.scheme and netloc):
-        return "the gateway"
+        return fallback
+    if parts.scheme not in ("http", "https"):
+        return fallback
     try:
         host = parts.hostname
-        port = parts.port
     except ValueError:
-        return f"{parts.scheme}://{netloc}"
-    if not host:
-        return f"{parts.scheme}://{netloc}"
+        host = None
+    if not host or _HOST_OK.fullmatch(host) is None:
+        return fallback
     if ":" in host:
         host = f"[{host}]"
+    port = _ascii_port(parts)
     if port is not None:
         return f"{parts.scheme}://{host}:{port}"
     return f"{parts.scheme}://{host}"
@@ -156,7 +187,7 @@ def _stderr_line(line: str) -> str:
     return " ".join(line.split())
 
 
-def asked_clause(url: str, detail: str, *secrets: str) -> str:
+def asked_clause(url: str, detail: str, *secrets: str, fallback: str = "the gateway") -> str:
     """The place we asked, and why that was not an answer.
 
     Origin only: no user, path, or query, so a key sitting in any of those
@@ -166,7 +197,7 @@ def asked_clause(url: str, detail: str, *secrets: str) -> str:
     applied: this line is ours.
     """
     del secrets
-    place = asked_place(url)
+    place = asked_place(url, fallback=fallback)
     text = " ".join((detail or "").split())
     if "redirect to another origin refused" in text:
         reason = text
@@ -285,7 +316,9 @@ def _read_parsed(fp: Any) -> Any:
         return _BROKEN
 
 
-def present(result: Any, place: str, *secrets: str) -> list[tuple[str, str]]:
+def present(
+    result: Any, place: str, *secrets: str, fallback: str = "the gateway",
+) -> list[tuple[str, str]]:
     """Lines for a refusal or no connection. Empty when ``result`` is an answer.
 
     Stderr is always our own line: the origin and our sentence, with nothing
@@ -294,9 +327,13 @@ def present(result: Any, place: str, *secrets: str) -> list[tuple[str, str]]:
     """
     if isinstance(result, _Unreachable):
         detail = result.get("detail")
-        return [("stderr", asked_clause(place, detail if isinstance(detail, str) else ""))]
+        return [("stderr", asked_clause(
+            place, detail if isinstance(detail, str) else "", fallback=fallback,
+        ))]
     if isinstance(result, _Refusal):
-        lines = [("stderr", _stderr_line(f"{asked_place(place)} {result.sentence}"))]
+        lines = [("stderr", _stderr_line(
+            f"{asked_place(place, fallback=fallback)} {result.sentence}"
+        ))]
         if result.words:
             held = tuple(secrets) + _secrets_of(place, "")
             lines.append(("stdout", _scrub(result.words, held)))

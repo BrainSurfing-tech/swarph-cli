@@ -256,6 +256,38 @@ def test_unreachable_is_our_mark_not_a_server_field(tmp_path, monkeypatch, capsy
         server.server_close()
 
 
+def _take_request(conn) -> None:
+    """Headers through the blank line, then Content-Length bytes, then return.
+
+    One ``recv`` answers before a POST body that arrives in a later packet,
+    and the client then sees a closed connection instead of the bytes we send.
+    """
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return
+        buf += chunk
+        if len(buf) > 65536:
+            return
+    head, rest = buf.split(b"\r\n\r\n", 1)
+    need = 0
+    for line in head.split(b"\r\n")[1:]:
+        name, _, value = line.partition(b":")
+        if name.lower() == b"content-length":
+            token = value.strip()
+            if token.isascii() and token.isdigit():
+                need = int(token)
+            break
+    if need > 1_000_000:
+        need = 1_000_000
+    while len(rest) < need:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return
+        rest += chunk
+
+
 def _garbage(payload: bytes):
     import socket
     sock = socket.socket()
@@ -272,7 +304,7 @@ def _garbage(payload: bytes):
             try:
                 conn.settimeout(2)
                 try:
-                    conn.recv(4096)
+                    _take_request(conn)
                 except OSError:
                     pass
                 if payload:
@@ -1480,3 +1512,108 @@ def test_the_port_sentence_is_taken_by_name(tmp_path, monkeypatch, capsys):
     _assert_said(err.err, err.out, "http://127.0.0.1:99999", sentence)
     assert "the connection failed" not in err.err
     assert sentence not in Path(api.__file__).read_text(encoding="utf-8")
+
+
+_GLUED = "Qk7glued"
+
+
+def test_a_glued_key_is_not_part_of_the_place(tmp_path, monkeypatch, capsys):
+    """A key glued with &, :, ; or onto the host is not a part of the place.
+
+    The place is built from clean parts. It is not cleaned afterwards.
+    99999, an IPv6 host and a name with an umlaut stay whole.
+    """
+    from swarph_cli.bench import prices as prices_mod
+    from swarph_cli.commands.bench import run_bench
+    from swarph_cli.commands.onboard import run_onboard
+    from swarph_cli.operator import api
+
+    monkeypatch.delenv("SWARPH_SELF", raising=False)
+    monkeypatch.delenv("MESH_GATEWAY_TOKEN", raising=False)
+    spellings = (
+        f"http://127.0.0.1:1&k={_GLUED}",
+        f"http://127.0.0.1:{_GLUED}",
+        f"http://127.0.0.1;{_GLUED}",
+        f"http://host&k={_GLUED}",
+    )
+    for url in spellings:
+        assert _GLUED not in api.asked_place(url)
+        assert _GLUED not in api.asked_place(url, fallback="the price source")
+    assert api.asked_place(f"http://host&k={_GLUED}") == "the gateway"
+    assert api.asked_place(
+        f"http://127.0.0.1;{_GLUED}", fallback="the price source",
+    ) == "the price source"
+    assert api.asked_place("http://127.0.0.1:99999") == "http://127.0.0.1:99999"
+    assert api.asked_place("http://[::1]:9") == "http://[::1]:9"
+    assert api.asked_place("http://bücher.example") == "http://bücher.example"
+    assert api.asked_place("ftp://127.0.0.1/x") == "the gateway"
+    assert api.asked_place(
+        "ftp://127.0.0.1/x", fallback="the price source",
+    ) == "the price source"
+
+    token = tmp_path / "operator.token"
+    token.write_text(KEY + "\n", encoding="utf-8")
+    for url in spellings:
+        rc = _me(tmp_path, url, ["channels"])
+        err = capsys.readouterr()
+        assert rc != 0
+        assert _GLUED not in err.err + err.out
+        assert "Traceback" not in err.err
+
+        state = tmp_path / "glued-state"
+        rc = run_onboard([
+            "alice", "--gateway", url, "--token-file", str(token),
+            "--state-dir", str(state),
+        ])
+        err = capsys.readouterr()
+        assert rc != 0
+        # The step line on stdout still prints the gateway as given (#2254).
+        assert _GLUED not in err.err
+        assert "registered" not in err.out
+
+        monkeypatch.setattr(prices_mod, "_CACHE_PATH", str(tmp_path / "no-glued.json"))
+        monkeypatch.setattr(prices_mod, "_MAP", None)
+        monkeypatch.setenv("SWARPH_BENCH_PRICE_URL", url)
+        prices_mod._reach_problem = None
+        rc = run_bench(["prices"])
+        err = capsys.readouterr()
+        assert rc != 0
+        assert _GLUED not in err.err + err.out
+        assert "Traceback" not in err.err
+
+
+def test_garbage_reads_the_post_body_before_it_answers():
+    """The raw stand-in reads Content-Length before it writes."""
+    import socket
+
+    payload = b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n"
+    sock, url = _garbage(payload)
+    port = int(url.rsplit(":", 1)[1])
+    try:
+        client = socket.create_connection(("127.0.0.1", port), timeout=2)
+        try:
+            client.sendall(
+                b"POST /peers/register HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 4\r\n"
+                b"\r\n"
+            )
+            client.settimeout(0.4)
+            try:
+                early = client.recv(32)
+            except (TimeoutError, socket.timeout):
+                early = b""
+            assert early == b""
+            client.sendall(b"body")
+            client.settimeout(2)
+            late = b""
+            while len(late) < 4:
+                chunk = client.recv(64)
+                if not chunk:
+                    break
+                late += chunk
+            assert late.startswith(b"HTTP/")
+        finally:
+            client.close()
+    finally:
+        sock.close()
