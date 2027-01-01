@@ -956,17 +956,17 @@ def run_onboard(argv: list[str]) -> int:
         )
     except _ShownRefusal as exc:
         shown = operator_api.present(exc.refusal, args.gateway, token)
-        if shown is None:
+        if not shown:
             print_safe(
                 "swarph onboard: " + operator_api.asked_place(args.gateway),
                 file=sys.stderr,
             )
             return 2
-        stream, line = shown
-        if stream == "stderr":
-            print_safe("swarph onboard: " + line, file=sys.stderr)
-        else:
-            print_safe(line)
+        for stream, line in shown:
+            if stream == "stderr":
+                print_safe("swarph onboard: " + line, file=sys.stderr)
+            else:
+                print_safe(line)
         return 2
     except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
         print_safe(

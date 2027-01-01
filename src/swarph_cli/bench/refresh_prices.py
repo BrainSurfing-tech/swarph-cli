@@ -143,17 +143,17 @@ def _say_price(url: str, problem: object) -> None:
 
     if isinstance(problem, operator_api._Refusal):
         shown = operator_api.present(problem, url)
-        if shown is None:
+        if not shown:
             print(
                 "swarph bench prices: the price source did not answer",
                 file=sys.stderr,
             )
             return
-        stream, line = shown
-        if stream == "stdout":
-            operator_api.write_line(line)
-        else:
-            print("swarph bench prices: " + line, file=sys.stderr)
+        for stream, line in shown:
+            if stream == "stdout":
+                operator_api.write_line(line)
+            else:
+                print("swarph bench prices: " + line, file=sys.stderr)
         return
     if isinstance(problem, urllib.error.URLError):
         from swarph_cli.operator.api import asked_clause, client_reason

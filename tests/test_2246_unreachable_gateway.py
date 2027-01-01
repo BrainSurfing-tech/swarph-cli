@@ -15,8 +15,16 @@ KEY = "invented-key-2246"
 OTHER = "http://192.0.2.1/not-opened"
 
 
+def _read_posted(handler: BaseHTTPRequestHandler) -> None:
+    """The body of a POST is read before the stand-in writes an answer."""
+    length = int(handler.headers.get("Content-Length") or 0)
+    if length > 0:
+        handler.rfile.read(length)
+
+
 class _Redirect(BaseHTTPRequestHandler):
     def _send(self) -> None:
+        _read_posted(self)
         self.send_response(302)
         self.send_header("Location", OTHER)
         self.end_headers()
@@ -144,6 +152,7 @@ def test_swarph_me_answer_stays_zero(tmp_path, monkeypatch, capsys):
 
     class _Ok(BaseHTTPRequestHandler):
         def do_GET(self):
+            _read_posted(self)
             body = json.dumps({"channels": []}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -197,6 +206,7 @@ class _JsonStatus(BaseHTTPRequestHandler):
     body = {}
 
     def _send(self):
+        _read_posted(self)
         raw = json.dumps(type(self).body).encode()
         self.send_response(type(self).code)
         self.send_header("Content-Type", "application/json")
@@ -324,6 +334,7 @@ def test_every_broken_connection_is_said(tmp_path, monkeypatch, capsys):
 
 class _CardThenRefuse(BaseHTTPRequestHandler):
     def do_GET(self):
+        _read_posted(self)
         if self.path.startswith("/board/cards/"):
             raw = json.dumps(
                 {"id": 1, "thread_uuid": "abc", "assignee": "bob"}
@@ -338,6 +349,7 @@ class _CardThenRefuse(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_POST(self):
+        _read_posted(self)
         raw = json.dumps({"detail": "CANARY_SERVER_ANSWER_WORD"}).encode()
         self.send_response(401)
         self.send_header("Content-Type", "application/json")
@@ -454,6 +466,7 @@ class _Table(BaseHTTPRequestHandler):
     mode = "full"  # full | short | drop
 
     def _send(self):
+        _read_posted(self)
         if type(self).mode == "drop":
             return
         reason = type(self).reason
@@ -1070,3 +1083,400 @@ def test_register_needs_the_promise_and_a_real_object_still_registers(
     finally:
         server.shutdown()
         server.server_close()
+
+
+_SHORT = ("0", "5", "t", "http", "the")
+
+
+def _whole(err: str, origin: str, sentence: str) -> None:
+    """The origin and our sentence stand whole on stderr."""
+    assert f"{origin} {sentence}" in err, err
+    assert "Traceback" not in err
+
+
+def test_our_stderr_keeps_sentences_and_numbers(tmp_path, monkeypatch, capsys):
+    """Nothing of ours on stderr is cleaned. Server words on stdout still are."""
+    from swarph_cli.bench import prices as prices_mod
+    from swarph_cli.commands.bench import run_bench
+    from swarph_cli.http_redirect import PORT_SENTENCE
+    from swarph_cli.operator.api import _Refusal, asked_clause, present
+
+    sentences = (
+        "the connection failed",
+        "500",
+        "404",
+        "401 check the token and what this name may read",
+        PORT_SENTENCE,
+        "redirect to another origin refused, the request carries something of ours",
+    )
+    dirty_url = "http://127.0.0.1:9?v=0&a=5&b=t&c=http&d=the"
+    for sentence in sentences:
+        plain = asked_clause("http://127.0.0.1:9", sentence)
+        dirty = asked_clause(dirty_url, sentence, *_SHORT)
+        assert plain == dirty == f"http://127.0.0.1:9 {sentence}"
+        refused = _Refusal(500, "", sentence)
+        assert present(refused, "http://127.0.0.1:9") == present(
+            refused, dirty_url, *_SHORT,
+        ) == [("stderr", f"http://127.0.0.1:9 {sentence}")]
+
+    wordy = _Refusal(404, "keep 0 5 t http the end", "404")
+    shown = present(wordy, dirty_url, *_SHORT)
+    assert ("stderr", "http://127.0.0.1:9 404") in shown
+    stdout = [line for stream, line in shown if stream == "stdout"]
+    assert stdout and "keep" in stdout[0] and "end" in stdout[0]
+    assert "0" not in stdout[0] and "http" not in stdout[0]
+
+    monkeypatch.delenv("SWARPH_SELF", raising=False)
+    queries = (
+        "v=0", "v=4", "v=5", "raw=1", "x=:", "x=/", "x=127.0.0.1", "v=404",
+    )
+    _Table.mode = "full"
+    _Table.location = None
+    _Table.reason = "nope"
+    _Table.raw = b"{}"
+    server = _serve(_Table)
+    cache = tmp_path / "prices.json"
+    monkeypatch.setattr(prices_mod, "_CACHE_PATH", str(cache))
+    try:
+        port = server.server_address[1]
+        origin = f"http://127.0.0.1:{port}"
+        for status, sentence in (
+            (404, "404"),
+            (500, "500"),
+            (401, "401 check the token and what this name may read"),
+        ):
+            _Table.status = status
+            for query in queries:
+                prices_mod._MAP = None
+                prices_mod._reach_problem = None
+                if cache.exists():
+                    cache.unlink()
+                monkeypatch.setenv(
+                    "SWARPH_BENCH_PRICE_URL", f"{origin}/p.json?{query}",
+                )
+                rc = run_bench(["prices"])
+                err = capsys.readouterr()
+                assert rc != 0, (status, query, err.err)
+                _whole(err.err, origin, sentence)
+                assert "not a usable address" not in err.err
+        # A user and a one-letter password never reach the server on this
+        # interpreter: the host handed to the dialer still contains them.
+        # The origin on stderr is still the host and the port, whole.
+        for user_url, secret in (
+            (f"http://u:1@{origin.split('://', 1)[1]}/p.json", "u:1@"),
+            (f"http://u:t@{origin.split('://', 1)[1]}/p.json?v=0", "u:t@"),
+        ):
+            prices_mod._MAP = None
+            prices_mod._reach_problem = None
+            if cache.exists():
+                cache.unlink()
+            monkeypatch.setenv("SWARPH_BENCH_PRICE_URL", user_url)
+            rc = run_bench(["prices"])
+            err = capsys.readouterr()
+            assert rc != 0, err.err
+            _whole(err.err, origin, "the connection failed")
+            assert secret not in err.err and secret not in err.out
+        _Table.status = 404
+        _Table.raw = json.dumps({"detail": "keep 0 5 t http the end"}).encode()
+        prices_mod._MAP = None
+        prices_mod._reach_problem = None
+        if cache.exists():
+            cache.unlink()
+        monkeypatch.setenv(
+            "SWARPH_BENCH_PRICE_URL", f"{origin}/p.json?v=0&a=5&b=t&c=http&d=the",
+        )
+        rc = run_bench(["prices"])
+        err = capsys.readouterr()
+        assert rc != 0
+        _whole(err.err, origin, "404")
+        assert "keep" in err.out and "end" in err.out
+        assert "0" not in err.out and "http" not in err.out
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    closed = _closed_port()
+    origin = closed
+    for query in queries:
+        prices_mod._MAP = None
+        prices_mod._reach_problem = None
+        if cache.exists():
+            cache.unlink()
+        monkeypatch.setenv("SWARPH_BENCH_PRICE_URL", f"{closed}/p.json?{query}")
+        rc = run_bench(["prices"])
+        err = capsys.readouterr()
+        assert rc != 0, (query, err.err)
+        _whole(err.err, origin, "the connection failed")
+
+
+class _Invented(Exception):
+    pass
+
+
+class _Step:
+    """A response whose enter, read, or exit raises one invented exception."""
+
+    def __init__(self, status: int, body: bytes, fail: str | None):
+        self.status = status
+        self.code = status
+        self._body = body
+        self._fail = fail
+
+    def __enter__(self):
+        if self._fail == "enter":
+            raise _Invented(WORD)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._fail == "exit":
+            raise _Invented(WORD)
+        return False
+
+    def read(self):
+        if self._fail == "read":
+            raise _Invented(WORD)
+        return self._body
+
+    def close(self):
+        return None
+
+
+def test_a_deep_refusal_and_a_cleaner_exception_are_the_number(
+    tmp_path, monkeypatch, capsys,
+):
+    """A refusal whose body or cleaner raises is the number. Ctrl-C still passes."""
+    import urllib.request
+
+    import swarph_cli.operator.api as api
+
+    real_open = urllib.request.urlopen
+    monkeypatch.delenv("SWARPH_SELF", raising=False)
+    monkeypatch.delenv("MESH_GATEWAY_TOKEN", raising=False)
+    calls = _count_calls(monkeypatch)
+    _Table.mode = "full"
+    _Table.location = None
+    _Table.reason = "missing"
+    _Table.status = 404
+    _Table.raw = (b"[" * 900) + b"0" + (b"]" * 900)
+    server = _serve(_Table)
+    try:
+        gateway = f"http://127.0.0.1:{server.server_address[1]}"
+        _run_surface(
+            tmp_path, monkeypatch, capsys, gateway, "deep-list", calls,
+            sentence="404", state=tmp_path / "deep-list",
+        )
+        from swarph_cli.bench import prices as prices_mod
+        from swarph_cli.commands.bench import run_bench
+        from swarph_cli.commands.onboard import run_onboard
+
+        token = tmp_path / "operator.token"
+        token.write_text(KEY + "\n", encoding="utf-8")
+        cache = tmp_path / "deep-prices.json"
+        monkeypatch.setattr(prices_mod, "_CACHE_PATH", str(cache))
+        for status in (401, 404, 409, 500):
+            for kind, depth in (("list", 50), ("list", 900), ("object", 50), ("object", 900)):
+                raw = (
+                    (b"[" * depth) + b"0" + (b"]" * depth)
+                    if kind == "list"
+                    else (b'{"a":' * depth) + b"0" + (b"}" * depth)
+                )
+                _Table.status = status
+                _Table.raw = raw
+                label = f"{status}-{kind}-{depth}"
+                calls["n"] = 0
+                rc = _me(tmp_path, gateway, ["channels"])
+                err = capsys.readouterr()
+                _quiet(rc, err, WORD, label, calls)
+                assert str(status) in err.err, (label, err.err, err.out)
+                assert "Traceback" not in err.err + err.out
+                state = tmp_path / label
+                calls["n"] = 0
+                rc = run_onboard([
+                    "alice", "--gateway", gateway, "--token-file", str(token),
+                    "--state-dir", str(state),
+                ])
+                err = capsys.readouterr()
+                _quiet(rc, err, WORD, "onboard " + label, calls)
+                assert str(status) in err.err, (label, err.err)
+                assert "registered_unratified=true" not in err.out
+                monkeypatch.setenv("SWARPH_BENCH_PRICE_URL", gateway + "/p.json")
+                for extra in ([], ["--refresh"]):
+                    calls["n"] = 0
+                    prices_mod._MAP = None
+                    prices_mod._reach_problem = None
+                    if cache.exists():
+                        cache.unlink()
+                    rc = run_bench(["prices", *extra])
+                    err = capsys.readouterr()
+                    _quiet(rc, err, WORD, "prices " + label, calls)
+                    assert str(status) in err.err, (label, extra, err.err, err.out)
+                    assert "not a usable address" not in err.err
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    _Table.status = 404
+    _Table.raw = b'{"detail":"hi"}'
+    server = _serve(_Table)
+
+    def _boom(*args, **kwargs):
+        raise _Invented(WORD)
+
+    monkeypatch.setattr(api, "_one_line", _boom)
+    try:
+        gateway = f"http://127.0.0.1:{server.server_address[1]}"
+        _run_surface(
+            tmp_path, monkeypatch, capsys, gateway, "cleaner", calls,
+            sentence="404", state=tmp_path / "cleaner",
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    def _install(fail, status, body):
+        def _open(req, timeout=None):
+            if fail == "open":
+                raise _Invented(WORD)
+            return _Step(status, body, fail)
+        monkeypatch.setattr(api.urllib.request, "urlopen", _open)
+
+    for fail in ("open", "enter", "read", "exit"):
+        _install(fail, 200, b'{"channels": []}')
+        rc = _me(tmp_path, "http://127.0.0.1:9", ["channels"])
+        err = capsys.readouterr()
+        assert rc != 0, fail
+        assert WORD not in err.err + err.out
+        assert "_Invented" not in err.err and "Traceback" not in err.err
+        if fail == "open":
+            assert "the connection failed" in err.err
+        else:
+            assert _UNUSABLE in err.err
+        _install(fail, 404, b'{"detail":"hi"}')
+        rc = _me(tmp_path, "http://127.0.0.1:9", ["channels"])
+        err = capsys.readouterr()
+        assert rc != 0, fail
+        assert WORD not in err.err + err.out
+        assert "Traceback" not in err.err
+        if fail == "open":
+            assert "the connection failed" in err.err
+        else:
+            assert "404" in err.err
+            assert _UNUSABLE not in err.err
+
+    _Table.mode = "short"
+    _Table.status = 404
+    _Table.raw = b'{"detail":"hi"}'
+    server = _serve(_Table)
+    try:
+        gateway = f"http://127.0.0.1:{server.server_address[1]}"
+        monkeypatch.setattr(api.urllib.request, "urlopen", real_open)
+        rc = _me(tmp_path, gateway, ["channels"])
+        err = capsys.readouterr()
+        assert rc != 0
+        assert "404" in err.err and "Traceback" not in err.err
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    def _empty(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 404, "missing", None, None)
+
+    monkeypatch.setattr(api.urllib.request, "urlopen", _empty)
+    rc = _me(tmp_path, "http://127.0.0.1:9", ["show", "1"])
+    err = capsys.readouterr()
+    assert rc != 0
+    assert "404" in err.err and _UNUSABLE not in err.err
+    assert "Traceback" not in err.err
+
+    def _cut(req, timeout=None):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(api.urllib.request, "urlopen", _cut)
+    with pytest.raises(KeyboardInterrupt):
+        api.request_json("GET", "http://127.0.0.1:9/x", "")
+
+    def _leave(req, timeout=None):
+        raise SystemExit(3)
+
+    monkeypatch.setattr(api.urllib.request, "urlopen", _leave)
+    with pytest.raises(SystemExit):
+        api.request_json("GET", "http://127.0.0.1:9/x", "")
+
+    def _open_ok(req, timeout=None):
+        return _Step(404, b'{"detail":"hi"}', None)
+
+    monkeypatch.setattr(api.urllib.request, "urlopen", _open_ok)
+    monkeypatch.setattr(api, "_one_line", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        api.request_json("GET", "http://127.0.0.1:9/x", "")
+    monkeypatch.setattr(api, "_one_line", lambda *a, **k: (_ for _ in ()).throw(SystemExit(3)))
+    with pytest.raises(SystemExit):
+        api.request_json("GET", "http://127.0.0.1:9/x", "")
+
+
+def test_standins_read_the_post_body_before_they_answer():
+    """The first byte of an answer is written only after the POST body is read."""
+    import io
+
+    payload = b'{"content":"hello-2246"}'
+
+    class _Headers:
+        def get(self, key, default=None):
+            if key == "Content-Length":
+                return str(len(payload))
+            return default
+
+    def drive(cls, method):
+        body = io.BytesIO(payload)
+        seen = {}
+
+        class _Out(io.BytesIO):
+            def write(self, data):
+                if "at" not in seen:
+                    seen["at"] = body.tell()
+                return super().write(data)
+
+        handler = cls.__new__(cls)
+        handler.headers = _Headers()
+        handler.rfile = body
+        handler.wfile = _Out()
+        handler.request_version = "HTTP/1.1"
+        handler.requestline = f"{method} /x HTTP/1.1"
+        handler.command = method
+        handler.path = "/x"
+        handler.close_connection = True
+        getattr(handler, "do_" + method)()
+        assert seen.get("at") == len(payload), (cls.__name__, method, seen.get("at"))
+
+    _Table.mode = "full"
+    _Table.location = None
+    _Table.reason = "OK"
+    _Table.status = 200
+    _Table.raw = b"{}"
+    _JsonStatus.code = 200
+    _JsonStatus.body = {"channels": []}
+    for cls, method in (
+        (_Redirect, "POST"),
+        (_JsonStatus, "POST"),
+        (_CardThenRefuse, "POST"),
+        (_CardThenRefuse, "GET"),
+        (_Table, "POST"),
+    ):
+        drive(cls, method)
+
+
+def test_the_port_sentence_is_taken_by_name(tmp_path, monkeypatch, capsys):
+    """The port sentence is the name from card #2256, not a second copy."""
+    from pathlib import Path
+
+    import swarph_cli.http_redirect as redirect
+    import swarph_cli.operator.api as api
+
+    monkeypatch.delenv("SWARPH_SELF", raising=False)
+    sentence = redirect.PORT_SENTENCE
+    rc = _me(tmp_path, "http://127.0.0.1:99999", ["channels"])
+    err = capsys.readouterr()
+    assert rc != 0
+    _assert_said(err.err, err.out, "http://127.0.0.1:99999", sentence)
+    assert "the connection failed" not in err.err
+    assert sentence not in Path(api.__file__).read_text(encoding="utf-8")

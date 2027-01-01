@@ -11,6 +11,9 @@ _HARMLESS = frozenset({"accept", "accept-encoding", "accept-language", "connecti
                        "if-modified-since", "if-none-match", "range", "user-agent"})
 _PORTS = {"http": 80, "https": 443}
 
+# Card #2256. Callers take this by name. A second copy would drift.
+PORT_SENTENCE = "a port in the address or in the proxy is not between 0 and 65535"
+
 
 def _origin(url: str) -> tuple[str, str, int] | None:
     """None for anything but a plain http or https address; None equals nothing."""
@@ -48,7 +51,7 @@ class PortInRange(urllib.request.BaseHandler):
         except ValueError:  # brackets that do not close
             asked = ":no"
         if not (_port_is_real(req.host) and _port_is_real(asked)):
-            raise urllib.error.URLError("a port in the address or in the proxy is not between 0 and 65535")
+            raise urllib.error.URLError(PORT_SENTENCE)
 
     https_open = ftp_open = http_open
 

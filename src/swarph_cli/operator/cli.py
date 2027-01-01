@@ -133,12 +133,12 @@ def _api(
 ):
     result = operator_api.request_json(method, f"{gateway}{path}", token, body)
     shown = operator_api.present(result, gateway, token)
-    if shown is not None:
-        stream, line = shown
-        if stream == "stderr":
-            operator_api.write_line("swarph-me: " + line, sys.stderr)
-        else:
-            operator_api.write_line(line)
+    if shown:
+        for stream, line in shown:
+            if stream == "stderr":
+                operator_api.write_line("swarph-me: " + line, sys.stderr)
+            else:
+                operator_api.write_line(line)
         raise SystemExit(1)
     return result
 
