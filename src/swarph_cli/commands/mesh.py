@@ -3418,13 +3418,23 @@ class CodexSink(Sink):
                                or led.get("last_wake_injected_at") or now)
                 if (now - anchor >= CODEX_NEW_DM_STALL_S
                         and not int(led.get("standing_refresh_alerted_id", 0) or 0)):
-                    from swarph_cli import stall_alert
+                    from swarph_cli import login_alarm, stall_alert
                     # Routed: never held by this cell (its record DM would be
                     # self-addressed and pin the unread count, #1915).
-                    sent = stall_alert.send_stall_alert_routed(
-                        state.gateway, state.token, state.self_name,
-                        int(led.get("deferred_ticks", 0) or 0),
-                        unread if isinstance(unread, int) and unread > 0 else len(dms))
+                    note = login_alarm.active_stall_note(state, sink=self, now=now)
+                    pending_n = unread if isinstance(unread, int) and unread > 0 else len(dms)
+                    if note:
+                        sent = stall_alert.send_stall_alert_routed(
+                            state.gateway, state.token, state.self_name,
+                            int(led.get("deferred_ticks", 0) or 0),
+                            pending_n, note)
+                        if sent is True:
+                            login_alarm.mark_note_sent(state, self, note)
+                    else:
+                        sent = stall_alert.send_stall_alert_routed(
+                            state.gateway, state.token, state.self_name,
+                            int(led.get("deferred_ticks", 0) or 0),
+                            pending_n)
                     if sent is not False:   # open, or skipped by config: once
                         led["standing_refresh_alerted_id"] = up_to_id
                     print(f"[monitor] {self.name}: no drain progress for "
@@ -5583,6 +5593,8 @@ def _monitor_deliver(state: MonitorState) -> None:
     observed = int(state.observed.get("last_msg_id", 0))
     now = time.time()
     changed = False
+    live_unread = None
+    drained_cleared = False
     _codex_before_deliver(state)
 
     for sink in state.sinks:
@@ -5642,6 +5654,7 @@ def _monitor_deliver(state: MonitorState) -> None:
                 from swarph_cli.commands.watchdog import _gateway_unread_count
                 unread = _gateway_unread_count(state.gateway, state.self_name,
                                                state.token)
+                live_unread = unread
                 if unread == 0:
                     led["wake_outstanding"] = False
                     # Card #1452 rework 1 (item 5): an observed drain to 0
@@ -5671,8 +5684,9 @@ def _monitor_deliver(state: MonitorState) -> None:
                     led["standing_refresh_alerted_id"] = 0
                     if alert_stands:
                         led["deferred_ticks"] = 0
-                        stall_alert.clear_stall_alert(
-                            state.gateway, state.token, state.self_name)
+                        if stall_alert.clear_stall_alert(
+                            state.gateway, state.token, state.self_name):
+                            drained_cleared = True
                     changed = True
             delivered = int(led["last_delivered_id"])
             if delivered >= observed:
@@ -5704,11 +5718,18 @@ def _monitor_deliver(state: MonitorState) -> None:
                     # owed path below) resets the count.
                     if int(led.get("standing_refresh_alerted_id", 0)) != delivered:
                         led["standing_refresh_alerted_id"] = delivered
-                        from swarph_cli import stall_alert
-                        stall_alert.send_stall_alert(
-                            state.gateway, state.token, state.self_name,
-                            refresh_count,
-                            unread if isinstance(unread, int) and unread > 0 else 1)
+                        from swarph_cli import login_alarm, stall_alert
+                        note = login_alarm.active_stall_note(state, sink=sink, now=now)
+                        pending_n = unread if isinstance(unread, int) and unread > 0 else 1
+                        if note:
+                            if stall_alert.send_stall_alert_routed(
+                                    state.gateway, state.token, state.self_name,
+                                    refresh_count, pending_n, note) is True:
+                                login_alarm.mark_note_sent(state, sink, note)
+                        else:
+                            stall_alert.send_stall_alert(
+                                state.gateway, state.token, state.self_name,
+                                refresh_count, pending_n)
                         print(f"{state.log_prefix} standing wake for {sink.name} "
                               f"hit the caught-up refresh bound "
                               f"({STANDING_WAKE_MAX_CAUGHTUP_REFRESHES} for id "
@@ -5812,12 +5833,19 @@ def _monitor_deliver(state: MonitorState) -> None:
                 # poll like any owed delivery.
                 ticks = int(led.get("deferred_ticks", 0)) + 1
                 led["deferred_ticks"] = ticks
-                from swarph_cli import stall_alert
+                from swarph_cli import login_alarm, stall_alert
                 if stall_alert.is_alert_tick(ticks):
-                    stall_alert.send_stall_alert(
-                        state.gateway, state.token, state.self_name, ticks,
-                        stall_alert.pending_count(dms, state.self_name)
-                    )
+                    note = login_alarm.active_stall_note(state, sink=sink, now=now)
+                    pending_n = stall_alert.pending_count(dms, state.self_name)
+                    if note:
+                        if stall_alert.send_stall_alert_routed(
+                                state.gateway, state.token, state.self_name, ticks,
+                                pending_n, note) is True:
+                            login_alarm.mark_note_sent(state, sink, note)
+                    else:
+                        stall_alert.send_stall_alert(
+                            state.gateway, state.token, state.self_name, ticks,
+                            pending_n)
                 changed = True
                 # #1010: name the deferral's real cause — a hardcoded
                 # "composer holds human text" is a lie on the standing-wake
@@ -5845,8 +5873,9 @@ def _monitor_deliver(state: MonitorState) -> None:
                       flush=True)
                 if was_stalled and not is_refresh:
                     from swarph_cli import stall_alert
-                    stall_alert.clear_stall_alert(
-                        state.gateway, state.token, state.self_name)
+                    if stall_alert.clear_stall_alert(
+                        state.gateway, state.token, state.self_name):
+                        drained_cleared = True
             else:
                 # A dead sink is VISIBLE instead of silently freezing anything.
                 detail = getattr(sink, "failure_reason", None) or (
@@ -5854,6 +5883,21 @@ def _monitor_deliver(state: MonitorState) -> None:
                 )
                 _record_delivery_failure(state, sink, led, now, observed, detail)
             changed = True
+
+    from swarph_cli import login_alarm
+    def _lazy_unread():
+        nonlocal live_unread
+        if live_unread is None:
+            try:
+                from swarph_cli.commands.watchdog import _gateway_unread_count
+                live_unread = _gateway_unread_count(
+                    state.gateway, state.self_name, state.token)
+            except (OSError, ValueError):
+                live_unread = None
+        return live_unread
+    login_alarm.check_monitor_alarms(
+        state, now=now, unread=live_unread, get_unread=_lazy_unread,
+        already_cleared=drained_cleared)
 
     if changed:
         _persist_monitor_ledgers(state)

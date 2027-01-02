@@ -695,6 +695,10 @@ def _cmd_start(args: argparse.Namespace) -> int:
         return 0
 
     recorded = _supervisor_for_pidfile(supervisor)
+    from swarph_cli import login_alarm
+    warn = login_alarm.escalation_gap_warning(self_name)
+    if warn is not None:
+        print(warn, file=sys.stderr)
     if args.once:
         mesh.write_pidfile(
             pidfile, self_name=self_name, sinks=sinks, poll_s=args.poll_s,
@@ -831,11 +835,13 @@ def _collect(args: argparse.Namespace) -> dict:
         if pstatus == "live_ours" else (None, False)
     )
 
+    from swarph_cli import login_alarm
     return {
         "self": self_name,
         "state_dir": str(state_dir),
         **({"channel_health": channel_health} if channel_health else {}),
         "running": pstatus == "live_ours",
+        "escalation_warning": login_alarm.escalation_gap_warning(self_name),
         "pidfile_status": pstatus,
         "pid": (rec or {}).get("pid"),
         # The RUNNING monitor's own poll interval, recorded by write_pidfile.
@@ -955,6 +961,8 @@ def _print_status(info: dict, pending: int) -> None:
             print("  start it with: swarph monitor start")
         if info.get("reexec_hold"):
             print(f"  {_fmt_reexec_hold(info['reexec_hold'])}")
+        if info.get("escalation_warning"):
+            print(info["escalation_warning"])
         return
 
     print(f"monitor {info['self']}: running pid={info['pid']} "
@@ -992,6 +1000,8 @@ def _print_status(info: dict, pending: int) -> None:
         print(f"  delivery_gap: {gap}  (#722 consumer; observed - min delivered)")
     if info.get("reexec_hold"):
         print(f"  {_fmt_reexec_hold(info['reexec_hold'])}")
+    if info.get("escalation_warning"):
+        print(info["escalation_warning"])
 
     if not info["unread_reportable"]:
         print("  unread: CANNOT REPORT — no configured sink keeps a delivery "
