@@ -961,8 +961,20 @@ def _free_loopback_port() -> int:
     raise RuntimeError("could not allocate a non-8788 loopback port")
 
 
+# A server from before card #2227: the same program without the join routes and /whoami.
+_OLDER_SERVER = (
+    "from swarph_cli.gateway import device_join\n"
+    "device_join.install = lambda *args, **kwargs: None\n"
+    "import runpy\n"
+    "runpy.run_module('swarph_cli', run_name='__main__', alter_sys=True)\n"
+)
+older_server = pytest.mark.parametrize(
+    "package_gateway_serve", [["-c", _OLDER_SERVER]], indirect=True, ids=["older"]
+)
+
+
 @pytest.fixture
-def package_gateway_serve(tmp_path):
+def package_gateway_serve(tmp_path, request):
     pytest.importorskip("fastapi")
     pytest.importorskip("uvicorn")
     import http.client
@@ -989,8 +1001,7 @@ def package_gateway_serve(tmp_path):
     proc = subprocess.Popen(
         [
             sys.executable,
-            "-m",
-            "swarph_cli",
+            *getattr(request, "param", ["-m", "swarph_cli"]),
             "gateway",
             "serve",
             "--host",
@@ -1055,6 +1066,7 @@ def _run_cli_with_home(home: Path, base_env: dict[str, str], *args: str, input_t
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX credential storage")
+@older_server
 def test_join_404_text_against_package_gateway_serve(tmp_path, package_gateway_serve):
     url, _op_file, base_env = package_gateway_serve
     carol_home = tmp_path / "carol_home"
@@ -1075,6 +1087,7 @@ def test_join_404_text_against_package_gateway_serve(tmp_path, package_gateway_s
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX credential storage")
+@older_server
 def test_join_404_json_against_package_gateway_serve(tmp_path, package_gateway_serve):
     url, _op_file, base_env = package_gateway_serve
     carol_home = tmp_path / "carol_home"
@@ -1102,6 +1115,7 @@ def test_join_404_json_against_package_gateway_serve(tmp_path, package_gateway_s
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX credential storage")
+@older_server
 def test_preexisting_empty_config_dir_preserved_after_404_without_credentials(tmp_path, package_gateway_serve):
     url, op_file, base_env = package_gateway_serve
     carol_home = tmp_path / "carol_home"
@@ -1143,6 +1157,7 @@ def test_preexisting_empty_config_dir_preserved_after_404_without_credentials(tm
     assert [p for p in carol_home.rglob("*") if p.is_file()] == []
 
 
+@older_server
 def test_mesh_approve_404_against_package_gateway_serve(tmp_path, package_gateway_serve):
     url, op_file, base_env = package_gateway_serve
     op_home = tmp_path / "op_home"

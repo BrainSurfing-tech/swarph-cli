@@ -59,7 +59,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.routing import Match
 
-from . import commander_queue
+from . import commander_queue, device_join
 from .feature_registry import aggregate_features, apply_allowlist, apply_caps
 
 # =====================================================================
@@ -1127,6 +1127,17 @@ class PeerRegisterRequest(BaseModel):
     defer_token_mint: bool = False
 
 
+def _token_generations(c, peer):
+    """Latest retained token and next generation, including purged peers' audit history."""
+    current = c.execute(
+        "SELECT MAX(key_generation) FROM peer_tokens WHERE peer = ?", (peer,)
+    ).fetchone()[0]
+    audited = c.execute(
+        "SELECT MAX(key_generation) FROM peer_token_revocations WHERE peer = ?", (peer,)
+    ).fetchone()[0]
+    return current, max(current or 0, audited or 0) + 1
+
+
 @app.post("/peers/register")
 async def peers_register(req: PeerRegisterRequest,
                           authorization: Optional[str] = Header(None)) -> dict:
@@ -1219,23 +1230,9 @@ async def peers_register(req: PeerRegisterRequest,
             # token (works under warn-only, 401s the instant enforce flips). Seeding
             # from max(tokens_gen, revocations_gen) means a purged-then-recreated
             # peer always gets a fresh, never-revoked generation.
-            max_gen_row = c.execute(
-                "SELECT MAX(key_generation) AS g FROM peer_tokens WHERE peer = ?",
-                (req.name,),
-            ).fetchone()
-            max_tok_gen = max_gen_row["g"] if max_gen_row else None
-            max_rev_row = c.execute(
-                "SELECT MAX(key_generation) AS g FROM peer_token_revocations WHERE peer = ?",
-                (req.name,),
-            ).fetchone()
-            max_rev_gen = max_rev_row["g"] if max_rev_row else None
-            hwm = max(max_tok_gen or 0, max_rev_gen or 0)  # gen high-water mark
-            if max_tok_gen is None or _is_revoked(c, req.name, max_tok_gen):
-                # first onboarding (hwm 0 → gen 1), purged peer (hwm = revoked gen
-                # → next), or latest live gen revoked → always a fresh gen past hwm
-                new_gen = hwm + 1
-            else:
-                new_gen = None  # live token exists → keep it (mint-once)
+            max_tok_gen, next_gen = _token_generations(c, req.name)
+            new_gen = (next_gen if max_tok_gen is None or _is_revoked(c, req.name, max_tok_gen)
+                       else None)
             if new_gen is not None and req.defer_token_mint:
                 n_ratified_row = c.execute(
                     "SELECT COUNT(*) AS n FROM claude_peers WHERE ratified = 1"
@@ -1580,6 +1577,8 @@ async def peer_deregister(name: str, authorization: Optional[str] = Header(None)
                 )
             c.execute("DELETE FROM peer_tokens WHERE peer = ?", (name,))
             c.execute("DELETE FROM claude_peers WHERE name = ?", (name,))
+            # card #2227: an older approval must not bring the peer back.
+            device_join.close_requests(c, name)
             c.execute("COMMIT")
         except Exception:
             c.execute("ROLLBACK")
@@ -4591,6 +4590,11 @@ async def brain_query(req: BrainQueryRequest,
 # =====================================================================
 # STARTUP
 # =====================================================================
+
+device_join.install(
+    app, connect=_conn, authorize=_authorize, is_operator=_is_operator,
+    name_re=PEER_NAME_RE, utcnow=_utcnow_iso, generations=_token_generations,
+)
 
 _init_db()
 _lc.init_db()   # launched-lane registry (separate lanes.db; mirrors the table inits above)

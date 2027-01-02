@@ -265,6 +265,8 @@ def test_http_credentials_only_in_authorization(box, monkeypatch, capsys, caplog
     class Connection:
         def __init__(self, host, port, timeout):
             assert host == "fixture.invalid"
+        def connect(self):
+            pass
         def request(self, method, path, data, headers):
             token = OP if method=="POST" else NEW
             assert headers.pop("Authorization") == "Bearer " + token

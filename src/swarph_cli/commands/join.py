@@ -40,6 +40,10 @@ class JoinError(Exception):
         self.code = code
 
 
+class _Refused(JoinError):
+    """Nobody listens there: the request never left, so it can be sent again."""
+
+
 class _Terminated(BaseException):
     pass
 
@@ -149,6 +153,10 @@ def _gateway(value, allow_unsafe=False):
         raise JoinError("invalid gateway URL", code="invalid_gateway_url") from None
 
 
+_REQUEST_FAILED = ("gateway request failed; check the URL and tailnet connectivity; "
+                   "do not blindly retry a token pickup")
+
+
 def _read_json_response(response):
     if 300 <= response.status < 400:
         raise JoinError("gateway redirect refused", code="gateway_error")
@@ -189,6 +197,7 @@ def _request(url, method, path, body=None, token=None, timeout=15, *, transport=
         headers["Host"] = url.netloc
         connection = None
         last_err = None
+        nobody = False
         try:
             for ip in ips:
                 candidate = http.client.HTTPConnection(ip, url.port, timeout=timeout)
@@ -197,16 +206,19 @@ def _request(url, method, path, body=None, token=None, timeout=15, *, transport=
                 except OSError as exc:
                     candidate.close()
                     last_err = exc
+                    nobody = nobody or isinstance(exc, ConnectionRefusedError)
                     continue
                 connection = candidate
                 break
+            if connection is None and nobody:
+                raise _Refused(_REQUEST_FAILED, code="gateway_error")
             if connection is None:
                 raise last_err if last_err is not None else OSError("connection failed")
             connection.request(method, path, data, headers)
             response = connection.getresponse()
             return _read_json_response(response)
         except (OSError, ValueError, http.client.HTTPException):
-            raise JoinError("gateway request failed; check the URL and tailnet connectivity; do not blindly retry a token pickup", code="gateway_error") from None
+            raise JoinError(_REQUEST_FAILED, code="gateway_error") from None
         finally:
             if connection is not None:
                 connection.close()
@@ -214,11 +226,15 @@ def _request(url, method, path, body=None, token=None, timeout=15, *, transport=
     connection = (http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection)(
         url.hostname, url.port, timeout=timeout)
     try:
+        try:
+            connection.connect()
+        except ConnectionRefusedError:
+            raise _Refused(_REQUEST_FAILED, code="gateway_error") from None
         connection.request(method, path, data, headers)
         response = connection.getresponse()
         return _read_json_response(response)
     except (OSError, ValueError, http.client.HTTPException):
-        raise JoinError("gateway request failed; check the URL and tailnet connectivity; do not blindly retry a token pickup", code="gateway_error") from None
+        raise JoinError(_REQUEST_FAILED, code="gateway_error") from None
     finally:
         connection.close()
 
@@ -345,14 +361,14 @@ def run_join(argv):
         with _block_termination_signals():
             fd, info = _exclusive(config_path)
             reservations.append((config_path, fd, info))
-        status, created, _ = _request(url, "POST", "/join/requests", {"name": args.name}, transport=transport)
+        status, created, retry = _request(url, "POST", "/join/requests", {"name": args.name}, transport=transport)
         if status != 201:
             if status == 404:
                 gw = shlex.quote(args.gateway.rstrip("/"))
                 peer = shlex.quote(args.name)
                 raise JoinError(
                     f"this server does not support device join (HTTP 404 on /join/requests; "
-                    f"`swarph gateway serve` does not include it yet). "
+                    f"older servers lack this route). "
                     f"Ask the server operator to create your token with "
                     f"`swarph onboard {peer} --gateway {gw} --token-file <operator-token-file>` "
                     f"(which writes `~/.config/swarph/{args.name}.peer_token` on a fresh server), "
@@ -366,7 +382,8 @@ def run_join(argv):
                     f"peer name {args.name!r} is already taken (name_unavailable); choose another name",
                     code="name_unavailable",
                 )
-            raise JoinError("join request refused (HTTP " + str(status) + ")", code="request_refused")
+            wait = f"; too many join requests, try again in {-(-retry // 60)} min" if status == 429 else ""
+            raise JoinError(f"join request refused (HTTP {status}){wait}", code="request_refused")
         device = created.get("device_code")
         code = created.get("user_code")
         if (not isinstance(device, str) or not _SECRET.fullmatch(device)
@@ -388,11 +405,18 @@ def run_join(argv):
         else:
             print(f"Code: {code} (expires in 15 minutes). Ask the operator to run: swarph mesh approve {code} --gateway {shlex.quote(args.gateway)} --witness <peer>", flush=True)
         deadline = time.monotonic() + 900
+        refused = None
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
-                raise JoinError("join request expired", code="expired")
-            status, picked, retry = _request(url, "POST", "/join/token", {"device_code": device}, timeout=min(15, left), transport=transport)
+                raise refused or JoinError("join request expired", code="expired")
+            try:
+                status, picked, retry = _request(url, "POST", "/join/token", {"device_code": device}, timeout=min(15, left), transport=transport)
+                refused = None
+            except _Refused as exc:  # the server restarts; our request waits in its database
+                refused = exc
+                time.sleep(min(5, max(0, deadline - time.monotonic())))
+                continue
             if status == 200:
                 break
             if ((status == 400 and picked.get("error") == "authorization_pending")
