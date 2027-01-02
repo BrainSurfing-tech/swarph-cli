@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shlex
 import signal
+import socket
 import stat
 import sys
 import threading
@@ -76,6 +77,40 @@ def _emit_json(payload):
     print(json.dumps(payload, separators=(",", ":")), flush=True)
 
 
+def _is_literal_loopback(addr: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    return (
+        ip.is_loopback
+        and getattr(ip, "ipv4_mapped", None) is None
+        and getattr(ip, "scope_id", None) is None
+    )
+
+
+def _resolve_loopback_ips(host: str, port: int | None) -> list[str] | None:
+    try:
+        infos = socket.getaddrinfo(host, port or 80, type=socket.SOCK_STREAM)
+    except OSError:
+        return None
+    if not infos:
+        return None
+    ips: list[str] = []
+    seen: set[str] = set()
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            return None
+        addr = sockaddr[0]
+        if not isinstance(addr, str) or not _is_literal_loopback(addr):
+            return None
+        if addr not in seen:
+            seen.add(addr)
+            ips.append(addr)
+    return ips or None
+
+
 def _gateway(value, allow_unsafe=False):
     try:
         if any(ord(ch) <= 32 for ch in value):
@@ -84,7 +119,7 @@ def _gateway(value, allow_unsafe=False):
         if (url.scheme not in {"http", "https"} or not url.hostname or url.username
                 or url.password or url.query or url.fragment or url.path not in {"", "/"}):
             raise ValueError
-        url.port
+        port = url.port
         raw_host = url.hostname.lower()
         host = raw_host.rstrip(".")
         tailnet = host.endswith(".ts.net")
@@ -100,6 +135,9 @@ def _gateway(value, allow_unsafe=False):
                 and getattr(ip, "ipv4_mapped", None) is None
                 and getattr(ip, "scope_id", None) is None
             )
+        if not tailnet and not loopback and raw_host == "localhost":
+            if _resolve_loopback_ips("localhost", port):
+                loopback = True
         if url.scheme == "http" and not tailnet and not loopback and not allow_unsafe:
             raise JoinError("non-tailnet, non-loopback HTTP requires --allow-unsafe-http; HTTPS is preferred", code="unsafe_http")
         if url.scheme == "https":
@@ -119,44 +157,82 @@ _REQUEST_FAILED = ("gateway request failed; check the URL and tailnet connectivi
                    "do not blindly retry a token pickup")
 
 
-def _request(url, method, path, body=None, token=None, timeout=15):
+def _read_json_response(response):
+    if 300 <= response.status < 400:
+        raise JoinError("gateway redirect refused", code="gateway_error")
+    raw = response.read(16385)
+    if len(raw) > 16384:
+        raise JoinError("gateway response too large", code="gateway_error")
+    retry = response.getheader("Retry-After", "5")
+    retry = max(5, min(int(retry), 900)) if retry.isdecimal() else 5
+    if response.status == 404:
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            return 404, {}, retry
+        if type(payload) is not dict:
+            return 404, {}, retry
+        return 404, payload, retry
+    payload = json.loads(raw)
+    if type(payload) is not dict:
+        raise JoinError("invalid gateway response", code="gateway_error")
+    return response.status, payload, retry
+
+
+def _request(url, method, path, body=None, token=None, timeout=15, *, transport=None):
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+        if method == "POST":
+            headers.update(session_headers())
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+
+    if url.scheme == "http" and (url.hostname or "").lower() == "localhost" and transport == "loopback_http":
+        ips = _resolve_loopback_ips("localhost", url.port)
+        if not ips:
+            raise JoinError("non-tailnet, non-loopback HTTP requires --allow-unsafe-http; HTTPS is preferred", code="unsafe_http")
+        headers["Host"] = url.netloc
+        connection = None
+        last_err = None
+        nobody = False
+        try:
+            for ip in ips:
+                candidate = http.client.HTTPConnection(ip, url.port, timeout=timeout)
+                try:
+                    candidate.connect()
+                except OSError as exc:
+                    candidate.close()
+                    last_err = exc
+                    nobody = nobody or isinstance(exc, ConnectionRefusedError)
+                    continue
+                connection = candidate
+                break
+            if connection is None and nobody:
+                raise _Refused(_REQUEST_FAILED, code="gateway_error")
+            if connection is None:
+                raise last_err if last_err is not None else OSError("connection failed")
+            connection.request(method, path, data, headers)
+            response = connection.getresponse()
+            return _read_json_response(response)
+        except (OSError, ValueError, http.client.HTTPException):
+            raise JoinError(_REQUEST_FAILED, code="gateway_error") from None
+        finally:
+            if connection is not None:
+                connection.close()
+
     connection = (http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection)(
         url.hostname, url.port, timeout=timeout)
     try:
-        headers = {"Accept": "application/json"}
-        if token:
-            headers["Authorization"] = "Bearer " + token
-            if method == "POST":
-                headers.update(session_headers())
-        data = None
-        if body is not None:
-            data = json.dumps(body).encode()
-            headers["Content-Type"] = "application/json"
         try:
             connection.connect()
         except ConnectionRefusedError:
             raise _Refused(_REQUEST_FAILED, code="gateway_error") from None
         connection.request(method, path, data, headers)
         response = connection.getresponse()
-        if 300 <= response.status < 400:
-            raise JoinError("gateway redirect refused", code="gateway_error")
-        raw = response.read(16385)
-        if len(raw) > 16384:
-            raise JoinError("gateway response too large", code="gateway_error")
-        retry = response.getheader("Retry-After", "5")
-        retry = max(5, min(int(retry), 900)) if retry.isdecimal() else 5
-        if response.status == 404:
-            try:
-                payload = json.loads(raw)
-            except ValueError:
-                return 404, {}, retry
-            if type(payload) is not dict:
-                return 404, {}, retry
-            return 404, payload, retry
-        payload = json.loads(raw)
-        if type(payload) is not dict:
-            raise JoinError("invalid gateway response", code="gateway_error")
-        return response.status, payload, retry
+        return _read_json_response(response)
     except (OSError, ValueError, http.client.HTTPException):
         raise JoinError(_REQUEST_FAILED, code="gateway_error") from None
     finally:
@@ -285,7 +361,7 @@ def run_join(argv):
         with _block_termination_signals():
             fd, info = _exclusive(config_path)
             reservations.append((config_path, fd, info))
-        status, created, retry = _request(url, "POST", "/join/requests", {"name": args.name})
+        status, created, retry = _request(url, "POST", "/join/requests", {"name": args.name}, transport=transport)
         if status != 201:
             if status == 404:
                 gw = shlex.quote(args.gateway.rstrip("/"))
@@ -335,7 +411,7 @@ def run_join(argv):
             if left <= 0:
                 raise refused or JoinError("join request expired", code="expired")
             try:
-                status, picked, retry = _request(url, "POST", "/join/token", {"device_code": device}, timeout=min(15, left))
+                status, picked, retry = _request(url, "POST", "/join/token", {"device_code": device}, timeout=min(15, left), transport=transport)
                 refused = None
             except _Refused as exc:  # the server restarts; our request waits in its database
                 refused = exc
@@ -359,7 +435,7 @@ def run_join(argv):
         with _block_termination_signals():
             _write(reservations[0][1], token + "\n")
             token_saved = True
-        status, identity, _ = _request(url, "GET", "/whoami", token=token)
+        status, identity, _ = _request(url, "GET", "/whoami", token=token, transport=transport)
         if status != 200 or identity.get("peer") != args.name:
             raise JoinError("authenticated identity check failed; the private credential file is retained", code="identity_check_failed")
         with _block_termination_signals():
@@ -397,7 +473,7 @@ def run_join(argv):
             content = redact_text(content.replace(token, "<REDACTED>").replace(device, "<REDACTED>"))
             try:
                 status, _, _ = _request(url, "POST", "/messages", {
-                    "from_node": args.name, "to_node": witness, "kind": "status", "content": content}, token)
+                    "from_node": args.name, "to_node": witness, "kind": "status", "content": content}, token, transport=transport)
             except JoinError:
                 if not args.json:
                     _print_onboard_next(args.name, args.gateway, token_path)
@@ -485,7 +561,7 @@ def approve_join(args):
                                         identity_is_explicit=False, allow_peer_token=False, secrets_path=None)
         if resolved is None or not resolved.token:
             raise JoinError("operator credential required; use --token-file")
-        status, preview, _ = _request(url, "POST", "/join/requests/preview", {"user_code": code}, resolved.token)
+        status, preview, _ = _request(url, "POST", "/join/requests/preview", {"user_code": code}, resolved.token, transport=transport)
         if status == 404 and preview.get("error") != "request_not_found":
             raise JoinError(
                 "this server has no device join (HTTP 404 on /join/requests/preview); create the newcomer's token with `swarph onboard` instead",
@@ -506,7 +582,7 @@ def approve_join(args):
         body = {"user_code": code, "decision": decision}
         if not args.refuse:
             body["witness"] = args.witness
-        status, result, _ = _request(url, "POST", "/join/requests/decision", body, resolved.token)
+        status, result, _ = _request(url, "POST", "/join/requests/decision", body, resolved.token, transport=transport)
         expected = "refused" if args.refuse else "approved"
         if status == 404 and result.get("error") != "request_not_found":
             raise JoinError(

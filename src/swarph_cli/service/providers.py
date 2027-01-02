@@ -16,6 +16,7 @@ app lives in ``service/app.py`` behind the optional ``[service]`` extra.
 from __future__ import annotations
 
 import subprocess
+import swarph_cli.proc_limit as proc_limit
 
 # Union of metered API-key env vars, stripped for EVERY lane (a claude lane must
 # not be able to bill OpenAI either). These are unambiguously "use a paid API
@@ -88,8 +89,8 @@ def run_provider(provider: str, prompt: str, timeout: int = _DEFAULT_TIMEOUT,
     home = prepare_isolated_home(provider, root)
     source = os.environ if base_env is None else base_env
     env = build_isolated_env(source, home, provider)
-    proc = subprocess.run(argv, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          timeout=timeout)
+    proc = proc_limit.call(subprocess.run, argv, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          timeout=timeout, role="command", site="providers.91")
     if proc.returncode != 0:
         raise RuntimeError(
             f"{provider} CLI exited {proc.returncode}: {proc.stderr.strip()[:200]}")

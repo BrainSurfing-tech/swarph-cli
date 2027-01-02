@@ -512,10 +512,10 @@ def test_fault5_secret_values_scrubbed_from_error_message(tmp_path, gateway, mon
     monkeypatch.setattr(sys, "stdin", io.StringIO())
     real_request = join_mod._request
 
-    def leaky_request(u, method, path, body=None, token=None, timeout=15):
+    def leaky_request(u, method, path, body=None, token=None, timeout=15, *, transport=None):
         if path == "/whoami":
             raise join_mod.JoinError(f"bad token={TOKEN} device={DEVICE}", code="gateway_error")
-        return real_request(u, method, path, body=body, token=token, timeout=timeout)
+        return real_request(u, method, path, body=body, token=token, timeout=timeout, transport=transport)
 
     monkeypatch.setattr(join_mod, "_request", leaky_request)
     rc = join_mod.run_join([url, "--name", PEER, "--allow-unsafe-http"])
@@ -1368,7 +1368,8 @@ def test_gateway_classifies_transport(url, expected_transport):
 
 
 @pytest.mark.parametrize("host", [
-    "localhost",
+    "localhost.",
+    "localtest.me",
     "0.0.0.0",
     "10.0.0.1",
     "128.0.0.1",
@@ -1391,7 +1392,7 @@ def test_gateway_rejects_non_loopback_and_non_literal_http_without_unsafe(host):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX credential storage")
-@pytest.mark.parametrize("host", ["localhost", "0.0.0.0", "127.0.0.1.", "127.1", "[::ffff:127.0.0.1]", "[::1%25lo]"])
+@pytest.mark.parametrize("host", ["localhost.", "localtest.me", "0.0.0.0", "127.0.0.1.", "127.1", "[::ffff:127.0.0.1]", "[::1%25lo]"])
 def test_run_join_rejects_non_literal_loopback_before_http(tmp_path, monkeypatch, capsys, host):
     from swarph_cli.commands import join as join_mod
 

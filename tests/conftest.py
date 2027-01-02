@@ -179,6 +179,12 @@ _SWARPH_ENV = (
     "SWARPH_TRIAGE_OWNERS_FILE",
     # card #1812: opt-out switch for the Antigravity wait Stop hook
     "SWARPH_DISABLE_WAIT_STOP_HOOK",
+    # card #887: env-membrane wait/gh timeouts — a developer's overrides must
+    # not become the suite's poll step or deadline. Tests that want them set
+    # them themselves via monkeypatch.
+    "SWARPH_ENV_GH_TIMEOUT",
+    "SWARPH_ENV_WAIT_INTERVAL",
+    "SWARPH_ENV_WAIT_TIMEOUT",
 )
 
 

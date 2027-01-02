@@ -138,7 +138,14 @@ def verify_cell(role: str) -> VerifyResult:
 
     cleared = []
     for clear_key, holder in holders:
-        if probe_holder_liveness(holder):
+        live = probe_holder_liveness(holder)
+        if live is None:
+            return VerifyResult(
+                False, 4,
+                f"double-resume refused: pin {session_id} liveness is unknown "
+                f"under holder {holder!r}; the pin stays. Not a second --resume.",
+            )
+        if live:
             return VerifyResult(
                 False, 4,
                 f"double-resume refused: pin {session_id} is already LIVE under "

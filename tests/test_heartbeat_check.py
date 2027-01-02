@@ -120,6 +120,35 @@ def test_a_capable_writer_whose_own_heartbeat_froze_IS_a_silent_hang():
         emits_heartbeat=True) == "silent_hang"
 
 
+def test_a_cell_with_no_monitor_says_so(monkeypatch, capsys, tmp_path):
+    """A cell with no heartbeat and no unit says so. It does not raise."""
+    import argparse
+
+    monkeypatch.setattr(monitor, "_partition_units", lambda name: ([], []))
+    assert monitor._classify_drain_failure("lonely", "absent", hb=None) == "no_monitor"
+    assert monitor._classify_drain_failure(
+        "lonely", "stale", hb={"pid": 1, "ts": 0}) == "supervisor_absent"
+
+    info = {
+        "self": "lonely",
+        "state_dir": str(tmp_path),
+        "configured_sinks": [],
+        "sinks": [],
+        "pidfile_status": "absent",
+        "poll_s": 30,
+        "pid": None,
+        "emits_heartbeat": None,
+        "started_at": None,
+    }
+    monkeypatch.setattr(monitor, "_collect", lambda args: info)
+    monkeypatch.setattr(monitor, "_register_capabilities", lambda *args: 0)
+    rc = monitor._cmd_heartbeat_check(argparse.Namespace(
+        self_name="lonely", stale_after_s=None, gateway="", token_file=None))
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "heartbeat-check lonely: DEGRADED cause=no_monitor" in err
+
+
 def test_the_four_causes_are_distinct_values():
     """Family B-DUAL: two states with opposite remedies must not share one
     observable. These four have four different remedies -- upgrade the cell,

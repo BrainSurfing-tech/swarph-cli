@@ -10,6 +10,7 @@ from pathlib import Path
 from . import parse_time
 from .capacity import _regular
 from .xai import _write_snapshot
+import swarph_cli.proc_limit as proc_limit
 
 TIMEOUT_SECONDS = 10
 
@@ -63,9 +64,9 @@ def refresh(directory):
     if not binary:
         return "Muse skipped (binary not found)"
     try:
-        run = subprocess.run([binary, "usage", "--json"], stdin=subprocess.DEVNULL,
+        run = proc_limit.call(subprocess.run, [binary, "usage", "--json"], stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             timeout=TIMEOUT_SECONDS, check=True)
+                             timeout=TIMEOUT_SECONDS, check=True, role="command", site="muse.66")
     except subprocess.TimeoutExpired:
         return "Muse timed out; kept prior reading"
     except (OSError, subprocess.CalledProcessError):

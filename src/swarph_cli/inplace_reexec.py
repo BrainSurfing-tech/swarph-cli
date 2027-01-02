@@ -35,6 +35,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+import swarph_cli.proc_limit as proc_limit
 
 ENV_FLAG = "SWARPH_INPLACE_REEXEC"
 STAMP = "SWARPH_EXEC_STAMP"
@@ -104,8 +105,8 @@ def run_preflight(argv=None, timeout: float = PREFLIGHT_TIMEOUT_S) -> tuple[bool
     env = {k: v for k, v in os.environ.items() if k != STAMP}
     env[PREFLIGHT] = str(os.getpid())
     try:
-        r = subprocess.run(argv, executable=sys.executable, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=timeout)
+        r = proc_limit.call(subprocess.run, argv, executable=sys.executable, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=timeout, role="command", site="inplace_reexec.107")
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, type(exc).__name__
     if r.returncode != 0:

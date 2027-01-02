@@ -49,6 +49,7 @@ from ._content import ContentError, add_content_args, resolve_content
 from ._display import sanitize_terminal
 from swarph_cli.gateway_default import GatewayNotConfigured, env_gateway
 from swarph_cli.session_header import add_session_header
+import swarph_cli.proc_limit as proc_limit
 
 
 def _format_inbox_line(dm: dict) -> str:
@@ -87,7 +88,7 @@ def _build_parser(parser_type=argparse.ArgumentParser) -> argparse.ArgumentParse
 
     send = sub.add_parser("send", help="send a mesh DM")
     send.add_argument("to", help="recipient peer name")
-    send.add_argument("--kind", required=True, help="message kind")
+    send.add_argument("--kind", required=True, help="message kind: status, question, answer, unblock, or fyi")
     send.add_argument(
         "--thread",
         default=None,
@@ -1052,8 +1053,7 @@ def _run_reply(args: argparse.Namespace) -> int:
               f"THAT: this gateway returns no close fact. Check the card.")
     else:
         print(f"replied id={payload.get('id')} to={to_node} kind={args.kind} "
-              f"— NOT IN A THREAD: message {args.message_id} carries no thread_id, so "
-              f"this closes no obligation. It was sent as an ordinary DM.")
+              f"(ordinary DM; no thread, closes no obligation)")
     return 0
 
 
@@ -1530,6 +1530,28 @@ def _run_mint(args: argparse.Namespace) -> int:
         except Exception:
             wstatus, who = 0, {}
         gen = who.get("key_generation") if isinstance(who, dict) else None
+        if wstatus == 404:
+            # Older server without /whoami: probe the minted peer token against
+            # /messages to verify it authenticates without printing the token.
+            qname = urllib.parse.quote(name, safe="")
+            try:
+                mstatus, _ = _http_get_json(
+                    f"{gateway}/messages?to={qname}&limit=1", peer_token
+                )
+            except Exception:
+                mstatus = 0
+            if mstatus == 200:
+                print(
+                    f"swarph mesh mint: wrote {out_path} "
+                    "(key generation could not be read; this server has no /whoami)."
+                )
+                return 0
+            print(
+                f"swarph mesh mint: wrote {out_path} but key generation could not be read "
+                f"(fallback check returned HTTP {mstatus})",
+                file=sys.stderr,
+            )
+            return 1
         if wstatus != 200 or type(gen) is not int:
             print(
                 f"swarph mesh mint: wrote {out_path} but key generation could not be read",
@@ -3396,13 +3418,23 @@ class CodexSink(Sink):
                                or led.get("last_wake_injected_at") or now)
                 if (now - anchor >= CODEX_NEW_DM_STALL_S
                         and not int(led.get("standing_refresh_alerted_id", 0) or 0)):
-                    from swarph_cli import stall_alert
+                    from swarph_cli import login_alarm, stall_alert
                     # Routed: never held by this cell (its record DM would be
                     # self-addressed and pin the unread count, #1915).
-                    sent = stall_alert.send_stall_alert_routed(
-                        state.gateway, state.token, state.self_name,
-                        int(led.get("deferred_ticks", 0) or 0),
-                        unread if isinstance(unread, int) and unread > 0 else len(dms))
+                    note = login_alarm.active_stall_note(state, sink=self, now=now)
+                    pending_n = unread if isinstance(unread, int) and unread > 0 else len(dms)
+                    if note:
+                        sent = stall_alert.send_stall_alert_routed(
+                            state.gateway, state.token, state.self_name,
+                            int(led.get("deferred_ticks", 0) or 0),
+                            pending_n, note)
+                        if sent is True:
+                            login_alarm.mark_note_sent(state, self, note)
+                    else:
+                        sent = stall_alert.send_stall_alert_routed(
+                            state.gateway, state.token, state.self_name,
+                            int(led.get("deferred_ticks", 0) or 0),
+                            pending_n)
                     if sent is not False:   # open, or skipped by config: once
                         led["standing_refresh_alerted_id"] = up_to_id
                     print(f"[monitor] {self.name}: no drain progress for "
@@ -4086,12 +4118,12 @@ def _capture_pane_lines(target: str) -> Optional[list[str]]:
     unknown. The composer is identified structurally instead — see
     _composer_line."""
     try:
-        r = subprocess.run(
+        r = proc_limit.call(subprocess.run, 
             ["tmux", "capture-pane", "-p", "-t", target],
             capture_output=True,
             timeout=5,
             text=True, encoding="utf-8", errors="replace",
-        )
+         role="command", site="mesh.4089")
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode != 0:
@@ -4955,11 +4987,11 @@ def _pane_in_mode(target: str) -> bool:
     on an unreadable pane.
     """
     try:
-        r = subprocess.run(
+        r = proc_limit.call(subprocess.run, 
             ["tmux", "display-message", "-p", "-t", target, "#{pane_in_mode}"],
             capture_output=True, timeout=5,
             text=True, encoding="utf-8", errors="replace",
-        )
+         role="command", site="mesh.4958")
     except (OSError, subprocess.TimeoutExpired):
         return False
     return r.returncode == 0 and (r.stdout or "").strip() == "1"
@@ -4980,11 +5012,11 @@ def _tmux_session_created(target: str) -> Optional[float]:
     we improvise around.
     """
     try:
-        r = subprocess.run(
+        r = proc_limit.call(subprocess.run, 
             ["tmux", "display-message", "-p", "-t", target, "#{session_created}"],
             capture_output=True, timeout=5,
             text=True, encoding="utf-8", errors="replace",
-        )
+         role="command", site="mesh.4983")
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode != 0:
@@ -4999,15 +5031,15 @@ def _tmux_enter(target: str) -> bool:
     """One bare Enter — the drain-edge gate's nudge for a wake that is
     OBSERVED still sitting in the composer. Never text, never blind."""
     try:
-        subprocess.run(
+        proc_limit.call(subprocess.run, 
             ["tmux", "send-keys", "-t", target, "Enter"],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
-        )
+         timeout=proc_limit.COMMAND_S, role="command", site="mesh.5002")
         return True
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return False
 
 
@@ -5045,24 +5077,26 @@ def _tmux_wake(target: str, *, opencode_only: bool = False) -> Optional[bool]:
             prompt = _OPENCODE_WAKE_PROMPT
         else:
             prompt = _wake_prompt_for(seen)
-        bounded = {"timeout": 5} if opencode_only else {}
+        # Opencode keeps the short bound the settle loop was written around.
+        # Every other pane gets the command bound.
+        limit = 5 if opencode_only else proc_limit.COMMAND_S
         if inject:
-            subprocess.run(
+            proc_limit.call(subprocess.run, 
                 ["tmux", "send-keys", "-t", target, "-l", prompt],
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                text=True, encoding="utf-8", errors="replace", **bounded,
-            )
+                text=True, encoding="utf-8", errors="replace",
+             timeout=limit, role="command", site="mesh.send-keys")
         time.sleep(_WAKE_SETTLE_S)
         for _ in range(_WAKE_SUBMIT_ATTEMPTS):
-            subprocess.run(
+            proc_limit.call(subprocess.run, 
                 ["tmux", "send-keys", "-t", target, "Enter"],
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                text=True, encoding="utf-8", errors="replace", **bounded,
-            )
+                text=True, encoding="utf-8", errors="replace",
+             timeout=limit, role="command", site="mesh.send-enter")
             time.sleep(_WAKE_SETTLE_S)
             state = _composer_state(target)
             if state is None:
@@ -5107,16 +5141,16 @@ def _tmux_notify(target: str, dm_count: int) -> bool:
     """Show a transient tmux notice without sending any pane keystrokes."""
     plural = "s" if dm_count != 1 else ""
     try:
-        subprocess.run(
+        proc_limit.call(subprocess.run, 
             ["tmux", "display-message", "-t", target,
              f"mesh: {dm_count} new DM{plural}; inbox pending"],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace",
-        )
+         timeout=proc_limit.COMMAND_S, role="command", site="mesh.5110")
         return True
-    except (OSError, subprocess.CalledProcessError) as exc:
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         print(f"[monitor] tmux notification failed: {exc}", file=sys.stderr, flush=True)
         return False
 
@@ -5559,6 +5593,8 @@ def _monitor_deliver(state: MonitorState) -> None:
     observed = int(state.observed.get("last_msg_id", 0))
     now = time.time()
     changed = False
+    live_unread = None
+    drained_cleared = False
     _codex_before_deliver(state)
 
     for sink in state.sinks:
@@ -5618,6 +5654,7 @@ def _monitor_deliver(state: MonitorState) -> None:
                 from swarph_cli.commands.watchdog import _gateway_unread_count
                 unread = _gateway_unread_count(state.gateway, state.self_name,
                                                state.token)
+                live_unread = unread
                 if unread == 0:
                     led["wake_outstanding"] = False
                     # Card #1452 rework 1 (item 5): an observed drain to 0
@@ -5647,8 +5684,9 @@ def _monitor_deliver(state: MonitorState) -> None:
                     led["standing_refresh_alerted_id"] = 0
                     if alert_stands:
                         led["deferred_ticks"] = 0
-                        stall_alert.clear_stall_alert(
-                            state.gateway, state.token, state.self_name)
+                        if stall_alert.clear_stall_alert(
+                            state.gateway, state.token, state.self_name):
+                            drained_cleared = True
                     changed = True
             delivered = int(led["last_delivered_id"])
             if delivered >= observed:
@@ -5680,11 +5718,18 @@ def _monitor_deliver(state: MonitorState) -> None:
                     # owed path below) resets the count.
                     if int(led.get("standing_refresh_alerted_id", 0)) != delivered:
                         led["standing_refresh_alerted_id"] = delivered
-                        from swarph_cli import stall_alert
-                        stall_alert.send_stall_alert(
-                            state.gateway, state.token, state.self_name,
-                            refresh_count,
-                            unread if isinstance(unread, int) and unread > 0 else 1)
+                        from swarph_cli import login_alarm, stall_alert
+                        note = login_alarm.active_stall_note(state, sink=sink, now=now)
+                        pending_n = unread if isinstance(unread, int) and unread > 0 else 1
+                        if note:
+                            if stall_alert.send_stall_alert_routed(
+                                    state.gateway, state.token, state.self_name,
+                                    refresh_count, pending_n, note) is True:
+                                login_alarm.mark_note_sent(state, sink, note)
+                        else:
+                            stall_alert.send_stall_alert(
+                                state.gateway, state.token, state.self_name,
+                                refresh_count, pending_n)
                         print(f"{state.log_prefix} standing wake for {sink.name} "
                               f"hit the caught-up refresh bound "
                               f"({STANDING_WAKE_MAX_CAUGHTUP_REFRESHES} for id "
@@ -5788,12 +5833,19 @@ def _monitor_deliver(state: MonitorState) -> None:
                 # poll like any owed delivery.
                 ticks = int(led.get("deferred_ticks", 0)) + 1
                 led["deferred_ticks"] = ticks
-                from swarph_cli import stall_alert
+                from swarph_cli import login_alarm, stall_alert
                 if stall_alert.is_alert_tick(ticks):
-                    stall_alert.send_stall_alert(
-                        state.gateway, state.token, state.self_name, ticks,
-                        stall_alert.pending_count(dms, state.self_name)
-                    )
+                    note = login_alarm.active_stall_note(state, sink=sink, now=now)
+                    pending_n = stall_alert.pending_count(dms, state.self_name)
+                    if note:
+                        if stall_alert.send_stall_alert_routed(
+                                state.gateway, state.token, state.self_name, ticks,
+                                pending_n, note) is True:
+                            login_alarm.mark_note_sent(state, sink, note)
+                    else:
+                        stall_alert.send_stall_alert(
+                            state.gateway, state.token, state.self_name, ticks,
+                            pending_n)
                 changed = True
                 # #1010: name the deferral's real cause — a hardcoded
                 # "composer holds human text" is a lie on the standing-wake
@@ -5821,8 +5873,9 @@ def _monitor_deliver(state: MonitorState) -> None:
                       flush=True)
                 if was_stalled and not is_refresh:
                     from swarph_cli import stall_alert
-                    stall_alert.clear_stall_alert(
-                        state.gateway, state.token, state.self_name)
+                    if stall_alert.clear_stall_alert(
+                        state.gateway, state.token, state.self_name):
+                        drained_cleared = True
             else:
                 # A dead sink is VISIBLE instead of silently freezing anything.
                 detail = getattr(sink, "failure_reason", None) or (
@@ -5830,6 +5883,21 @@ def _monitor_deliver(state: MonitorState) -> None:
                 )
                 _record_delivery_failure(state, sink, led, now, observed, detail)
             changed = True
+
+    from swarph_cli import login_alarm
+    def _lazy_unread():
+        nonlocal live_unread
+        if live_unread is None:
+            try:
+                from swarph_cli.commands.watchdog import _gateway_unread_count
+                live_unread = _gateway_unread_count(
+                    state.gateway, state.self_name, state.token)
+            except (OSError, ValueError):
+                live_unread = None
+        return live_unread
+    login_alarm.check_monitor_alarms(
+        state, now=now, unread=live_unread, get_unread=_lazy_unread,
+        already_cleared=drained_cleared)
 
     if changed:
         _persist_monitor_ledgers(state)
@@ -5842,10 +5910,10 @@ def _type_slash_clear(target: str) -> bool:
         ["tmux", "send-keys", "-t", target, "Enter"],
     ):
         try:
-            r = subprocess.run(
+            r = proc_limit.call(subprocess.run, 
                 argv, capture_output=True, timeout=5,
                 text=True, encoding="utf-8", errors="replace",
-            )
+             role="command", site="mesh.5845")
         except (OSError, subprocess.TimeoutExpired):
             return False
         if r.returncode != 0:

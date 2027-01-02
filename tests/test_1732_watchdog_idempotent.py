@@ -1041,7 +1041,13 @@ def test_every_subprocess_run_passes_timeout():
             and func.value.id == "subprocess"
         )
         is_runner = isinstance(func, ast.Name) and func.id == "runner"
-        if is_subproc_run or is_runner:
+        is_proc_limit = (
+            isinstance(func, ast.Attribute)
+            and func.attr == "call"
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "proc_limit"
+        )
+        if is_subproc_run or is_runner or is_proc_limit:
             calls.append(node)
             kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
             assert "timeout" in kw_names, f"missing timeout= at line {node.lineno}"

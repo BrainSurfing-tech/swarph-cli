@@ -406,7 +406,7 @@ def test_launcher_uses_socket_peer(g, monkeypatch):
     assert seen["proxy_headers"] is False
 
 
-def join_with(monkeypatch, tmp_path, answers):
+def join_with(monkeypatch, tmp_path, answers, host=LOOP):
     """Run join against scripted answers. An exception is raised at connect;
     a pair (step, exception) at request, getresponse or read."""
     from swarph_cli.commands import join
@@ -448,7 +448,7 @@ def join_with(monkeypatch, tmp_path, answers):
             pass
 
     monkeypatch.setattr(join.http.client, "HTTPConnection", Connection)
-    return join.run_join([f"http://{LOOP}:1", "--name", "new-peer"]), sent, clock[0]
+    return join.run_join([f"http://{host}:1", "--name", "new-peer"]), sent, clock[0]
 
 
 CREATED = (201, {"device_code": "d" * 43, "user_code": "BCDF-GHJK", "expires_in": 900, "interval": 5}, {})
@@ -461,6 +461,17 @@ def test_join_waits_through_a_server_restart(monkeypatch, tmp_path, capsys):
     refused = ConnectionRefusedError()
     rc, sent, _ = join_with(monkeypatch, tmp_path, [CREATED, PENDING, refused, refused, PENDING, DENIED])
     assert rc == 1 and sent == [CREATE] + ["/join/token"] * 3  # nothing left while refused
+    assert "access_denied" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="join requires POSIX credential storage")
+@pytest.mark.parametrize("gone", [[ConnectionRefusedError(), OSError("no IPv6 here")], [OSError("no IPv6 here"), ConnectionRefusedError()]])
+def test_join_waits_through_a_restart_on_localhost_too(monkeypatch, tmp_path, capsys, gone):
+    from swarph_cli.commands import join
+
+    monkeypatch.setattr(join, "_resolve_loopback_ips", lambda *_: ["127.0.0.1", "::1"])  # one answer per address
+    rc, sent, _ = join_with(monkeypatch, tmp_path, [CREATED, PENDING, *gone, PENDING, DENIED], host="localhost")
+    assert rc == 1 and sent == [CREATE] + ["/join/token"] * 3
     assert "access_denied" in capsys.readouterr().err
 
 
@@ -528,10 +539,10 @@ def test_loopback_readers(g, loopback, credential, monkeypatch, tmp_path, capsys
             revoke(g, name)
         return g.root if credential == "shared" else token
 
-    def exchange(url, method, path, body=None, token=None, timeout=15):
+    def exchange(url, method, path, body=None, token=None, timeout=15, *, transport=None):
         if path == "/whoami":
             token = present("new-peer", token)
-        result = request(url, method, path, body, token, timeout)
+        result = request(url, method, path, body, token, timeout, transport=transport)
         if path == CREATE:
             status, created, _ = result
             assert status == 201

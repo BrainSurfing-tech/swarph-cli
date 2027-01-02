@@ -48,6 +48,7 @@ from swarph_cli import identity
 from swarph_cli.gateway_default import env_gateway
 
 from . import mesh
+import swarph_cli.proc_limit as proc_limit
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -394,6 +395,28 @@ def _supervisor_for_pidfile(explicit: "str | None") -> "str | None":
     return None
 
 
+def _inspect_cgroup_supervisor(pid: "int | None") -> "tuple[str | None, bool]":
+    """Return ``(unit_name_or_none, source_readable)`` from /proc/<pid>/cgroup.
+
+    ``source_readable`` is True only when /proc/<pid>/cgroup could be read
+    and was non-empty. An unreadable (None) or empty cgroup returns
+    ``(None, False)`` so callers report ``not recorded, could not be
+    determined`` rather than asserting the process was started manually.
+    """
+    if pid is None:
+        return None, False
+    text = _read_cgroup(pid)
+    if text is None or not text.strip():
+        return None, False
+    for line in text.splitlines():
+        leaf = line.rsplit("/", 1)[-1].strip()
+        if leaf.endswith(".service"):
+            if leaf.startswith("user@"):
+                continue
+            return leaf[: -len(".service")], True
+    return None, True
+
+
 def _derive_systemd_unit(pid: "int | None") -> "str | None":
     """The supervisor Linux already knows (#344 review): Windows has no
     pid→task map so the pidfile CLAIM is the whole answer there, but on
@@ -401,25 +424,7 @@ def _derive_systemd_unit(pid: "int | None") -> "str | None":
     SWARPH_SUPERVISOR, so without this every systemd-owned monitor prints
     ORPHAN while its cgroup says otherwise. Derive where you can; assert
     only where you must."""
-    if pid is None:
-        return None
-    text = _read_cgroup(pid)
-    if not text:
-        return None
-    for line in text.splitlines():
-        # v2: "0::/system.slice/swarph-monitor@cell.service"; v1 carries the
-        # same unit path per subsystem. The leaf is the unit name.
-        leaf = line.rsplit("/", 1)[-1].strip()
-        if leaf.endswith(".service"):
-            # user@<uid>.service passes the suffix test but is the systemd
-            # SESSION MANAGER, not a supervisor (#647): it restarts nothing,
-            # owns no lifecycle — a process directly under it is unsupervised.
-            # Accepting it would be a false GREEN shipped inside the fix for
-            # a false RED. Keep looking.
-            if leaf.startswith("user@"):
-                continue
-            return leaf[: -len(".service")]
-    return None
+    return _inspect_cgroup_supervisor(pid)[0]
 
 
 def _self_name_was_derived(args: argparse.Namespace) -> bool:
@@ -690,6 +695,10 @@ def _cmd_start(args: argparse.Namespace) -> int:
         return 0
 
     recorded = _supervisor_for_pidfile(supervisor)
+    from swarph_cli import login_alarm
+    warn = login_alarm.escalation_gap_warning(self_name)
+    if warn is not None:
+        print(warn, file=sys.stderr)
     if args.once:
         mesh.write_pidfile(
             pidfile, self_name=self_name, sinks=sinks, poll_s=args.poll_s,
@@ -821,11 +830,18 @@ def _collect(args: argparse.Namespace) -> dict:
             "delivery_gap": max(0, observed - delivered),
         })
 
+    derived, cgroup_readable = (
+        _inspect_cgroup_supervisor((rec or {}).get("pid"))
+        if pstatus == "live_ours" else (None, False)
+    )
+
+    from swarph_cli import login_alarm
     return {
         "self": self_name,
         "state_dir": str(state_dir),
         **({"channel_health": channel_health} if channel_health else {}),
         "running": pstatus == "live_ours",
+        "escalation_warning": login_alarm.escalation_gap_warning(self_name),
         "pidfile_status": pstatus,
         "pid": (rec or {}).get("pid"),
         # The RUNNING monitor's own poll interval, recorded by write_pidfile.
@@ -846,10 +862,8 @@ def _collect(args: argparse.Namespace) -> dict:
         # ...and who the OS says owns it, where the OS can answer (#344
         # review): on Linux the cgroup names the systemd unit even when no
         # claim was recorded. None on Windows or unreadable procfs.
-        "supervisor_derived": (
-            _derive_systemd_unit((rec or {}).get("pid"))
-            if pstatus == "live_ours" else None
-        ),
+        "supervisor_derived": derived,
+        "supervisor_source_readable": cgroup_readable,
         "supervision_hold": (state_dir / _SUPERVISION_HOLD).exists(),
         # #654 R4: a hold against reinstall-triggered REEXEC is recorded as a
         # file with its reason, and status is where it is READ — a hold that
@@ -947,6 +961,8 @@ def _print_status(info: dict, pending: int) -> None:
             print("  start it with: swarph monitor start")
         if info.get("reexec_hold"):
             print(f"  {_fmt_reexec_hold(info['reexec_hold'])}")
+        if info.get("escalation_warning"):
+            print(info["escalation_warning"])
         return
 
     print(f"monitor {info['self']}: running pid={info['pid']} "
@@ -964,9 +980,10 @@ def _print_status(info: dict, pending: int) -> None:
                   "restarted under a different name")
     elif derived:
         print(f"  supervised by: systemd:{derived} (derived from cgroup)")
+    elif info.get("supervisor_source_readable"):
+        print("  supervised by: none (started manually)")
     else:
-        print("  supervised by: NOTHING ON RECORD — hand-started or predates "
-              "#644 (ORPHAN)")
+        print("  supervised by: not recorded, could not be determined")
     print(f"  state: {info['state_dir']}")
     print(f"  observation cursor: last_msg_id={info['observation_cursor']}")
     hb_line = _drain_heartbeat_line(info)
@@ -983,6 +1000,8 @@ def _print_status(info: dict, pending: int) -> None:
         print(f"  delivery_gap: {gap}  (#722 consumer; observed - min delivered)")
     if info.get("reexec_hold"):
         print(f"  {_fmt_reexec_hold(info['reexec_hold'])}")
+    if info.get("escalation_warning"):
+        print(info["escalation_warning"])
 
     if not info["unread_reportable"]:
         print("  unread: CANNOT REPORT — no configured sink keeps a delivery "
@@ -1135,10 +1154,10 @@ def _unit_identity(unit: str) -> "str | None":
     NOT ATTRIBUTABLE (a third state), never fold it into "not mine".
     """
     try:
-        out = subprocess.run(
+        out = proc_limit.call(subprocess.run, 
             ["systemctl", "show", unit, "-p", "ExecStart", "-p", "Environment"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-        )
+         timeout=proc_limit.LOOP_S, role="loop", site="monitor.1138")
         text = out.stdout or ""
     except OSError:
         text = ""
@@ -1164,20 +1183,20 @@ def _unit_exists(unit: str) -> bool:
     """Whether systemd knows this unit at all — used by the guard suite to tell
     a real negative from a vacuous one (no unit to misattribute is not a pass)."""
     try:
-        out = subprocess.run(
+        out = proc_limit.call(subprocess.run, 
             ["systemctl", "list-unit-files", unit, "--no-legend", "--no-pager"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-        )
+         timeout=proc_limit.LOOP_S, role="loop", site="monitor.1167")
     except OSError:
         return False
     if unit in (out.stdout or ""):
         return True
     # A unit can be loaded without a unit FILE (runtime/transient), so ask the
     # other way too rather than reporting a false absence.
-    probe = subprocess.run(
+    probe = proc_limit.call(subprocess.run, 
         ["systemctl", "show", unit, "-p", "LoadState", "--value"],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
-    )
+     timeout=proc_limit.LOOP_S, role="loop", site="monitor.1177")
     return (probe.stdout or "").strip() == "loaded"
 
 
@@ -1218,11 +1237,11 @@ def _partition_units(self_name: str) -> tuple:
     mine = [f"swarph-monitor@{self_name}.service"]
     unattributable = []
     try:
-        listing = subprocess.run(
+        listing = proc_limit.call(subprocess.run, 
             ["systemctl", "list-units", "swarph-monitor*", "--all",
              "--no-legend", "--no-pager", "--plain"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-        )
+         timeout=proc_limit.LOOP_S, role="loop", site="monitor.1221")
     except OSError:
         return mine, unattributable
     for line in (listing.stdout or "").splitlines():
@@ -1285,7 +1304,8 @@ def _classify_drain_failure(self_name: str, pidfile_status: str,
     # Secondary discriminator, kept for the case where the pidfile is stale or
     # foreign so no declaration is readable: a heartbeat carrying a DIFFERENT
     # pid than the live writer, which has had time to write one and has not.
-    hb_pid = hb.get("pid")
+    # No heartbeat at all is not a missing key. The command names that below.
+    hb_pid = None if hb is None else hb.get("pid")
     if (pidfile_status == "live_ours" and live_pid and hb_pid != live_pid
             and (writer_uptime_s or 0) > 2 * interval_s):
         return "writer_lacks_heartbeat"
@@ -1296,23 +1316,30 @@ def _classify_drain_failure(self_name: str, pidfile_status: str,
         # supervisor catches this; it is exactly what A/B exist to catch.
         return "silent_hang"
 
-    units, unattributable = _partition_units(self_name)
+    try:
+        units, unattributable = _partition_units(self_name)
+    except subprocess.TimeoutExpired:
+        return "unknown"
     for unit in units:
         try:
-            probe = subprocess.run(
+            probe = proc_limit.call(subprocess.run, 
                 ["systemctl", "is-active", unit], capture_output=True, text=True,
                 encoding="utf-8", errors="replace",
-            )
+             timeout=proc_limit.LOOP_S, role="loop", site="monitor.1302")
         except OSError:
             continue
+        except subprocess.TimeoutExpired:
+            return "unknown"
         if probe.returncode == 0 and probe.stdout.strip() == "active":
             try:
-                journal = subprocess.run(
+                journal = proc_limit.call(subprocess.run, 
                     ["journalctl", "-u", unit, "-n", "80", "--no-pager"],
                     capture_output=True, text=True, timeout=5,
                     encoding="utf-8", errors="replace",
-                )
+                 role="loop", site="monitor.1310")
                 text = journal.stdout or ""
+            except subprocess.TimeoutExpired:
+                return "unknown"
             except (subprocess.SubprocessError, OSError):
                 text = ""
             for pattern, cause in _CAUSE_PATTERNS:
@@ -1329,12 +1356,14 @@ def _classify_drain_failure(self_name: str, pidfile_status: str,
     # in the shape this verb can express (lab-ovh, DM 25772).
     for unit in unattributable or []:
         try:
-            probe = subprocess.run(
+            probe = proc_limit.call(subprocess.run, 
                 ["systemctl", "is-active", unit], capture_output=True, text=True,
                 encoding="utf-8", errors="replace",
-            )
+             timeout=proc_limit.LOOP_S, role="loop", site="monitor.1332")
         except OSError:
             continue
+        except subprocess.TimeoutExpired:
+            return "unknown"
         if probe.returncode == 0 and probe.stdout.strip() == "active":
             return "supervisor_unattributable"
 
@@ -1342,7 +1371,10 @@ def _classify_drain_failure(self_name: str, pidfile_status: str,
     # exactly workstation-lc's own death: a clean exit with nothing configured
     # to restart it. NOTE this is the NORMAL case on a box where most monitors
     # are started by hand (ensure_monitor.sh), not an anomaly: 7 of 10 on
-    # lab-ovh have no unit at all.
+    # lab-ovh have no unit at all. A cell with no heartbeat file and no unit
+    # has no monitor; a stale heartbeat still means the supervisor is absent.
+    if hb is None:
+        return "no_monitor"
     return "supervisor_absent"
 
 
@@ -1496,10 +1528,13 @@ def _cmd_heartbeat_check(args: argparse.Namespace) -> int:
 
     interval_s = int(info.get("poll_s") or _DEFAULT_POLL_S_FALLBACK)
     started_at = (info.get("started_at") or 0)
-    cause = _classify_drain_failure(
-        self_name, info["pidfile_status"], hb=hb, live_pid=info.get("pid"),
-        writer_uptime_s=(now - started_at) if started_at else None,
-        interval_s=interval_s, emits_heartbeat=info.get("emits_heartbeat"))
+    try:
+        cause = _classify_drain_failure(
+            self_name, info["pidfile_status"], hb=hb, live_pid=info.get("pid"),
+            writer_uptime_s=(now - started_at) if started_at else None,
+            interval_s=interval_s, emits_heartbeat=info.get("emits_heartbeat"))
+    except subprocess.TimeoutExpired:
+        cause = "unknown"
     try:
         since = float(json.loads(since_path.read_text(encoding="utf-8"))["since"])
     except (OSError, ValueError, KeyError, json.JSONDecodeError):
@@ -1561,7 +1596,7 @@ def _cmd_install_task(args: argparse.Namespace) -> int:
         cmd += ["-SwarphBin", args.swarph_bin]
     if args.start:
         cmd.append("-Start")
-    return subprocess.run(cmd).returncode
+    return proc_limit.call(subprocess.run, cmd, timeout=proc_limit.COMMAND_S, role="command", site="monitor.1564").returncode
 
 
 # ── install-unit (#648 Linux supervision, #1686 macOS) ─────────────────────
@@ -1827,9 +1862,21 @@ def _installed_build() -> "tuple[str, str, str]":
     return version, origin, mtime
 
 
-def _systemctl_run(unit_args: list[str]) -> int:
-    """Seam for tests. Returns the systemctl exit code."""
-    return subprocess.run(["systemctl", *unit_args]).returncode
+def _systemctl_run(unit_args: list[str]) -> "int | None":
+    """Seam for tests. None means the restart did not answer.
+
+    The reexec loop still counts that tick as not done, and still restarts
+    the next monitor. The sentence is printed there.
+    """
+    verb = unit_args[0] if unit_args else ""
+    seconds = proc_limit.SYSTEMCTL_RESTART_S if verb == "restart" else proc_limit.LOOP_S
+    try:
+        return proc_limit.call(
+            subprocess.run, ["systemctl", *unit_args],
+            timeout=seconds, role="loop", site="monitor.1832",
+        ).returncode
+    except subprocess.TimeoutExpired:
+        return None
 
 
 def _sleep(seconds: float) -> None:
@@ -1846,11 +1893,11 @@ def _peer_from_monitor_unit(unit: str) -> "str | None":
     if unit.startswith("swarph-monitor@") and unit.endswith(".service"):
         return unit[len("swarph-monitor@"):-len(".service")]
     try:
-        proc = subprocess.run(
+        proc = proc_limit.call(subprocess.run, 
             ["systemctl", "show", unit, "-p", "ExecStart", "--value"],
             capture_output=True, text=True, check=True,
             encoding="utf-8", errors="replace", timeout=10,
-        )
+         role="loop", site="monitor.1849")
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return None
     text = proc.stdout.strip()
@@ -1868,11 +1915,15 @@ def _supervised_monitor_units() -> "list[tuple[str, str]]":
     ``swarph-monitor@*`` glob alone missed bespoke-named units (#665).
     """
     try:
-        out = subprocess.run(
+        out = proc_limit.call(subprocess.run, 
             ["systemctl", "list-units", "swarph-monitor*", "--state=running",
              "--no-legend", "--no-pager", "--plain"],
             capture_output=True, text=True, check=True,
-            encoding="utf-8", errors="replace").stdout
+            encoding="utf-8", errors="replace", timeout=proc_limit.LOOP_S, role="loop", site="monitor.1871").stdout
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            "systemctl list-units did not answer in time (unknown)"
+        ) from exc
     except (OSError, subprocess.CalledProcessError) as exc:
         # Say WHY when the why is the platform: on Windows/macOS there is no
         # systemd, so "cannot list" is the expected abstention, not a fault. On
@@ -1986,6 +2037,9 @@ def _cmd_reexec_on_change(args: argparse.Namespace) -> int:
             restarted_n += 1
             print(f"  reexec: {peer} restarted onto {version} via {unit} "
                   f"(was running since {since})")
+        elif rc is None:
+            failed.append(f"{peer} ({unit}, systemctl restart: no answer yet)")
+            print(f"  reexec: {peer} ({unit}): no answer yet, the restart may still finish")
         else:
             failed.append(f"{peer} ({unit}, systemctl restart rc={rc})")
             print(f"  reexec FAILED: {peer} ({unit}, systemctl rc={rc})")
@@ -2062,9 +2116,9 @@ def _resolve_consumed_tree(swarph_bin: str, pythonpath: str = None) -> tuple:
     if pythonpath:
         env["PYTHONPATH"] = pythonpath
     try:
-        r = subprocess.run([interp, "-c", "import swarph_cli, sys; print(swarph_cli.__file__)"],
+        r = proc_limit.call(subprocess.run, [interp, "-c", "import swarph_cli, sys; print(swarph_cli.__file__)"],
                            capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=20, env=env)
+                           timeout=20, env=env, role="loop", site="monitor.2065")
     except (OSError, subprocess.SubprocessError) as e:
         return interp, None, f"{interp} could not be asked ({type(e).__name__})"
     if r.returncode != 0 or not r.stdout.strip():
@@ -2089,9 +2143,9 @@ def _owner_user_site(swarph_bin: str, interp: str):
     import pwd, subprocess
     try:
         home = pwd.getpwuid(Path(swarph_bin).stat().st_uid).pw_dir
-        r = subprocess.run([interp, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
+        r = proc_limit.call(subprocess.run, [interp, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
                            capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=20)
+                           timeout=20, role="loop", site="monitor.2092")
     except (OSError, KeyError, subprocess.SubprocessError):
         return None
     ver = r.stdout.strip()
@@ -2111,8 +2165,8 @@ def _condition_probe(interpreter: str, pythonpath: str = None) -> tuple:
     if pythonpath:
         env["PYTHONPATH"] = pythonpath
     try:
-        r = subprocess.run([interpreter, "-c", "import swarph_cli"], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=20, env=env)
+        r = proc_limit.call(subprocess.run, [interpreter, "-c", "import swarph_cli"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=20, env=env, role="loop", site="monitor.2114")
     except (OSError, subprocess.SubprocessError) as e:
         return False, f"{interpreter} could not be run ({type(e).__name__})"
     if r.returncode == 0:
@@ -2158,9 +2212,9 @@ def _resident_trees(state_root: Path) -> dict:
         if pp:
             env["PYTHONPATH"] = pp
         try:
-            r = subprocess.run([exe, "-c", "import swarph_cli; print(swarph_cli.__file__)"],
+            r = proc_limit.call(subprocess.run, [exe, "-c", "import swarph_cli; print(swarph_cli.__file__)"],
                                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               timeout=20, env=env)
+                               timeout=20, env=env, role="loop", site="monitor.2161")
         except (OSError, subprocess.SubprocessError) as e:
             unreadable.append((peer, f"pid {pid}: {exe} could not be asked ({type(e).__name__})"))
             continue

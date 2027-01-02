@@ -26,8 +26,9 @@ import argparse
 import json
 import os
 import pathlib
+import secrets
+import shlex
 import sys
-import tempfile
 import urllib.error
 import urllib.request
 from getpass import getpass
@@ -36,7 +37,7 @@ from typing import Optional
 from swarph_cli import identity
 from swarph_cli import tokens
 from swarph_cli.console_safe import print_safe
-from swarph_cli.gateway_default import env_gateway, require_gateway
+from swarph_cli.gateway_default import GatewayNotConfigured, env_gateway, require_gateway
 from swarph_cli.redact import encode_outbound_json
 
 
@@ -81,7 +82,7 @@ fallback channel when you must convey one?]
 **To send:**
 
 ```
-swarph "$(<{tmp_path})" --provider <your-llm> --caller {caller}
+swarph mesh send {witness_target} --as {peer_arg} --gateway {gateway_arg} --kind fyi --content-file {handshake_cmd_path}
 ```
 
 Or paste the rendered text into a DM via the gateway's
@@ -90,10 +91,41 @@ will read both this DM AND any
 imported session JSONL (`swarph import`), then run
 ``swarph ratify {peer}`` to flip ``ratified=true``.
 
-**Status:** registered_unratified=true. You can read inbox + send
-DMs (so the handshake itself works), but ``task_claim`` is
-gateway-refused until ratified.
+**Status:** registered_unratified=true. Sending and reading messages
+(``swarph mesh send``, ``swarph mesh inbox``, ``swarph mesh reply``)
+already work before ratification; claiming tasks (``task_claim``) and
+ratifying other peers require ratification.
 """
+
+
+def _write_private_file(path: Path, content: str) -> None:
+    """Write ``content`` as UTF-8 to ``path`` at mode 0600 without following symlinks."""
+    if path.is_symlink():
+        raise RuntimeError(f"refusing to follow symlink at {path}")
+    staging_path = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(staging_path, flags, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(staging_path, path)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            staging_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -784,6 +816,22 @@ def _print_checklist(peer: str, gateway: str) -> int:
     return 1
 
 
+def _claude_credentials_missing() -> bool:
+    """True only when ~/.claude/.credentials.json is confirmed absent.
+
+    In doubt (file exists, symlink exists, or filesystem check fails), return
+    False so the WARN from verify_subscription_setup() stays visible.
+    """
+    creds = Path.home() / ".claude" / ".credentials.json"
+    try:
+        creds.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def run_onboard(argv: list[str]) -> int:
     """Entry point invoked by ``swarph_cli.main`` verb dispatch.
 
@@ -843,7 +891,11 @@ def run_onboard(argv: list[str]) -> int:
     print_safe("[3/6] resolve MESH_GATEWAY_TOKEN")
     # target_peer=canonical: rung 4 must know WHICH peer is being registered, so a
     # cell's own per-peer token is refused for onboarding anyone but itself (#467b).
-    token = _resolve_token(args.token_file, target_peer=canonical)
+    try:
+        token = _resolve_token(args.token_file, target_peer=canonical)
+    except RuntimeError as exc:
+        print_safe(f"swarph onboard: {exc}", file=sys.stderr)
+        return 2
     if not token:
         print_safe("swarph onboard: empty token", file=sys.stderr)
         return 1
@@ -853,7 +905,11 @@ def run_onboard(argv: list[str]) -> int:
     peer_url = args.url or f"http://{canonical}:8787"
     # #578: the gateway is needed only for the REQUEST. Validate args first so a
     # typo'd name reports the typo, not a missing env var.
-    args.gateway = require_gateway(getattr(args, "gateway", ""))
+    try:
+        args.gateway = require_gateway(getattr(args, "gateway", ""))
+    except GatewayNotConfigured as exc:
+        print_safe(f"swarph onboard: {exc}", file=sys.stderr)
+        return 2
     print_safe(f"[4/6] POST {args.gateway}/peers/register")
     # >>> #124's GUARD, MET CLIENT-SIDE — #294's PATTERN, THE MISSING HALF. <<<
     # The gateway 409s a re-register whose payload would DROP stored
@@ -1005,8 +1061,12 @@ def run_onboard(argv: list[str]) -> int:
         print_safe(f"      once-only token captured → {tok_path} (mode 600)")
         if first_peer_mint and not cell_context:
             print_safe(
-                "      first-peer mint on a fresh mesh — this cell can now "
-                "use swarph tools"
+                f"      first-peer mint on a fresh mesh — saved in THIS home at "
+                f"{tok_path} (mode 600).\n"
+                f"      If {canonical} runs in another home or on another machine, "
+                f"hand {tok_path} over out of band\n"
+                f"      and install it in {canonical}'s home at "
+                f"~/.config/swarph/{canonical}.peer_token (mode 600 inside a 0700 directory)."
             )
     elif minted_token:
         print_safe(
@@ -1028,6 +1088,13 @@ def run_onboard(argv: list[str]) -> int:
     # target is the ORCHESTRATOR cell (the first cell of a mesh — the
     # commander's framing), which is not necessarily the peer being onboarded.
     if body.get("registered_unratified"):
+        print_safe(
+            "      note: sending and reading messages (swarph mesh send, "
+            "swarph mesh inbox, swarph mesh reply) already work before "
+            "ratification;\n"
+            "      claiming tasks (task_claim) and ratifying other peers "
+            "require ratification."
+        )
         pstatus, ppayload = _get_json(f"{args.gateway}/peers", token)
         peers = ppayload.get("peers") if pstatus == 200 else None
         if isinstance(peers, list) and peers and not any(
@@ -1053,12 +1120,20 @@ def run_onboard(argv: list[str]) -> int:
         verify_subscription_setup()
         print_safe("      ok (Claude subscription credentials + binary verified)")
     except Exception as exc:
-        print_safe(
-            f"      WARN: {type(exc).__name__}: {exc}\n"
-            f"      Subscription path won't work for this peer until resolved. "
-            f"Non-Claude runtimes (Gemini, etc.) ship in Phase 6 per §15.6 #10.",
-            file=sys.stderr,
-        )
+        if isinstance(exc, FileNotFoundError) or (
+            isinstance(exc, RuntimeError) and _claude_credentials_missing()
+        ):
+            print_safe(
+                "      not configured (optional Claude CLI login not present — "
+                "not needed for mesh messaging)"
+            )
+        else:
+            print_safe(
+                f"      WARN: {type(exc).__name__}: {exc}\n"
+                f"      Subscription path won't work for this peer until resolved. "
+                f"Non-Claude runtimes (Gemini, etc.) ship in Phase 6 per §15.6 #10.",
+                file=sys.stderr,
+            )
 
     # ── Step 6: scaffold local state directory ───────────────────────
     state_root = (
@@ -1107,23 +1182,30 @@ def run_onboard(argv: list[str]) -> int:
     print_safe(f"      ok (inbox.log, cursor.json, .env.example, run-daemon.sh)")
 
     # ── Step 7: handshake template (MANUAL) ──────────────────────────
-    # tempfile.gettempdir() is the platform temp dir ('/tmp' on POSIX, the
-    # %TEMP% path on Windows) so the write doesn't land on a nonexistent
-    # '\tmp\' dir on Windows.
-    tmp_path = Path(tempfile.gettempdir()) / f"{canonical}-handshake.md"
+    # Write inside the 0700 state directory at mode 0600 from the first byte.
+    handshake_path = peer_dir / f"{canonical}-handshake.md"
     # Card #1685: no default witness. `swarph ratify` already reads $SWARPH_WITNESS;
     # the handshake names that peer when it is set and none otherwise.
     witness = os.environ.get("SWARPH_WITNESS", "").strip()
-    tmp_path.write_text(
-        _HANDSHAKE_TEMPLATE.format(
-            peer=canonical, tmp_path=tmp_path,
-            caller=f"{canonical}.handshake" + (f".witness-{witness}" if witness else ""),
-            witness_note=f" (``{witness}``)" if witness else "",
-        ),
-        encoding="utf-8",
+    witness_target = shlex.quote(witness) if witness else "<witness-peer>"
+    handshake_text = _HANDSHAKE_TEMPLATE.format(
+        peer=canonical,
+        peer_arg=shlex.quote(canonical),
+        gateway_arg=shlex.quote(args.gateway),
+        handshake_cmd_path=shlex.quote(str(handshake_path)),
+        witness_target=witness_target,
+        witness_note=f" (``{witness}``)" if witness else "",
     )
+    try:
+        _write_private_file(handshake_path, handshake_text)
+    except (OSError, RuntimeError) as exc:
+        print_safe(
+            f"swarph onboard: failed to write handshake template: {exc}",
+            file=sys.stderr,
+        )
+        return 1
     print_safe(
-        f"\n[manual] handshake template at {tmp_path}\n"
+        f"\n[manual] handshake template at {handshake_path}\n"
         f"  Edit each section in your own words, then send to your witness peer.\n"
         f"  After witness reads + judges sufficient, they run:\n"
         f"      swarph ratify {canonical} --reason \"<short text>\"\n"

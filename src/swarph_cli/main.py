@@ -25,13 +25,16 @@ import asyncio
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Optional
 
 from swarph_cli import __version__
 from swarph_cli.caller import default_caller
-from swarph_cli.console_safe import configure_stdio
+from swarph_cli.console_safe import configure_stdio, print_safe
+from swarph_cli.gateway_default import GatewayNotConfigured
+import swarph_cli.proc_limit as proc_limit
 
 
 _BANNER = """\
@@ -138,6 +141,7 @@ _VERB_HANDLERS: dict[str, str] = {
     "service": "swarph_cli.commands.service.run_service",
     "channel": "swarph_cli.commands.channel.run_channel",
     "channel-serve": "swarph_cli.commands.channel.run_channel_serve",
+    "env": "swarph_cli.commands.env.run_env",
     "event": "swarph_cli.commands.event.run_event",
     "schedule": "swarph_cli.commands.schedule.run_schedule",
     "subscribe": "swarph_cli.commands.subscribe.run_subscribe",
@@ -397,9 +401,27 @@ def _reject_unknown_verb(token: str) -> int:
     return 2
 
 
+def _limit_status(exc: subprocess.TimeoutExpired) -> int:
+    """One sentence, then 124. No traceback. Dreaming does not use this code."""
+    sentence = proc_limit.command_sentence(exc.cmd, exc.timeout)
+    if sys.platform == "win32" and proc_limit.command_is_git(exc.cmd):
+        sentence += (
+            " On Windows the end is a hard kill, so index.lock may still be there."
+        )
+    print_safe(sentence, file=sys.stderr, flush=True)
+    return proc_limit.LIMIT_RC
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     # Windows cp1252/IBM437 consoles raise on non-ASCII print otherwise (#125/#725).
     configure_stdio()
+    try:
+        return _main_dispatch(argv)
+    except subprocess.TimeoutExpired as exc:
+        return _limit_status(exc)
+
+
+def _main_dispatch(argv: Optional[list[str]] = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
 
@@ -407,7 +429,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     # If so, route the rest to that verb's handler. Otherwise fall
     # through to the one-shot path.
     if argv and argv[0] in _VERB_HANDLERS:
-        return _dispatch_verb(argv[0], argv[1:])
+        try:
+            return _dispatch_verb(argv[0], argv[1:])
+        except GatewayNotConfigured as exc:
+            print(f"swarph: {exc}", file=sys.stderr)
+            return 2
 
     # A bare identifier-shaped first token is a MISTYPED VERB, not a prompt.
     # Without this guard `swarph inbox` (the real verb is `swarph mesh inbox`)

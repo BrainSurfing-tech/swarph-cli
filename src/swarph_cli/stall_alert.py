@@ -63,9 +63,12 @@ def is_alert_tick(deferred_ticks: int) -> bool:
     return (k & (k - 1)) == 0  # k is a power of two
 
 
-def _accept(self_name: str, count: int, pending_n: int) -> str:
+def _accept(self_name: str, count: int, pending_n: int, note: str = "") -> str:
+    head = f"{_PREFIX} cell={self_name} ticks={count} pending={pending_n}"
+    if note:
+        head = f"{head}; {note}"
     return (
-        f"{_PREFIX} cell={self_name} ticks={count} pending={pending_n} | "
+        f"{head} | "
         "PASS = the cell drained and this row is closed | "
         "FAIL = the cell is still unable to deliver"
     )
@@ -82,8 +85,10 @@ def _what(self_name: str, count: int, pending_n: int, note: str = "") -> str:
 def _open_url(req, timeout):
     host = urllib.parse.urlparse(req.full_url).hostname
     if host in {"127.0.0.1", "localhost", "::1"}:
+        from swarph_cli.http_redirect import SameOriginRedirect
         return urllib.request.build_opener(
-            urllib.request.ProxyHandler({})).open(req, timeout=timeout)
+            urllib.request.ProxyHandler({}),
+            SameOriginRedirect()).open(req, timeout=timeout)
     return urllib.request.urlopen(req, timeout=timeout)
 
 
@@ -176,7 +181,8 @@ def _routed_holder(self_name: str) -> str | None:
 
 
 def send_stall_alert_routed(gateway: str, token: str, self_name: str,
-                            count: int, pending_n: int) -> bool | None:
+                            count: int, pending_n: int,
+                            note: str = "") -> bool | None:
     """send_stall_alert for the card #1914 codex no-progress path, never held
     by the stalled cell. True when a row for this cell is open (newly or
     already), None when skipped because no holder other than the cell is
@@ -194,12 +200,12 @@ def send_stall_alert_routed(gateway: str, token: str, self_name: str,
         gateway = gateway.rstrip("/")
         if _live(gateway, token, self_name):
             return True
-        _ask(gateway, token, self_name, count, pending_n, holder, "")
+        _ask(gateway, token, self_name, count, pending_n, holder, note)
         if COMMANDER_COPY:
             _request(
                 "POST", f"{gateway}/messages", token,
                 {"from_node": self_name, "to_node": "commander", "kind": "fyi",
-                 "content": _what(self_name, count, pending_n, "")
+                 "content": _what(self_name, count, pending_n, note)
                             + f"\nheld by {holder}"})
         return True
     except (urllib.error.URLError, OSError, ValueError, json.JSONDecodeError) as exc:
@@ -256,7 +262,7 @@ def _ask(gateway: str, token: str, self_name: str, count: int, pending_n: int,
             "what": _what(self_name, count, pending_n, note),
             "created_by": self_name,
             "kind": "action",
-            "accept": _accept(self_name, count, pending_n)}
+            "accept": _accept(self_name, count, pending_n, note)}
     target = _escalation_for(holder, self_name)
     if target is not None:
         body.update({"fallback_mode": "escalate", "fallback_target": target,
@@ -268,7 +274,7 @@ def _ask(gateway: str, token: str, self_name: str, count: int, pending_n: int,
 
 
 def send_stall_alert(gateway: str, token: str, self_name: str,
-                     count: int, pending_n: int) -> bool:
+                     count: int, pending_n: int, note: str = "") -> bool:
     """Open one obligation on card #989 held by the stalled cell.
 
     The timeout escalates to the cell's responsible peer, or to the configured
@@ -282,7 +288,6 @@ def send_stall_alert(gateway: str, token: str, self_name: str,
         if _live(gateway, token, self_name):
             return True
         holder = _holder_for(self_name)
-        note = ""
         # A refused holder, including _REFUSED_HOLDER_CODES, is not rerouted
         # to the target. The next alert tick tries this cell again.
         _ask(gateway, token, self_name, count, pending_n, holder, note)
