@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from .api import request_json
+from . import api as operator_api
 from .config import (
     CONFIG_PATH,
     OperatorConfig,
@@ -22,6 +22,9 @@ from .config import (
     save_config,
 )
 from .fmt import format_response
+
+# Same object the session-header list reads. Verbs call it on the module.
+request_json = operator_api.request_json
 
 
 HELP = """swarph-me — operator mesh handle (human identity; refuses cell-env inheritance)
@@ -128,7 +131,16 @@ def _api(
     path: str,
     body: dict | None = None,
 ):
-    return request_json(method, f"{gateway}{path}", token, body)
+    result = operator_api.request_json(method, f"{gateway}{path}", token, body)
+    shown = operator_api.present(result, gateway, token)
+    if shown:
+        for stream, line in shown:
+            if stream == "stderr":
+                operator_api.write_line("swarph-me: " + line, sys.stderr)
+            else:
+                operator_api.write_line(line)
+        raise SystemExit(1)
+    return result
 
 
 def cmd_config(args: argparse.Namespace) -> int:

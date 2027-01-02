@@ -17,10 +17,12 @@ Public API:
 from __future__ import annotations
 
 import datetime
+import http.client
 import json
 import logging
 import os
 import tempfile
+import urllib.error
 
 log = logging.getLogger("swarph.bench.prices")
 
@@ -48,6 +50,9 @@ def _default_cache_path() -> str:
 
 _CACHE_PATH = _default_cache_path()
 _MAP: dict | None = None
+# Set when a fetch had to be made and the source could not be reached or a
+# redirect was refused. An HTTP answer is not this: the source spoke.
+_reach_problem: object | None = None
 # lookup() warns once per model per process when a loaded table has no row.
 _FALLBACK_WARNED: set[str] = set()
 
@@ -137,11 +142,19 @@ def _fetch_into_cache() -> dict:
     This is the empty-cache path. A stale cache goes through
     ``refresh_prices.guard`` in ``load()`` before it is written.
     """
+    global _reach_problem
     try:
-        from .refresh_prices import fetch
+        from .refresh_prices import PriceUnavailable, fetch
         fresh = fetch(timeout=LOAD_FETCH_TIMEOUT_S)
-    except Exception as e:
-        log.warning("llm price fetch failed (%s)", e)
+    except PriceUnavailable as e:
+        _reach_problem = e.outcome
+        return {}
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+        _reach_problem = e
+        return {}
+    except Exception:
+        _reach_problem = urllib.error.URLError(
+            "the price source is not a usable address")
         return {}
     if not fresh:
         return {}
@@ -204,8 +217,7 @@ def _refresh_stale(prior: dict, generated: datetime.datetime | None) -> dict:
     try:
         from .refresh_prices import fetch, guard
         fresh = fetch(timeout=LOAD_FETCH_TIMEOUT_S)
-    except Exception as e:
-        log.warning("llm price fetch failed (%s)", e)
+    except Exception:
         return _keep_stale(prior, generated)
     if not fresh:
         return _keep_stale(prior, generated)

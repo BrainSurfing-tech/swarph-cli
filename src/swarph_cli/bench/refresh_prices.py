@@ -26,10 +26,12 @@ Read-only wrt the rest of swarph-cli: only ever writes the price cache.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import sys
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -67,9 +69,33 @@ def _norm(key: str) -> str:
     return key.split("/")[-1].strip().lower()
 
 
+class PriceUnavailable(Exception):
+    """The price source answered, and the answer was not a price table.
+
+    ``outcome`` is the refusal from the one gateway function. ``str(self)``
+    is our words, never the body, a header, or a Location.
+    """
+
+    def __init__(self, outcome: object):
+        super().__init__("the price source did not answer")
+        self.outcome = outcome
+
+
 def fetch(timeout: float = CLI_FETCH_TIMEOUT_S) -> dict:
-    raw = urllib.request.urlopen(price_source_url(), timeout=timeout).read()
-    d = json.loads(raw)
+    from swarph_cli.operator import api as operator_api
+
+    url = price_source_url()
+    result = operator_api.request_json("GET", url, "", timeout=timeout)
+    if isinstance(result, operator_api._Unreachable):
+        detail = result.get("detail")
+        raise urllib.error.URLError(
+            detail if isinstance(detail, str) else "cannot be reached")
+    if isinstance(result, operator_api._Refusal):
+        raise PriceUnavailable(result)
+    if not isinstance(result, dict):
+        raise PriceUnavailable(
+            operator_api._refusal(200, None, "", unusable=True))
+    d = result
     out: dict[str, dict] = {}
     for key, v in d.items():
         if not isinstance(v, dict):
@@ -111,11 +137,64 @@ def guard(fresh: dict, prior: dict) -> tuple[dict, list]:
     return merged, flagged
 
 
+def _say_price(url: str, problem: object) -> None:
+    """One line for a price source that gave no table. No server text."""
+    from swarph_cli.operator import api as operator_api
+
+    if isinstance(problem, operator_api._Refusal):
+        shown = operator_api.present(problem, url, fallback="the price source")
+        if not shown:
+            print(
+                "swarph bench prices: the price source did not answer",
+                file=sys.stderr,
+            )
+            return
+        for stream, line in shown:
+            if stream == "stdout":
+                operator_api.write_line(line)
+            else:
+                print("swarph bench prices: " + line, file=sys.stderr)
+        return
+    if isinstance(problem, urllib.error.URLError):
+        from swarph_cli.operator.api import asked_clause, client_reason
+        print(
+            "swarph bench prices: " + asked_clause(
+                url, client_reason(problem), fallback="the price source",
+            ),
+            file=sys.stderr,
+        )
+        return
+    print(
+        "swarph bench prices: the price source did not answer",
+        file=sys.stderr,
+    )
+
+
 def main() -> int:
     try:
+        url = price_source_url()
+    except ValueError:
+        print(
+            "swarph bench prices: the price source is not a usable address",
+            file=sys.stderr,
+        )
+        return 1
+    try:
         fresh = fetch()
-    except Exception as e:
-        print(f"refresh_prices: FETCH FAILED ({e}) — cache unchanged", file=sys.stderr)
+    except urllib.error.URLError as e:
+        _say_price(url, e)
+        return 1
+    except PriceUnavailable as e:
+        _say_price(url, e.outcome)
+        return 1
+    except (http.client.HTTPException, OSError) as e:
+        _say_price(url, urllib.error.URLError(e))
+        return 1
+    except Exception:
+        print(
+            "swarph bench prices: the price source did not answer",
+            file=sys.stderr,
+        )
         return 1
     if not fresh:
         print("refresh_prices: empty fetch — cache unchanged", file=sys.stderr)
