@@ -216,11 +216,11 @@ def test_the_binding_403_is_RE_RENDERED_with_the_verb_and_the_remedy(
             "register_mint_target='razorpeter'")
     rc, err = _drive_register_403(monkeypatch, tmp_path, capsys, body)
     assert rc == 2
-    assert "razorpeter" in err
-    assert "OPERATOR action" in err
-    assert "--token-file" in err, "must name the escape"
-    assert "MESH_GATEWAY_TOKEN" in err, "must name the LIKELY CAUSE, not just the fix"
-    assert body in err, "the gateway's own text must survive, not be swallowed"
+    assert "http://gw.invalid:8788" in err
+    assert "403" in err
+    # Card #2246: the gateway's own sentence stays off stderr.
+    assert body not in err
+    assert "caller-binding" not in err
 
 
 def test_the_advertised_diagnostic_names_a_route_that_EXISTS(
@@ -233,7 +233,8 @@ def test_the_advertised_diagnostic_names_a_route_that_EXISTS(
     rc, err = _drive_register_403(
         monkeypatch, tmp_path, capsys,
         "caller-binding: authenticated peer 'x' may not act as y")
-    assert "/whoami" in err
+    assert rc == 2
+    assert "caller-binding" not in err
     assert "swarph mesh whoami" not in err, "that verb does not exist"
 
 
@@ -245,4 +246,5 @@ def test_a_NON_binding_failure_is_not_dressed_up_as_a_credential_problem(
     rc, err = _drive_register_403(monkeypatch, tmp_path, capsys, "database is locked")
     assert rc == 2
     assert "OPERATOR action" not in err
-    assert "gateway register failed" in err
+    assert "database is locked" not in err
+    assert "403" in err

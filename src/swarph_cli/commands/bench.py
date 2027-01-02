@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import shutil
 import sys
+import urllib.error
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Optional
@@ -376,12 +378,51 @@ def _cmd_add(args) -> int:
 
 
 def _cmd_prices(args) -> int:
+    from swarph_cli.bench import refresh_prices
+    from swarph_cli.operator import api as operator_api
+    prices_mod._reach_problem = None
     if args.refresh:
-        from swarph_cli.bench import refresh_prices
         rc = refresh_prices.main()
         if rc != 0:
             return rc
-    rows = prices_mod.all_cached(force=args.refresh)
+
+    class _Hold(logging.Handler):
+        def __init__(self):
+            super().__init__(level=logging.WARNING)
+            self.records: list[logging.LogRecord] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.records.append(record)
+
+    price_log = logging.getLogger("swarph.bench.prices")
+    hold = _Hold()
+    price_log.addHandler(hold)
+    was_propagating = price_log.propagate
+    price_log.propagate = False
+    try:
+        rows = prices_mod.all_cached(force=args.refresh)
+    finally:
+        price_log.removeHandler(hold)
+        price_log.propagate = was_propagating
+    problem = prices_mod._reach_problem
+    if problem is not None and not rows:
+        try:
+            place = refresh_prices.price_source_url()
+        except ValueError:
+            place = ""
+        if isinstance(problem, urllib.error.URLError) and (
+            operator_api.client_reason(problem)
+            == "the price source is not a usable address"
+        ):
+            print(
+                "swarph bench prices: the price source is not a usable address",
+                file=sys.stderr,
+            )
+            return 1
+        refresh_prices._say_price(place or "the price source", problem)
+        return 1
+    for record in hold.records:
+        price_log.handle(record)
     if args.grep:
         needle = args.grep.lower()
         rows = {m: v for m, v in rows.items() if needle in m.lower()}
